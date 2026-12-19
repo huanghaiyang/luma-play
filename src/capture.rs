@@ -17,6 +17,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -644,6 +645,7 @@ pub struct CaptureSession {
     worker_shared: Arc<WorkerShared>,
     worker_thread: Option<std::thread::JoinHandle<()>>,
     staging: Option<ReadbackStaging>,
+    prioritized: bool,
     last_error_report: Option<Instant>,
 }
 
@@ -665,6 +667,13 @@ impl CaptureSession {
     /// Runs on the WGC callback thread: read back the captured texture and hand an owned,
     /// row-packed RGBA buffer to the encoder worker. Must stay short to keep 60 fps cadence.
     fn submit_frame(&mut self, frame: &mut Frame) -> Result<(), String> {
+        if !self.prioritized {
+            self.prioritized = true;
+            // Keep frame delivery ahead of ordinary background work on a busy desktop.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            }
+        }
         let fw = frame.width();
         let fh = frame.height();
         if fw == 0 || fh == 0 {
@@ -795,6 +804,9 @@ impl GraphicsCaptureApiHandler for CaptureSession {
         let thread = std::thread::Builder::new()
             .name("luma-frame-worker".to_string())
             .spawn(move || {
+                unsafe {
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                }
                 let mut worker = EncodeWorker::new(worker_data);
                 loop {
                     let job = {
@@ -822,6 +834,7 @@ impl GraphicsCaptureApiHandler for CaptureSession {
             worker_shared,
             worker_thread: Some(thread),
             staging: None,
+            prioritized: false,
             last_error_report: None,
         })
     }

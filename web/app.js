@@ -135,6 +135,9 @@
   let wsGeneration = 0;
   let pendingFrame = null;
   let decodingFrame = false;
+  let decodeWorkers = [];
+  let decodeWorkersState = 'unknown';
+  let decodeRequestId = 0;
   let canvasCtx = null;
   let reconnectTimer = 0;
   let configSendTimer = 0;
@@ -590,6 +593,174 @@
     try { if (drawable && typeof drawable.close === 'function') drawable.close(); } catch (_) { /* ignore */ }
   }
 
+  // Two persistent Web Workers decode the JPEG strips in parallel (Blob construction +
+  // createImageBitmap) and transfer the resulting ImageBitmaps back to the page. The main thread
+  // only schedules the split and draws the bitmaps, so input/stats/UI never block on decode.
+  function disableDecodeWorkers() {
+    decodeWorkersState = 'broken';
+    const entries = decodeWorkers;
+    decodeWorkers = [];
+    for (const entry of entries) {
+      if (entry.pending) {
+        const pending = entry.pending;
+        entry.pending = null;
+        pending.reject(new Error('decode worker disabled'));
+      }
+      try { entry.worker.terminate(); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function ensureDecodeWorkers() {
+    if (decodeWorkersState === 'ready') return true;
+    if (decodeWorkersState === 'broken') return false;
+    if (typeof Worker !== 'function' || !hasCreateImageBitmap) {
+      decodeWorkersState = 'broken';
+      return false;
+    }
+    try {
+      const source = `
+        self.onmessage = async (event) => {
+          const d = event.data;
+          try {
+            const blobs = d.tiles.map((t) => new Blob([new Uint8Array(d.buffer, t.off, t.len)], { type: 'image/jpeg' }));
+            const results = await Promise.allSettled(blobs.map((b) => createImageBitmap(b)));
+            const bitmaps = [];
+            let failure = null;
+            for (const r of results) {
+              if (r.status === 'fulfilled') bitmaps.push(r.value);
+              else failure = r.reason;
+            }
+            if (failure) {
+              for (const bm of bitmaps) { try { bm.close(); } catch (_) {} }
+              self.postMessage({ id: d.id, error: String((failure && failure.message) || failure) });
+              return;
+            }
+            self.postMessage({ id: d.id, bitmaps }, bitmaps);
+          } catch (err) {
+            self.postMessage({ id: d.id, error: String((err && err.message) || err) });
+          }
+        };
+      `;
+      const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+      const entries = [];
+      decodeWorkers = entries;
+      for (let i = 0; i < 2; i++) {
+        const worker = new Worker(url);
+        const entry = { worker, pending: null };
+        worker.onmessage = (ev) => {
+          const pending = entry.pending;
+          const data = ev.data || {};
+          if (!pending || data.id !== pending.id) return;
+          entry.pending = null;
+          if (data.error) pending.reject(new Error(data.error));
+          else pending.resolve(Array.isArray(data.bitmaps) ? data.bitmaps : []);
+        };
+        worker.onerror = (ev) => {
+          const pending = entry.pending;
+          if (pending) {
+            entry.pending = null;
+            pending.reject(new Error((ev && ev.message) || 'decode worker error'));
+          }
+          disableDecodeWorkers();
+        };
+        entries.push(entry);
+      }
+      decodeWorkersState = 'ready';
+      return true;
+    } catch (_) {
+      disableDecodeWorkers();
+      return false;
+    }
+  }
+
+  function postDecodeTask(entry, payload, transfer) {
+    return new Promise((resolve, reject) => {
+      if (!entry || entry.pending) {
+        reject(new Error('decode worker unavailable'));
+        return;
+      }
+      const id = ++decodeRequestId;
+      entry.pending = { id, resolve, reject };
+      try {
+        entry.worker.postMessage({ id, ...payload }, transfer);
+      } catch (err) {
+        entry.pending = null;
+        reject(err);
+      }
+    });
+  }
+
+  async function decodeWithWorkers(job) {
+    const n = job.tiles.length;
+    const workerCount = Math.min(decodeWorkers.length, n >= 2 ? 2 : 1);
+    const perWorker = Math.ceil(n / workerCount);
+    const tasks = [];
+    for (let w = 0; w < workerCount; w++) {
+      const startIdx = w * perWorker;
+      const endIdx = w === workerCount - 1 ? n : Math.min(n, startIdx + perWorker);
+      if (startIdx >= endIdx) continue;
+      const first = job.tiles[startIdx];
+      const last = job.tiles[endIdx - 1];
+      const start = first.offset;
+      const end = last.offset + last.len;
+      const buffer = job.buffer.slice(start, end);
+      const metas = [];
+      for (let i = startIdx; i < endIdx; i++) {
+        const tile = job.tiles[i];
+        metas.push({ off: tile.offset - start, len: tile.len });
+      }
+      tasks.push({
+        entry: decodeWorkers[w],
+        payload: { tiles: metas, buffer },
+        transfer: [buffer],
+      });
+    }
+    const settled = await Promise.allSettled(tasks.map((t) => postDecodeTask(t.entry, t.payload, t.transfer)));
+    const batches = [];
+    let failure = null;
+    let count = 0;
+    for (const s of settled) {
+      if (s.status === 'fulfilled') {
+        batches.push(s.value);
+        count += s.value.length;
+      } else {
+        failure = s.reason;
+      }
+    }
+    if (failure || count !== n) {
+      for (const batch of batches) for (const drawable of batch) closeDrawable(drawable);
+      throw failure || new Error('decode worker returned incomplete tiles');
+    }
+    return batches.flat();
+  }
+
+  async function decodeOnMain(job) {
+    const drawables = [];
+    try {
+      return await Promise.all(job.tiles.map(async (tile) => {
+        const blob = new Blob([new Uint8Array(job.buffer, tile.offset, tile.len)], { type: 'image/jpeg' });
+        const drawable = await decodeJpegBlob(blob);
+        drawables.push(drawable);
+        return drawable;
+      }));
+    } catch (err) {
+      for (const drawable of drawables) closeDrawable(drawable);
+      throw err;
+    }
+  }
+
+  async function decodeFrameTiles(job) {
+    if (decodeWorkersState !== 'broken' && ensureDecodeWorkers()) {
+      try {
+        return await decodeWithWorkers(job);
+      } catch (err) {
+        console.warn('[LumaPlay] worker decode failed, falling back to main thread:', err);
+        disableDecodeWorkers();
+      }
+    }
+    return await decodeOnMain(job);
+  }
+
   async function pumpFrameDecode() {
     if (decodingFrame) return;
     decodingFrame = true;
@@ -599,14 +770,9 @@
         pendingFrame = null;
         let drawables = [];
         try {
-          const decoded = await Promise.all(job.tiles.map(async (tile) => {
-            const blob = new Blob([new Uint8Array(job.buffer, tile.offset, tile.len)], { type: 'image/jpeg' });
-            const drawable = await decodeJpegBlob(blob);
-            drawables.push(drawable);
-            return drawable;
-          }));
+          drawables = await decodeFrameTiles(job);
           if (state.screen !== 'stream') continue;
-          drawFrame(job, decoded);
+          drawFrame(job, drawables);
         } catch (err) {
           console.warn('[LumaPlay] frame decode failed:', err);
         } finally {
