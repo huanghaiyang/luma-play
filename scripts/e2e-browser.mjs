@@ -1,0 +1,349 @@
+#!/usr/bin/env node
+// End-to-end browser check for LumaPlay using the Chrome DevTools Protocol.
+// It drives a headless Chromium-based browser (Edge/Chrome) against a running
+// LumaPlay host, verifying: page load, WebSocket streaming first frame, fake
+// gamepad forwarding, desktop-mouse mode, keyboard/mouse injection counters
+// (host must run with LUMAPLAY_DRY_RUN_INPUT=1), settings panel and screenshots.
+//
+// Usage:
+//   node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=CODE" \
+//        --shot target/ui-shots/web-stream.png [--browser <path to msedge/chrome>]
+//
+// Options: --profile <dir> (default target/e2e-browser-profile), --debug-port 9333,
+//          --no-fail (always exit 0), --panel-shot <path>.
+
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import process from 'node:process';
+
+function parseArgs(argv) {
+  const out = { debugPort: 9333, profile: 'target/e2e-browser-profile', shot: 'target/ui-shots/web-stream.png' };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (!a.startsWith('--')) continue;
+    const key = a.slice(2);
+    const next = argv[i + 1];
+    if (key === 'no-fail') { out.noFail = true; continue; }
+    if (next !== undefined && !next.startsWith('--')) { out[key] = next; i++; }
+  }
+  return out;
+}
+
+const args = parseArgs(process.argv.slice(2));
+if (!args.url) {
+  console.error('missing --url');
+  process.exit(2);
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const browserPath = args.browser || process.env.LUMAPLAY_BROWSER ||
+  ['C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+   'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+   'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+   'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe'].find((p) => fs.existsSync(p));
+if (!browserPath) {
+  console.error('No Edge/Chrome found; pass --browser <path>');
+  process.exit(2);
+}
+
+const profileDir = path.resolve(args.profile);
+fs.mkdirSync(profileDir, { recursive: true });
+const shotPath = path.resolve(args.shot);
+fs.mkdirSync(path.dirname(shotPath), { recursive: true });
+
+const targetUrl = new URL(args.url);
+const apiBase = targetUrl.origin;
+const pairingKey = targetUrl.searchParams.get('key') || '';
+
+const results = [];
+const jsErrors = [];
+function check(name, ok, detail = '') {
+  results.push({ name, ok: !!ok, detail });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? '  — ' + detail : ''}`);
+}
+
+let browser;
+let ws;
+let lastId = 0;
+const pending = new Map();
+const listeners = new Map();
+
+function send(method, params = {}) {
+  const id = ++lastId;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject, method });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+}
+function on(event, fn) {
+  if (!listeners.has(event)) listeners.set(event, []);
+  listeners.get(event).push(fn);
+}
+async function evaluate(expression) {
+  const res = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+  if (res.exceptionDetails) {
+    throw new Error(`evaluate failed: ${res.exceptionDetails.text} ${res.exceptionDetails.exception?.description || ''}`);
+  }
+  return res.result?.value;
+}
+async function waitFor(fn, timeoutMs = 15000, label = 'condition') {
+  const start = Date.now();
+  let last;
+  while (Date.now() - start < timeoutMs) {
+    try {
+      last = await fn();
+      if (last) return last;
+    } catch (e) {
+      last = String(e);
+    }
+    await sleep(120);
+  }
+  throw new Error(`timeout waiting for ${label} (last=${JSON.stringify(last)})`);
+}
+async function apiStatus() {
+  const res = await fetch(`${apiBase}/api/status?key=${encodeURIComponent(pairingKey)}`);
+  if (!res.ok) throw new Error(`status ${res.status}`);
+  return res.json();
+}
+async function clickSelector(selector) {
+  const rect = await evaluate(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height, hidden: el.hidden };
+  })()`);
+  if (!rect || rect.w <= 0 || rect.h <= 0) throw new Error(`selector not clickable: ${selector}`);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: rect.x, y: rect.y });
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
+  return rect;
+}
+async function captureShot(file) {
+  const res = await send('Page.captureScreenshot', { format: 'png' });
+  fs.writeFileSync(file, Buffer.from(res.data, 'base64'));
+}
+
+async function main() {
+  const debugPort = Number(args.debugPort);
+  fs.rmSync(profileDir, { recursive: true, force: true });
+  browser = spawn(browserPath, [
+    '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run', '--no-default-browser-check',
+    '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
+    '--autoplay-policy=no-user-gesture-required',
+    `--remote-debugging-port=${debugPort}`, `--user-data-dir=${profileDir}`,
+    '--window-size=1440,900', 'about:blank',
+  ], { stdio: 'ignore', windowsHide: true });
+
+  let version;
+  for (let i = 0; i < 80; i++) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${debugPort}/json/version`);
+      if (r.ok) { version = await r.json(); break; }
+    } catch (_) { /* retry */ }
+    await sleep(150);
+  }
+  if (!version) throw new Error('browser DevTools endpoint did not start');
+  console.log('browser:', version.Browser);
+
+  const targetRes = await fetch(`http://127.0.0.1:${debugPort}/json/new?about:blank`, { method: 'PUT' });
+  const target = await targetRes.json();
+  ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = (e) => reject(new Error('ws error: ' + e.message)); });
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.id && pending.has(msg.id)) {
+      const p = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(`${p.method}: ${msg.error.message}`));
+      else p.resolve(msg.result);
+    } else if (msg.method) {
+      for (const fn of listeners.get(msg.method) || []) fn(msg.params);
+    }
+  };
+
+  await send('Page.enable');
+  await send('Runtime.enable');
+  await send('Log.enable');
+  await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
+  on('Runtime.exceptionThrown', (p) => {
+    jsErrors.push(p.exceptionDetails?.exception?.description || p.exceptionDetails?.text || 'exception');
+  });
+  on('Runtime.consoleAPICalled', (p) => {
+    if (p.type === 'error') jsErrors.push('console.error: ' + p.args.map((a) => a.value ?? a.description ?? '').join(' '));
+  });
+  on('Log.entryAdded', (p) => {
+    if (p.entry?.level === 'error') jsErrors.push('log: ' + p.entry.text);
+  });
+
+  // Fake a standard gamepad before any page script runs.
+  await send('Page.addScriptToEvaluateOnNewDocument', {
+    source: `(() => {
+      window.__fakePad = {
+        connected: true, id: 'Fake Xbox 360 Controller (STANDARD GAMEPAD)', index: 0, mapping: 'standard',
+        timestamp: performance.now(), axes: [0, 0, 0, 0],
+        buttons: Array.from({ length: 17 }, () => ({ pressed: false, value: 0 })),
+      };
+      const getPads = () => [window.__fakePad];
+      try { Object.defineProperty(navigator, 'getGamepads', { value: getPads, configurable: true }); } catch (_) {}
+    })();`,
+  });
+
+  await send('Page.navigate', { url: args.url });
+  const loaded = await waitFor(async () => {
+    const s = await evaluate(`(() => document.querySelector('#screen-stream') && !document.querySelector('#screen-stream').hidden && document.body.classList.contains('has-frame'))()`);
+    return s ? true : false;
+  }, 20000, 'first streamed frame');
+  check('WebSocket stream shows first frame', loaded);
+
+  // The gamepad poller runs on requestAnimationFrame, so give it a beat to notice the fake pad.
+  await waitFor(async () => {
+    const t = await evaluate(`document.querySelector('#gamepad-label')?.textContent || ''`);
+    return /^手柄 · /.test(t);
+  }, 5000, 'fake gamepad reflected in UI');
+
+  const ui = await evaluate(`(() => {
+    const c = document.querySelector('#stream-canvas');
+    const t = (id) => document.querySelector(id)?.textContent?.trim();
+    return {
+      canvasW: c.width, canvasH: c.height,
+      target: t('#target-name'), conn: t('#conn-label'),
+      gamepad: t('#gamepad-label'), overlayHidden: document.querySelector('#control-overlay').hidden,
+      overlayMiniVisible: !document.querySelector('#control-overlay').hidden && document.querySelector('#overlay-mini').getBoundingClientRect().width > 0,
+      statusHidden: getComputedStyle(document.querySelector('#stage-status')).opacity === '0' || document.querySelector('#stage-status').hidden,
+      title: document.title,
+    };
+  })()`);
+  console.log('ui state:', JSON.stringify(ui));
+  check('canvas has decoded frame dimensions', ui.canvasW > 0 && ui.canvasH > 0, `${ui.canvasW}x${ui.canvasH}`);
+  check('HUD shows target and connected', !!ui.target && ui.target !== '—' && !!ui.conn, `target=${ui.target} conn=${ui.conn}`);
+  check('fake gamepad detected in browser UI', /手柄|Xbox|Fake/i.test(ui.gamepad || '') && !/未检测到/.test(ui.gamepad || ''), ui.gamepad);
+
+  await captureShot(shotPath);
+  console.log('saved screenshot:', shotPath);
+
+  const before = await apiStatus();
+  check('status reports input_metrics', !!before.input_metrics, JSON.stringify(before.input_metrics));
+
+  // Gamepad change should produce packets on the host.
+  await evaluate(`(() => {
+    const p = window.__fakePad;
+    p.axes[0] = 0.85; p.axes[1] = -0.4;
+    p.buttons[0] = { pressed: true, value: 1 };
+    p.buttons[6] = { pressed: true, value: 0.6 };
+    p.buttons[7] = { pressed: false, value: 0.25 };
+  })()`);
+  // Headless rendering can run requestAnimationFrame slowly, so poll for the packet.
+  let padDelta = 0;
+  try {
+    await waitFor(async () => {
+      const st = await apiStatus();
+      padDelta = (st.input_metrics?.gamepad_packets || 0) - (before.input_metrics?.gamepad_packets || 0);
+      return padDelta > 0;
+    }, 5000, 'gamepad packets forwarded to host');
+  } catch (_) { /* reported by the check below */ }
+  const afterPad = await apiStatus();
+  padDelta = (afterPad.input_metrics?.gamepad_packets || 0) - (before.input_metrics?.gamepad_packets || 0);
+  check('gamepad state is forwarded to host', padDelta > 0, `packets +${padDelta}`);
+
+  // Switch to desktop mouse mode and enable control without pointer lock.
+  await clickSelector('[data-mode="desktop"]');
+  await sleep(150);
+  await clickSelector('#overlay-mini');
+  await sleep(250);
+  const ctrl = await evaluate(`({ active: document.body.classList.contains('control-active'), label: document.querySelector('#control-label').textContent.trim(), mode: [...document.querySelectorAll('#mouse-mode button')].find(b => b.classList.contains('active'))?.dataset.mode, overlayHidden: document.querySelector('#control-overlay').hidden })`);
+  console.log('control state:', JSON.stringify(ctrl));
+  check('desktop mouse mode enables control', ctrl.active && ctrl.mode === 'desktop', JSON.stringify(ctrl));
+
+  const metricsBefore = (await apiStatus()).input_metrics;
+  // Keyboard: keydown + keyup for KeyW.
+  await send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'w', code: 'KeyW', windowsVirtualKeyCode: 87, nativeVirtualKeyCode: 87 });
+  await sleep(60);
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'w', code: 'KeyW', windowsVirtualKeyCode: 87, nativeVirtualKeyCode: 87 });
+  await sleep(120);
+  // Mouse: absolute move, button down/up, wheel, relative move.
+  const canvasRect = await evaluate(`(() => { const r = document.querySelector('#stream-canvas').getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height }; })()`);
+  const cx = canvasRect.x + canvasRect.w * 0.5;
+  const cy = canvasRect.y + canvasRect.h * 0.5;
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: canvasRect.x + canvasRect.w * 0.25, y: canvasRect.y + canvasRect.h * 0.3, buttons: 0 });
+  await sleep(60);
+  await send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: cx, y: cy, buttons: 0 });
+  await sleep(60);
+  await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: cx, y: cy, button: 'left', buttons: 1, clickCount: 1 });
+  await sleep(60);
+  await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cx, y: cy, button: 'left', buttons: 0, clickCount: 1 });
+  await sleep(60);
+  await send('Input.dispatchMouseEvent', { type: 'mouseWheel', x: cx, y: cy, deltaX: 0, deltaY: -120 });
+  await sleep(250);
+  const metricsAfter = (await apiStatus()).input_metrics;
+  const keyDelta = (metricsAfter.keys_injected || 0) - (metricsBefore.keys_injected || 0);
+  const mouseDelta = (metricsAfter.mouse_injected || 0) - (metricsBefore.mouse_injected || 0);
+  check('keyboard events injected on host', keyDelta >= 2, `keys +${keyDelta}`);
+  check('mouse events injected on host', mouseDelta >= 2, `mouse +${mouseDelta}`);
+
+  // Release and verify control toggle off.
+  await clickSelector('#btn-control');
+  await sleep(200);
+  const ctrlOff = await evaluate(`({ active: document.body.classList.contains('control-active'), label: document.querySelector('#control-label').textContent.trim() })`);
+  check('control can be turned off from dock', !ctrlOff.active, JSON.stringify(ctrlOff));
+
+  // Settings panel + screenshot.
+  await clickSelector('#btn-settings');
+  await sleep(300);
+  const panel = await evaluate(`(() => {
+    const p = document.querySelector('#panel-settings');
+    const cs = getComputedStyle(p); const r = p.getBoundingClientRect();
+    const top = document.elementFromPoint(r.left + r.width / 2, r.top + 30);
+    return { hidden: p.hidden, visible: r.width > 0, rect: [r.x, r.y, r.width, r.height], opacity: cs.opacity, display: cs.display, zIndex: cs.zIndex, transform: cs.transform, animation: cs.animationName, topEl: top ? (top.id || top.className) : null, anims: document.getAnimations().map(a => [a.animationName, a.playState, Math.round(a.currentTime || 0)]), label: p.querySelector('#val-width')?.textContent, fps: p.querySelector('#val-fps')?.textContent, quality: p.querySelector('#val-quality')?.textContent };
+  })()`);
+  check('quality panel opens', !panel.hidden && panel.visible, `rect=${JSON.stringify(panel.rect)} opacity=${panel.opacity} display=${panel.display} anim=${panel.animation} topEl=${panel.topEl} anims=${JSON.stringify(panel.anims)}`);
+  if (args['panel-shot']) {
+    await sleep(400);
+    await evaluate(`(() => { try { document.getAnimations().forEach(a => a.finish()); } catch (_) {} })()`);
+    await sleep(150);
+    const ps = path.resolve(args['panel-shot']);
+    fs.mkdirSync(path.dirname(ps), { recursive: true });
+    await captureShot(ps);
+    console.log('saved screenshot:', ps);
+  }
+  await clickSelector('[data-close-panel]');
+  await sleep(200);
+
+  // Help panel.
+  await clickSelector('#btn-help');
+  await sleep(250);
+  const help = await evaluate(`(() => { const p = document.querySelector('#panel-help'); return { hidden: p.hidden, backend: document.querySelector('#help-backend-label')?.textContent, rows: document.querySelectorAll('#mapping-grid > *').length }; })()`);
+  check('help panel opens with mapping info', !help.hidden && help.rows > 0, JSON.stringify(help));
+
+  check('no browser JS errors', jsErrors.length === 0, jsErrors.slice(0, 4).join(' | '));
+}
+
+let exitCode = 1;
+try {
+  await main();
+  exitCode = results.every((r) => r.ok) || args.noFail ? 0 : 1;
+} catch (e) {
+  console.error('E2E fatal:', e.message || e);
+  console.error('jsErrors:', jsErrors.slice(0, 10));
+  try {
+    const dbg = await evaluate(`(() => ({
+      href: location.href, title: document.title, bodyClass: document.body.className,
+      connectHidden: document.querySelector('#screen-connect')?.hidden,
+      streamHidden: document.querySelector('#screen-stream')?.hidden,
+      connectError: document.querySelector('#connect-error')?.textContent,
+      statusTitle: document.querySelector('#status-title')?.textContent,
+      statusSub: document.querySelector('#status-sub')?.textContent,
+      connectBtnText: document.querySelector('#connect-btn')?.textContent,
+      stageStatusClass: document.querySelector('#stage-status')?.className,
+    }))()`);
+    console.error('page debug:', JSON.stringify(dbg));
+  } catch (_) { /* ignore */ }
+  exitCode = 2;
+} finally {
+  try { if (ws) ws.close(); } catch (_) { /* ignore */ }
+  try { browser?.kill(); } catch (_) { /* ignore */ }
+  await sleep(300);
+  try { browser?.kill('SIGKILL'); } catch (_) { /* ignore */ }
+  console.log(`SUMMARY pass=${results.filter((r) => r.ok).length} fail=${results.filter((r) => !r.ok).length} errors=${jsErrors.length}`);
+  process.exit(exitCode);
+}

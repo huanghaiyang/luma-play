@@ -1,0 +1,9 @@
+# Build output
+/target/
+
+# Runtime data (game library, settings, covers)
+/data/
+
+# Scratch / local artifacts
+/.scratch/
+*.log

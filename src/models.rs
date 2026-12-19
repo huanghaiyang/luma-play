@@ -1,0 +1,212 @@
+use serde::{Deserialize, Serialize};
+
+pub const APP_NAME: &str = "LumaPlay";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const PROTOCOL_VERSION: u32 = 1;
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct GameEntry {
+    pub id: String,
+    pub name: String,
+    /// Absolute path to an executable, shortcut or script.
+    pub path: String,
+    #[serde(default)]
+    pub args: String,
+    /// Empty means: use the directory that contains the game.
+    #[serde(default)]
+    pub working_dir: String,
+    /// File name inside `<data_dir>/covers/`.
+    #[serde(default)]
+    pub cover: Option<String>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub last_played: Option<i64>,
+    #[serde(default)]
+    pub play_count: u32,
+    #[serde(default = "default_true")]
+    pub auto_capture: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GamepadMode {
+    /// Prefer ViGEm virtual Xbox controller, fall back to keyboard/mouse mapping.
+    #[default]
+    Auto,
+    /// Force ViGEm (still reports a clear fallback if the driver is missing).
+    Vigem,
+    /// Always translate the browser gamepad into keyboard and mouse input.
+    Keyboard,
+    /// Ignore gamepad input from clients.
+    Off,
+}
+
+impl GamepadMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动（优先原生手柄）",
+            Self::Vigem => "Xbox 虚拟手柄（ViGEm）",
+            Self::Keyboard => "键鼠映射",
+            Self::Off => "关闭",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub port: u16,
+    pub fps: u32,
+    /// 0 = native resolution, otherwise downscale so width <= stream_width.
+    pub stream_width: u32,
+    pub jpeg_quality: u8,
+    pub capture_cursor: bool,
+    pub auto_capture_game: bool,
+    pub minimize_on_launch: bool,
+    pub gamepad_mode: GamepadMode,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            port: 8765,
+            fps: 60,
+            stream_width: 1600,
+            jpeg_quality: 80,
+            capture_cursor: true,
+            auto_capture_game: true,
+            minimize_on_launch: true,
+            gamepad_mode: GamepadMode::Auto,
+        }
+    }
+}
+
+impl Settings {
+    pub fn sanitize(&mut self) {
+        if self.port == 0 {
+            self.port = 8765;
+        }
+        self.fps = self.fps.clamp(15, 60);
+        self.stream_width = sanitize_width(self.stream_width);
+        self.jpeg_quality = self.jpeg_quality.clamp(40, 95);
+    }
+}
+
+pub fn sanitize_width(width: u32) -> u32 {
+    if width == 0 {
+        0
+    } else {
+        width.clamp(640, 3840)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncoderConfig {
+    pub fps: u32,
+    pub max_width: u32,
+    pub quality: u8,
+}
+
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        Self {
+            fps: 60,
+            max_width: 1600,
+            quality: 80,
+        }
+    }
+}
+
+impl EncoderConfig {
+    pub fn from_settings(s: &Settings) -> Self {
+        Self {
+            fps: s.fps,
+            max_width: s.stream_width,
+            quality: s.jpeg_quality,
+        }
+    }
+
+    pub fn sanitize(mut self) -> Self {
+        self.fps = self.fps.clamp(15, 60);
+        self.max_width = sanitize_width(self.max_width);
+        self.quality = self.quality.clamp(40, 95);
+        self
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CaptureTarget {
+    Monitor { device: String },
+    Window { hwnd: i64, pid: u32, title: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    pub hwnd: i64,
+    pub title: String,
+    pub pid: u32,
+    pub process_name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MonitorInfo {
+    /// Stable Win32 device name, e.g. `\\.\DISPLAY1`.
+    pub id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+impl MonitorInfo {
+    pub fn label(&self) -> String {
+        let name = if self.name.trim().is_empty() {
+            "显示器"
+        } else {
+            self.name.trim()
+        };
+        format!("{} · {}×{}{}", name, self.width, self.height, if self.primary { "（主显示器）" } else { "" })
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GamepadBackend {
+    Vigem,
+    Keyboard,
+    Off,
+}
+
+impl GamepadBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vigem => "vigem",
+            Self::Keyboard => "keyboard",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vigem => "Xbox 360 虚拟手柄（ViGEm）",
+            Self::Keyboard => "键鼠映射模式",
+            Self::Off => "已关闭",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RunningGame {
+    pub game_id: String,
+    pub name: String,
+    pub exe_name: String,
+    pub pid: Option<u32>,
+    pub started_at: i64,
+}

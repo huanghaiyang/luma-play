@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#070912">
+  <meta name="color-scheme" content="dark">
+  <title>LumaPlay · 局域网串流</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<!-- ===== SVG 图标库 ===== -->
+<svg class="svg-sprite" width="0" height="0" aria-hidden="true" focusable="false">
+  <defs>
+    <linearGradient id="brand-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8b6bff"/><stop offset="1" stop-color="#2ee6d6"/>
+    </linearGradient>
+    <symbol id="i-logo" viewBox="0 0 40 40">
+      <rect x="1.5" y="1.5" width="37" height="37" rx="11" fill="#0d1020" stroke="rgba(255,255,255,.14)"/>
+      <path d="M15.5 11.8v16.4c0 .8.9 1.3 1.6.9l13-8.2c.6-.4.6-1.4 0-1.8l-13-8.2c-.7-.4-1.6.1-1.6.9z" fill="url(#brand-grad)"/>
+      <path d="M9.5 15.8c1.1-3.2 3.4-5.6 6.3-6.9" fill="none" stroke="rgba(46,230,214,.55)" stroke-width="1.8" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7.5 5.2v13.6c0 .8.9 1.3 1.6.9l11-6.8c.6-.4.6-1.3 0-1.7l-11-6.9c-.7-.4-1.6.1-1.6.9z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2.2"/><path d="M8 21h8M12 17v4"/></symbol>
+    <symbol id="i-gamepad" viewBox="0 0 24 24"><path d="M7 7h10a5 5 0 0 1 4.6 7l-1.1 2.6a2.3 2.3 0 0 1-3.9.7L14.4 15H9.6l-2.2 2.3a2.3 2.3 0 0 1-3.9-.7L2.4 14A5 5 0 0 1 7 7z"/><path d="M7 10.5v4M5 12.5h4M15.5 11.5h.01M18 13.5h.01"/></symbol>
+    <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.4"/><path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17.5 10h.01M8 14h8"/></symbol>
+    <symbol id="i-mouse" viewBox="0 0 24 24"><rect x="6.5" y="2.8" width="11" height="18.4" rx="5.5"/><path d="M12 7v4"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2.5 4.5 13.6H11l-1 7.9 9-11.6h-6.6z"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 21.5s7.6-3.8 7.6-9.5V5.3L12 2.4 4.4 5.3V12c0 5.7 7.6 9.5 7.6 9.5z"/><path d="m8.8 11.8 2.2 2.2 4.3-4.5"/></symbol>
+    <symbol id="i-fullscreen" viewBox="0 0 24 24"><path d="M8.5 3.5H5.5a2 2 0 0 0-2 2v3M15.5 3.5h3a2 2 0 0 1 2 2v3M8.5 20.5h-3a2 2 0 0 1-2-2v-3M15.5 20.5h3a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="i-shrink" viewBox="0 0 24 24"><path d="M8.5 3.5v3a2 2 0 0 1-2 2h-3M15.5 3.5v3a2 2 0 0 0 2 2h3M8.5 20.5v-3a2 2 0 0 0-2-2h-3M15.5 20.5v-3a2 2 0 0 1 2-2h3"/></symbol>
+    <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2.8v9.4M18.2 6.4a8.6 8.6 0 1 1-12.4 0"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-6.5M4 10.5V3M12 21v-9M12 8V3M20 21v-4.5M20 12.5V3M1.5 14.5h5M9.5 8h5M17.5 16.5h5"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.2 9.2a2.9 2.9 0 0 1 5.6.9c0 1.9-2.8 2.6-2.8 4.1M12 17.3h.01"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.8" cy="15.8" r="4.2"/><path d="m10.8 12.8 8.4-8.4M15 5.2l3.2 3.2M17.8 8l2.2 2.2"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 0 1-14.7 5.9L3.5 15.6M3.5 12a8.5 8.5 0 0 1 14.7-5.9l2.3 2.3"/><path d="M3.5 20.5v-5h5M20.5 3.5v5h-5"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M18.5 15.5 19.3 18l2.2.8-2.2.8-.8 2.4-.8-2.4-2.2-.8 2.2-.8z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.2 4.2L19 6.8"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.7h.01"/></symbol>
+    <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2.5 9a14 14 0 0 1 19 0M5.8 12.5a9.4 9.4 0 0 1 12.4 0M9 15.8a4.6 4.6 0 0 1 6 0"/><circle cx="12" cy="19" r="1" fill="currentColor" stroke="none"/></symbol>
+  </defs>
+</svg>
+
+<div id="app">
+  <!-- 环境光效 -->
+  <div class="ambient" aria-hidden="true">
+    <div class="orb orb-a"></div>
+    <div class="orb orb-b"></div>
+    <div class="orb orb-c"></div>
+    <div class="grid-fade"></div>
+  </div>
+
+  <!-- ============================================================ -->
+  <!-- 连接界面                                                      -->
+  <!-- ============================================================ -->
+  <section id="screen-connect" class="screen connect-screen">
+    <header class="connect-top">
+      <div class="brand">
+        <svg class="brand-mark"><use href="#i-logo"/></svg>
+        <div class="brand-text"><strong>LumaPlay</strong><span>局域网串流启动器</span></div>
+      </div>
+      <div class="top-pill"><i class="pulse-dot"></i> 本地局域网 · 无需安装客户端</div>
+    </header>
+
+    <main class="connect-layout">
+      <div class="connect-copy">
+        <div class="eyebrow"><span class="eyebrow-line"></span> BROWSER → WINDOWS 11</div>
+        <h1>在 Mac 浏览器里，<br><span class="grad-text">直接开玩 PC 游戏。</span></h1>
+        <p class="lead">LumaPlay 把你的 Windows 主机变成一台私人云游戏主机。打开浏览器、输入配对码，画面、键盘、鼠标与手柄一步直达。</p>
+
+        <div class="feature-grid">
+          <div class="feature">
+            <div class="feature-ic"><svg><use href="#i-bolt"/></svg></div>
+            <div><b>低延迟直连</b><span>局域网直传，始终丢弃旧帧，只显示最新画面。</span></div>
+          </div>
+          <div class="feature">
+            <div class="feature-ic"><svg><use href="#i-keyboard"/></svg></div>
+            <div><b>原生键鼠输入</b><span>扫描码级键盘注入，兼容游戏 RawInput 与桌面操作。</span></div>
+          </div>
+          <div class="feature">
+            <div class="feature-ic"><svg><use href="#i-gamepad"/></svg></div>
+            <div><b>手柄即插即玩</b><span>Mac 上的 Xbox / PS / Switch 手柄可映射为虚拟 Xbox 360。</span></div>
+          </div>
+          <div class="feature">
+            <div class="feature-ic"><svg><use href="#i-shield"/></svg></div>
+            <div><b>私有且安全</b><span>数据不出局域网，每次启动随机生成 6 位配对码。</span></div>
+          </div>
+        </div>
+
+        <ol class="steps">
+          <li><span class="step-no">01</span><div><b>在 Windows 启动器添加游戏</b><p>选择 <code>.exe</code> 或快捷方式，一键启动并自动切换到游戏窗口。</p></div></li>
+          <li><span class="step-no">02</span><div><b>用浏览器打开本页并配对</b><p>扫码或输入启动器上显示的 6 位配对码。</p></div></li>
+          <li><span class="step-no">03</span><div><b>全屏开玩</b><p>支持键盘、鼠标与手柄；按 <kbd>Esc</kbd> 随时释放鼠标。</p></div></li>
+        </ol>
+      </div>
+
+      <div class="connect-panel glass">
+        <div class="panel-aurora" aria-hidden="true"></div>
+        <div class="connect-panel-head">
+          <span class="chip chip-live"><i></i> 等待配对</span>
+          <h2>连接到 Windows 主机</h2>
+          <p>配对码显示在 Windows 启动器的「串流与连接」页面。</p>
+        </div>
+
+        <form id="connect-form" class="connect-form" autocomplete="off" novalidate>
+          <label for="code-input">6 位配对码</label>
+          <div class="code-field">
+            <svg><use href="#i-key"/></svg>
+            <input id="code-input" name="code" type="text" inputmode="text" maxlength="8" placeholder="ABC123"
+                   autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="connect-error">
+          </div>
+          <div id="connect-error" class="form-error" role="alert" aria-live="polite"></div>
+          <button type="submit" id="connect-btn" class="btn btn-primary btn-lg">
+            <span class="btn-label">连接主机</span>
+            <svg><use href="#i-arrow"/></svg>
+            <span class="btn-spinner" aria-hidden="true"></span>
+          </button>
+        </form>
+
+        <div class="host-line">
+          <svg><use href="#i-monitor"/></svg>
+          <span>当前访问地址</span>
+          <code id="host-address">…</code>
+        </div>
+
+        <div class="preview-card" aria-hidden="true">
+          <div class="preview-top">
+            <span class="dots"><i></i><i></i><i></i></span>
+            <span>LumaPlay Stream</span>
+            <span class="preview-live"><i></i> 60 FPS</span>
+          </div>
+          <div class="preview-stage">
+            <div class="scene-sky"></div>
+            <div class="scene-sun"></div>
+            <div class="scene-stars"></div>
+            <div class="scene-hill h-back"></div>
+            <div class="scene-hill h-front"></div>
+            <div class="scene-ground"></div>
+            <div class="scene-glow"></div>
+            <div class="preview-hud">
+              <span><svg><use href="#i-wifi"/></svg> 12 ms</span>
+              <span>6.8 Mbps</span>
+              <span>1600 × 900</span>
+            </div>
+            <div class="preview-play"><svg><use href="#i-play"/></svg></div>
+            <div class="float-chip fc-pad"><svg><use href="#i-gamepad"/></svg> Xbox 手柄已连接</div>
+            <div class="float-chip fc-keys"><svg><use href="#i-keyboard"/></svg> W A S D</div>
+          </div>
+        </div>
+
+        <p class="panel-foot"><svg><use href="#i-shield"/></svg> 画面与输入仅在局域网内传输，配对码每次启动随机生成。</p>
+      </div>
+    </main>
+
+    <footer class="connect-footer">
+      <span>LumaPlay · Rust 局域网串流启动器</span>
+      <span>推荐使用 Safari 15+ / Chrome / Edge / Firefox 最新版本</span>
+    </footer>
+  </section>
+
+  <!-- ============================================================ -->
+  <!-- 串流界面                                                      -->
+  <!-- ============================================================ -->
+  <section id="screen-stream" class="screen stream-screen" hidden>
+    <div class="stage" id="stage">
+      <canvas id="stream-canvas" tabindex="0" aria-label="远程游戏画面"></canvas>
+    </div>
+
+    <!-- 画面状态遮罩（首帧 / 启动 / 暂停 / 窗口关闭 / 错误） -->
+    <div id="stage-status" class="stage-status">
+      <div class="status-card glass-strong">
+        <div class="status-spinner" id="status-spinner"></div>
+        <div class="status-icon" id="status-icon" hidden><svg><use href="#i-monitor"/></svg></div>
+        <h2 id="status-title">正在接收主机画面…</h2>
+        <p id="status-sub">正在与主机协商画面，请稍候</p>
+      </div>
+    </div>
+
+    <!-- 控制引导遮罩 -->
+    <div id="control-overlay" class="control-overlay" hidden>
+      <div class="control-card glass-strong">
+        <div class="control-icon"><svg><use href="#i-mouse"/></svg></div>
+        <h2 id="control-title">点击画面开始控制</h2>
+        <p id="control-sub">鼠标将被锁定用于游戏，按 <kbd>Esc</kbd> 可随时释放。键盘、鼠标与手柄输入会直接发送到 Windows 主机。</p>
+        <div class="control-actions">
+          <button id="overlay-play" class="btn btn-primary" type="button"><svg><use href="#i-fullscreen"/></svg><span>全屏开玩</span></button>
+          <button id="overlay-mini" class="btn btn-ghost" type="button">仅启用控制</button>
+        </div>
+        <div class="control-meta">
+          <span><i class="dot-ok"></i> 主机画面：<b id="overlay-target">—</b></span>
+          <span>控制模式：<b id="overlay-mode">鼠标锁定</b></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 顶部 HUD -->
+    <header id="hud-top" class="hud hud-top glass">
+      <div class="hud-left">
+        <div class="brand brand-sm">
+          <svg class="brand-mark"><use href="#i-logo"/></svg>
+        </div>
+        <span class="hud-sep"></span>
+        <span class="conn-pill" id="conn-pill"><i></i><span id="conn-label">已连接</span></span>
+        <span class="hud-chip" id="target-chip" title="当前采集目标">
+          <svg><use href="#i-monitor"/></svg><span id="target-name">—</span>
+        </span>
+        <span class="hud-chip game-chip" id="running-chip" hidden title="正在运行的游戏">
+          <svg><use href="#i-play"/></svg><span id="running-name"></span>
+        </span>
+      </div>
+      <div class="hud-right">
+        <div class="hud-stat" title="网络往返延迟"><span>延迟</span><b id="stat-latency">—</b></div>
+        <div class="hud-stat" title="本机解码帧率"><span>FPS</span><b id="stat-fps">—</b></div>
+        <div class="hud-stat hide-sm" title="视频码率"><span>码率</span><b id="stat-bitrate">—</b></div>
+        <div class="hud-stat hide-md" title="当前输出分辨率"><span>输出</span><b id="stat-res">—</b></div>
+        <span class="hud-sep"></span>
+        <button id="btn-fullscreen" class="icon-btn" type="button" title="进入 / 退出全屏" aria-label="切换全屏">
+          <svg><use href="#i-fullscreen"/></svg>
+        </button>
+        <button id="btn-disconnect" class="icon-btn danger" type="button" title="断开连接" aria-label="断开连接">
+          <svg><use href="#i-power"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- 底部控制栏 -->
+    <div id="dock-wrap" class="dock-wrap">
+      <div class="dock glass" id="dock">
+        <div class="dock-group">
+          <button id="btn-control" class="dock-btn accent" type="button" title="开启或停止键鼠控制">
+            <svg><use href="#i-mouse"/></svg><span id="control-label">开始控制</span>
+          </button>
+          <div class="segmented" id="mouse-mode" role="group" aria-label="鼠标模式">
+            <button type="button" data-mode="locked" title="锁定鼠标，适合 3D 游戏（相对位移）">鼠标锁定</button>
+            <button type="button" data-mode="desktop" title="直接点击远程桌面（绝对位置）">桌面鼠标</button>
+          </div>
+        </div>
+        <span class="dock-sep"></span>
+        <div class="dock-group">
+          <span class="pad-chip" id="gamepad-chip" title="手柄状态">
+            <i></i><svg><use href="#i-gamepad"/></svg><span id="gamepad-label">未检测到手柄</span>
+          </span>
+          <button id="btn-settings" class="dock-btn" type="button" title="画质与鼠标灵敏度">
+            <svg><use href="#i-sliders"/></svg><span>画质</span>
+          </button>
+          <button id="btn-help" class="dock-btn" type="button" title="操作说明与手柄映射">
+            <svg><use href="#i-help"/></svg><span>操作说明</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 画质设置面板 -->
+    <aside id="panel-settings" class="side-panel glass-strong" hidden aria-label="画质与操控设置">
+      <div class="side-panel-head">
+        <div>
+          <span class="eyebrow-sm">STREAM QUALITY</span>
+          <h3>画质与操控</h3>
+        </div>
+        <button class="icon-btn sm" type="button" data-close-panel aria-label="关闭设置"><svg><use href="#i-x"/></svg></button>
+      </div>
+
+      <div class="preset-row" role="group" aria-label="画质预设">
+        <button type="button" class="preset" data-preset="smooth"><b>流畅</b><span>720p · 60 FPS</span></button>
+        <button type="button" class="preset" data-preset="balanced"><b>均衡</b><span>900p · 60 FPS</span></button>
+        <button type="button" class="preset" data-preset="sharp"><b>清晰</b><span>1080p · 45 FPS</span></button>
+      </div>
+
+      <div class="field">
+        <div class="field-head"><label for="set-width">分辨率上限</label><span id="val-width">1600 px</span></div>
+        <select id="set-width">
+          <option value="960">960 px · 540p 级别（最省带宽）</option>
+          <option value="1280">1280 px · 720p 级别（推荐）</option>
+          <option value="1600">1600 px · 900p 级别</option>
+          <option value="1920">1920 px · 1080p 级别</option>
+          <option value="0">原始分辨率（不缩放）</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <div class="field-head"><label for="set-fps">目标帧率</label><span id="val-fps">60 FPS</span></div>
+        <input id="set-fps" type="range" min="15" max="60" step="5" value="60">
+      </div>
+
+      <div class="field">
+        <div class="field-head"><label for="set-quality">JPEG 画质</label><span id="val-quality">80</span></div>
+        <input id="set-quality" type="range" min="40" max="95" step="1" value="80">
+      </div>
+
+      <div class="field-note" id="set-note">调整会立即应用到正在运行的串流。主机编码耗时：—</div>
+
+      <div class="field-divider"></div>
+
+      <div class="field">
+        <div class="field-head"><label for="set-sens">鼠标灵敏度</label><span id="val-sens">1.00×</span></div>
+        <input id="set-sens" type="range" min="0.3" max="3" step="0.05" value="1">
+        <p class="field-hint">仅影响「鼠标锁定」模式下的相对移动，不影响桌面鼠标。</p>
+      </div>
+    </aside>
+
+    <!-- 操作说明面板 -->
+    <aside id="panel-help" class="side-panel glass-strong" hidden aria-label="操作说明">
+      <div class="side-panel-head">
+        <div>
+          <span class="eyebrow-sm">CONTROLS &amp; GAMEPAD</span>
+          <h3>操作说明</h3>
+        </div>
+        <button class="icon-btn sm" type="button" data-close-panel aria-label="关闭说明"><svg><use href="#i-x"/></svg></button>
+      </div>
+
+      <section class="help-section">
+        <h4><svg><use href="#i-keyboard"/></svg> 键盘与鼠标</h4>
+        <ul class="help-list">
+          <li>点击画面接管键鼠；<kbd>Esc</kbd> 释放鼠标并暂停键鼠输入，再次点击画面继续。</li>
+          <li><b>鼠标锁定</b>：适合第一人称 / 3D 游戏，发送相对位移，隐藏本机指针。</li>
+          <li><b>桌面鼠标</b>：像远程桌面一样点击 Windows 界面，主机把指针限制在当前采集画面内。</li>
+          <li>滚轮、中键、右键、侧键都会转发；窗口失焦或断开时自动释放全部按键，不会卡键。</li>
+          <li>正在输入配对码或调整画质滑杆时，键盘不会发送到主机。</li>
+        </ul>
+      </section>
+
+      <section class="help-section">
+        <h4><svg><use href="#i-gamepad"/></svg> 手柄</h4>
+        <div class="pad-status" id="help-pad-status">
+          <i></i><div><b id="help-pad-title">未检测到手柄</b><span id="help-pad-sub">通过 USB 或蓝牙连接手柄，然后按任意键</span></div>
+        </div>
+        <p>支持采用标准映射的 Xbox、PlayStation、Switch Pro 等手柄。macOS 上建议使用 Chrome / Edge，Safari 需在系统设置中允许浏览器读取游戏控制器。</p>
+        <div class="pad-backend" id="help-backend">
+          <b>主机手柄后端：</b><span id="help-backend-label">—</span>
+          <p id="help-backend-reason">—</p>
+        </div>
+        <div class="mapping-grid" id="mapping-grid">
+          <span>左摇杆</span><b>W A S D</b>
+          <span>右摇杆</span><b>鼠标移动</b>
+          <span>LT / RT</span><b>鼠标左键 / 右键</b>
+          <span>A / B / X / Y</span><b>空格 / Ctrl / R / E</b>
+          <span>LB / RB</span><b>Q / F</b>
+          <span>十字键</span><b>方向键</b>
+          <span>Start / Back</span><b>Esc / Tab</b>
+          <span>L3 / R3 / Guide</span><b>Shift / C / Enter</b>
+        </div>
+        <p class="field-hint" id="mapping-note">当前为主机「键鼠映射」模式；在 Windows 安装 ViGEmBus 驱动后将自动升级为原生 Xbox 360 虚拟手柄。</p>
+      </section>
+
+      <section class="help-section">
+        <h4><svg><use href="#i-info"/></svg> 游玩小贴士</h4>
+        <ul class="help-list">
+          <li>建议游戏使用「无边框窗口」或「窗口化全屏」；独占全屏可能导致捕获黑屏或无法注入输入。</li>
+          <li>点击右上角全屏按钮进入沉浸模式；鼠标锁定后 HUD 会自动隐藏，按 <kbd>Esc</kbd> 恢复。</li>
+          <li>画面卡顿时，在「画质」里选择「流畅 720p」或降低帧率 / 画质。</li>
+        </ul>
+      </section>
+    </aside>
+
+    <!-- 重连遮罩 -->
+    <div id="reconnect-overlay" class="reconnect-overlay" hidden>
+      <div class="status-card glass-strong">
+        <div class="status-spinner"></div>
+        <h2>连接已断开</h2>
+        <p id="reconnect-sub">正在尝试重新连接 Windows 主机…</p>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </section>
+</div>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>
