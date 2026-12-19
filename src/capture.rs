@@ -1,18 +1,24 @@
 //! Screen / window capture pipeline.
 //!
-//! Frames are captured with Windows Graphics Capture (via `windows-capture`), converted to
-//! JPEG in the capture callback and published as the single latest frame. Browser clients
-//! always pull the newest frame, so a slow client can never build up latency.
+//! Frames are captured with Windows Graphics Capture (via `windows-capture`), scaled and
+//! converted to NV12 on a dedicated high-priority worker thread, then encoded to H.264 by
+//! the Media Foundation encoder MFT. Every encoded access unit is packaged as a single
+//! `moof` + `mdat` fragment and broadcast immediately to browser clients, which append
+//! fragments to a Media Source Extensions `SourceBuffer`.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Condvar, Mutex, RwLock};
 use rayon::prelude::*;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::broadcast;
+
+use crate::h264::{self, H264Encoder};
+use crate::models::{CaptureTarget, EncoderConfig};
+use crate::winutil::{self, TargetGeometry};
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
@@ -28,33 +34,48 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
-use crate::models::{CaptureTarget, EncoderConfig};
-use crate::winutil::{self, TargetGeometry};
-
 pub type CaptureError = Box<dyn std::error::Error + Send + Sync>;
 type SessionControl = CaptureControl<CaptureSession, CaptureError>;
 
-pub struct EncodedTile {
-    /// Top edge of this horizontal strip in output coordinates.
-    pub y: u16,
-    pub height: u16,
-    pub data: Vec<u8>,
-}
-
-pub struct EncodedFrame {
-    pub seq: u64,
+/// Stream initialization segment for a single H.264 encoder session.
+pub struct StreamInit {
+    /// Monotonic stream id; increments whenever the encoder is recreated.
+    pub stream_id: u32,
     pub width: u16,
     pub height: u16,
-    /// Unix epoch milliseconds.
-    pub ts_ms: u64,
-    /// Horizontally split JPEG tiles (top to bottom). Each tile is a complete JPEG.
-    pub tiles: Vec<EncodedTile>,
+    pub fps: u32,
+    pub bitrate: u32,
+    /// `ftyp` + `moov` (including `avcC`) consumed by MSE when opening the SourceBuffer.
+    pub init: Vec<u8>,
 }
 
-struct RawFrame {
-    width: u32,
-    height: u32,
-    data: Vec<u8>,
+/// One encoded H.264 access unit wrapped in a single-sample fMP4 fragment.
+pub struct EncodedFrame {
+    pub stream_id: u32,
+    /// Monotonic per-stream fragment sequence number.
+    pub seq: u32,
+    /// Unix epoch milliseconds when the fragment was produced.
+    pub ts_ms: u64,
+    pub keyframe: bool,
+    /// Concatenated `moof` + `mdat` boxes ready to append to a SourceBuffer.
+    pub payload: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub enum StreamEvent {
+    Init(Arc<StreamInit>),
+    Frame(Arc<EncodedFrame>),
+}
+
+pub struct ClientBacklog {
+    pub init: Option<Arc<StreamInit>>,
+    pub frames: Vec<Arc<EncodedFrame>>,
+}
+
+struct StreamCache {
+    init: Option<Arc<StreamInit>>,
+    /// Fragments from the most recent keyframe up to the newest frame.
+    gop: Vec<Arc<EncodedFrame>>,
 }
 
 #[derive(Clone, Debug)]
@@ -69,6 +90,7 @@ pub struct CaptureSnapshot {
     pub encode_ms: f32,
     pub readback_ms: f32,
     pub frame_seq: u64,
+    pub bitrate_kbps: u32,
 }
 
 impl Default for CaptureSnapshot {
@@ -84,6 +106,7 @@ impl Default for CaptureSnapshot {
             encode_ms: 0.0,
             readback_ms: 0.0,
             frame_seq: 0,
+            bitrate_kbps: 0,
         }
     }
 }
@@ -101,6 +124,8 @@ impl CaptureSnapshot {
             "encode_ms": (self.encode_ms * 10.0).round() / 10.0,
             "readback_ms": (self.readback_ms * 10.0).round() / 10.0,
             "frame_seq": self.frame_seq,
+            "codec": "h264",
+            "bitrate_kbps": self.bitrate_kbps,
             "fps_limit": cfg.fps,
             "max_width": cfg.max_width,
             "quality": cfg.quality,
@@ -111,10 +136,11 @@ impl CaptureSnapshot {
 pub struct CaptureShared {
     pub config: RwLock<EncoderConfig>,
     pub active_clients: AtomicUsize,
-    latest: RwLock<Option<Arc<EncodedFrame>>>,
-    raw_cache: Mutex<Option<RawFrame>>,
+    stream_tx: broadcast::Sender<StreamEvent>,
+    stream_cache: Mutex<StreamCache>,
+    next_stream_id: AtomicU32,
+    restart_encoder: AtomicBool,
     frame_seq: AtomicU64,
-    frame_tx: watch::Sender<u64>,
     snapshot: RwLock<CaptureSnapshot>,
     geometry: RwLock<Option<TargetGeometry>>,
     events: broadcast::Sender<String>,
@@ -135,32 +161,51 @@ impl CaptureShared {
         let _ = self.events.send(msg.to_string());
     }
 
-    fn publish(&self, width: u16, height: u16, tiles: Vec<EncodedTile>, encode_ms: f32) {
-        let ts_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+    fn publish_init(&self, init: StreamInit) {
+        let init = Arc::new(init);
+        {
+            let mut cache = self.stream_cache.lock();
+            cache.init = Some(init.clone());
+            cache.gop.clear();
+        }
+        let _ = self.stream_tx.send(StreamEvent::Init(init));
+    }
+
+    fn publish(&self, frame: EncodedFrame) {
         let seq = self.frame_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let frame = Arc::new(EncodedFrame {
-            seq,
-            width,
-            height,
-            ts_ms,
-            tiles,
-        });
-        *self.latest.write() = Some(frame);
+        let frame = Arc::new(frame);
+        {
+            let mut cache = self.stream_cache.lock();
+            if frame.keyframe {
+                cache.gop.clear();
+            }
+            // Bound the cache so a stalled keyframe interval cannot grow memory without limit.
+            if cache.gop.len() >= 600 {
+                cache.gop.remove(0);
+            }
+            cache.gop.push(frame.clone());
+        }
         {
             let mut snap = self.snapshot.write();
-            snap.width = width as u32;
-            snap.height = height as u32;
             snap.frame_seq = seq;
-            snap.encode_ms = if snap.encode_ms <= 0.0 {
-                encode_ms
-            } else {
-                snap.encode_ms * 0.75 + encode_ms * 0.25
-            };
         }
-        let _ = self.frame_tx.send_replace(seq);
+        let _ = self.stream_tx.send(StreamEvent::Frame(frame));
+    }
+
+    fn clear_stream(&self) {
+        let mut cache = self.stream_cache.lock();
+        cache.init = None;
+        cache.gop.clear();
+        drop(cache);
+        self.restart_encoder.store(true, Ordering::Relaxed);
+    }
+
+    fn client_backlog(&self) -> ClientBacklog {
+        let cache = self.stream_cache.lock();
+        ClientBacklog {
+            init: cache.init.clone(),
+            frames: cache.gop.clone(),
+        }
     }
 }
 
@@ -258,9 +303,6 @@ fn resize_rows(src: &[u8], plan: &ResizePlan, dst: &mut [u8], y_start: usize, y_
 }
 
 const MAX_ENC_THREADS: usize = 12;
-/// Default strip count. It trades host encode throughput (more strips = shorter single-tile
-/// encode) against browser per-tile decode overhead; override with `LUMAPLAY_TILES` (1–12).
-const MAX_TILES: usize = 12;
 
 fn resize_rgb(pool: Option<&rayon::ThreadPool>, src: &[u8], plan: &ResizePlan, dst: &mut Vec<u8>, threads: usize) {
     dst.resize(plan.dw * plan.dh * 3, 0);
@@ -293,122 +335,50 @@ fn resize_rgb(pool: Option<&rayon::ThreadPool>, src: &[u8], plan: &ResizePlan, d
 
 pub fn output_dimensions(sw: u32, sh: u32, max_width: u32) -> (u32, u32) {
     if max_width == 0 || sw <= max_width {
-        return (sw.max(2), sh.max(2));
+        // H.264 4:2:0 (NV12) requires even frame dimensions.
+        return ((sw.max(2)) & !1, (sh.max(2)) & !1);
     }
     let dw = (max_width.max(640) & !1).max(2);
     let dh = (((sh as u64 * dw as u64 + sw as u64 / 2) / sw as u64) as u32).max(2) & !1;
     (dw, dh)
 }
 
-/// Split the output height into horizontal strips. Strip boundaries are 16-pixel aligned
-/// whenever possible to preserve JPEG 4:2:0 MCU alignment.
-fn tile_ranges(height: usize, max_tiles: usize) -> Vec<(usize, usize)> {
-    let max_tiles = max_tiles.clamp(1, MAX_ENC_THREADS);
-    if max_tiles <= 1 || height < 192 {
-        return vec![(0, height)];
-    }
-    let n = max_tiles.min(height / 96).max(1);
-    if n <= 1 {
-        return vec![(0, height)];
-    }
-    let mut ranges = Vec::with_capacity(n);
-    let mut y = 0usize;
-    for i in 0..n {
-        let left = n - i;
-        let remaining = height - y;
-        let h = if left == 1 {
-            remaining
-        } else {
-            let raw = (remaining + left - 1) / left;
-            let aligned = (raw + 15) & !15;
-            let max_h = remaining - (left - 1) * 16;
-            aligned.min(max_h).max(16)
-        };
-        ranges.push((y, h));
-        y += h;
-    }
-    ranges
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EncoderKey {
+    dw: u32,
+    dh: u32,
+    fps: u32,
+    bitrate: u32,
 }
 
-fn encode_jpeg_tile(
-    slice: &[u8],
+struct EncodedChunk {
+    init: Option<StreamInit>,
+    frames: Vec<EncodedFrame>,
     width: u16,
     height: u16,
-    color_type: jpeg_encoder::ColorType,
-    quality: u8,
-) -> Result<Vec<u8>, String> {
-    let mut out: Vec<u8> = Vec::with_capacity((slice.len() / 6).max(8 * 1024));
-    let encoder = jpeg_encoder::Encoder::new(&mut out, quality);
-    encoder
-        .encode(slice, width, height, color_type)
-        .map_err(|e| format!("JPEG 编码失败: {}", e))?;
-    Ok(out)
+    bitrate: u32,
 }
 
-fn encode_tiles(
-    pool: Option<&rayon::ThreadPool>,
-    pixels: &[u8],
-    width: usize,
-    height: usize,
-    color_type: jpeg_encoder::ColorType,
-    quality: u8,
+/// Scaling + NV12 conversion + H.264 encoding. Owned exclusively by the encode worker thread.
+struct VideoFrameEncoder {
     threads: usize,
-    max_tiles: usize,
-) -> Result<Vec<EncodedTile>, String> {
-    let bpp = match color_type {
-        jpeg_encoder::ColorType::Rgb => 3,
-        _ => 4,
-    };
-    let ranges = tile_ranges(height, threads.min(max_tiles));
-    let encode_range = |(y, h): (usize, usize)| -> Result<EncodedTile, String> {
-        let start = y * width * bpp;
-        let data = encode_jpeg_tile(
-            &pixels[start..start + width * h * bpp],
-            width as u16,
-            h as u16,
-            color_type,
-            quality,
-        )?;
-        Ok(EncodedTile {
-            y: y as u16,
-            height: h as u16,
-            data,
-        })
-    };
-    if ranges.len() <= 1 || threads <= 1 {
-        return Ok(vec![encode_range(ranges[0])?]);
-    }
-    if let Some(pool) = pool {
-        let results: Vec<Result<EncodedTile, String>> = pool.install(|| {
-            ranges
-                .par_iter()
-                .map(|&(y, h)| encode_range((y, h)))
-                .collect()
-        });
-        return results.into_iter().collect();
-    }
-    // Fallback when no worker pool is available: encode strips sequentially.
-    ranges.into_iter().map(encode_range).collect()
-}
-
-struct FrameEncoder {
-    threads: usize,
-    max_tiles: usize,
     pool: Option<rayon::ThreadPool>,
     resized: Vec<u8>,
     plan: Option<ResizePlan>,
+    nv12: Vec<u8>,
+    h264: Option<H264Encoder>,
+    key: Option<EncoderKey>,
+    stream_id: u32,
+    next_seq: u32,
+    next_decode_ticks: u64,
+    init_published: bool,
 }
 
-impl FrameEncoder {
+impl VideoFrameEncoder {
     fn new() -> Self {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, MAX_ENC_THREADS);
-        let max_tiles = std::env::var("LUMAPLAY_TILES")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(MAX_TILES)
             .clamp(1, MAX_ENC_THREADS);
         let pool = if threads > 1 {
             rayon::ThreadPoolBuilder::new()
@@ -421,11 +391,23 @@ impl FrameEncoder {
         };
         Self {
             threads,
-            max_tiles,
             pool,
             resized: Vec::new(),
             plan: None,
+            nv12: Vec::new(),
+            h264: None,
+            key: None,
+            stream_id: 0,
+            next_seq: 1,
+            next_decode_ticks: 0,
+            init_published: false,
         }
+    }
+
+    fn reset(&mut self) {
+        self.h264 = None;
+        self.key = None;
+        self.init_published = false;
     }
 
     fn encode(
@@ -434,13 +416,38 @@ impl FrameEncoder {
         sw: u32,
         sh: u32,
         cfg: &EncoderConfig,
-    ) -> Result<(u16, u16, Vec<EncodedTile>), String> {
+        next_stream_id: &AtomicU32,
+        force_reset: bool,
+    ) -> Result<EncodedChunk, String> {
         let (dw, dh) = output_dimensions(sw, sh, cfg.max_width);
         if dw == 0 || dh == 0 || dw > u16::MAX as u32 || dh > u16::MAX as u32 {
             return Err(format!("不支持的画面尺寸 {}×{}", sw, sh));
         }
+        let fps = cfg.fps.clamp(15, 60);
+        let bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
+        let key = EncoderKey { dw, dh, fps, bitrate };
+
+        if force_reset || self.key != Some(key) || self.h264.is_none() {
+            self.reset();
+            let sid = next_stream_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
+            let enc = H264Encoder::new(dw, dh, fps, bitrate)?;
+            tracing::info!(
+                "H.264 encoder ready: stream={sid} {}x{}@{fps} {} kbps codec={:?}",
+                dw,
+                dh,
+                bitrate / 1000,
+                enc.codec_string()
+            );
+            self.h264 = Some(enc);
+            self.key = Some(key);
+            self.stream_id = sid;
+            self.next_seq = 1;
+            self.next_decode_ticks = 0;
+            self.init_published = false;
+        }
+
         let scaled = dw != sw || dh != sh;
-        let (pixels, color_type) = if scaled {
+        let (pixels, bpp) = if scaled {
             let (sw_u, sh_u, dw_u, dh_u) = (sw as usize, sh as usize, dw as usize, dh as usize);
             let needs_plan = !matches!(
                 &self.plan,
@@ -451,21 +458,70 @@ impl FrameEncoder {
             }
             let plan = self.plan.as_ref().expect("resize plan initialized");
             resize_rgb(self.pool.as_ref(), src, plan, &mut self.resized, self.threads);
-            (&self.resized[..], jpeg_encoder::ColorType::Rgb)
+            (&self.resized[..], 3usize)
         } else {
-            (src, jpeg_encoder::ColorType::Rgba)
+            (src, 4usize)
         };
-        let tiles = encode_tiles(
+        let nv12_len = (dw * dh * 3 / 2) as usize;
+        if self.nv12.len() != nv12_len {
+            self.nv12.resize(nv12_len, 128);
+        }
+        h264::convert_to_nv12(
             self.pool.as_ref(),
             pixels,
+            bpp,
             dw as usize,
             dh as usize,
-            color_type,
-            cfg.quality,
-            self.threads,
-            self.max_tiles,
-        )?;
-        Ok((dw as u16, dh as u16, tiles))
+            &mut self.nv12,
+        );
+
+        let res = self.h264.as_mut().expect("encoder exists").encode(&self.nv12);
+        let packets = match res {
+            Ok(p) => p,
+            Err(e) => {
+                self.reset();
+                return Err(e);
+            }
+        };
+        let enc = self.h264.as_ref().expect("encoder exists");
+        let mut init_out = None;
+        if !self.init_published {
+            if let Some(init) = enc.init_segment() {
+                init_out = Some(StreamInit {
+                    stream_id: self.stream_id,
+                    width: dw as u16,
+                    height: dh as u16,
+                    fps,
+                    bitrate,
+                    init: init.to_vec(),
+                });
+                self.init_published = true;
+            }
+        }
+        let dur = enc.frame_dur_ticks();
+        let ts_ms = now_ms();
+        let mut frames = Vec::with_capacity(packets.len());
+        for p in packets {
+            let ticks = self.next_decode_ticks;
+            self.next_decode_ticks = self.next_decode_ticks.saturating_add(dur);
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1).max(1);
+            let payload = h264::build_fragment(seq, ticks, dur, &p.avcc, p.keyframe);
+            frames.push(EncodedFrame {
+                stream_id: self.stream_id,
+                seq,
+                ts_ms,
+                keyframe: p.keyframe,
+                payload,
+            });
+        }
+        Ok(EncodedChunk {
+            init: init_out,
+            frames,
+            width: dw as u16,
+            height: dh as u16,
+            bitrate,
+        })
     }
 }
 
@@ -501,7 +557,7 @@ struct WorkerShared {
 /// thread prevents missed compositor frames (which otherwise caps a 60 Hz source at ~30 fps).
 struct EncodeWorker {
     shared: Arc<CaptureShared>,
-    encoder: FrameEncoder,
+    encoder: VideoFrameEncoder,
     last_encode: Option<Instant>,
     last_error_report: Option<Instant>,
 }
@@ -510,7 +566,7 @@ impl EncodeWorker {
     fn new(shared: Arc<CaptureShared>) -> Self {
         Self {
             shared,
-            encoder: FrameEncoder::new(),
+            encoder: VideoFrameEncoder::new(),
             last_encode: None,
             last_error_report: None,
         }
@@ -530,8 +586,7 @@ impl EncodeWorker {
         self.shared.broadcast_capture();
     }
 
-    /// Encode one raw frame (or cache it while nobody is watching). Returns the pixel buffer
-    /// for reuse unless ownership was transferred to `raw_cache`.
+    /// Encode one raw frame into H.264 fragments and broadcast them to clients.
     fn handle(&mut self, job: PendingFrame) -> Option<Vec<u8>> {
         let PendingFrame {
             width: fw,
@@ -557,21 +612,12 @@ impl EncodeWorker {
         }
 
         if !active {
-            // Nobody is watching: keep a raw snapshot for instant first-frame delivery
-            // once a client connects, instead of burning CPU on JPEG encoding. Swap the
-            // new buffer into the cache and recycle the stale one to avoid allocating a
-            // fresh multi-megabyte buffer on every frame.
-            let recycled = {
-                let mut cache = self.shared.raw_cache.lock();
-                if let Some(existing) = cache.as_mut() {
-                    existing.width = fw;
-                    existing.height = fh;
-                    Some(std::mem::replace(&mut existing.data, data))
-                } else {
-                    *cache = Some(RawFrame { width: fw, height: fh, data });
-                    None
-                }
-            };
+            // Nobody is watching: stop encoding (and release the Media Foundation transform).
+            // A client connecting later triggers a fresh encoder with a new init segment
+            // and an immediate IDR keyframe.
+            if self.encoder.h264.is_some() {
+                self.encoder.reset();
+            }
             self.last_encode = None;
             let mut changed = false;
             {
@@ -595,36 +641,58 @@ impl EncodeWorker {
             if changed {
                 self.shared.broadcast_capture();
             }
-            return recycled;
+            return Some(data);
         }
 
+        let restart = self.shared.restart_encoder.swap(false, Ordering::Relaxed);
         let started = Instant::now();
-        match self.encoder.encode(&data, fw, fh, &cfg) {
-            Ok((dw, dh, tiles)) => {
+        match self
+            .encoder
+            .encode(&data, fw, fh, &cfg, &self.shared.next_stream_id, restart)
+        {
+            Ok(chunk) => {
                 let encode_ms = started.elapsed().as_secs_f32() * 1000.0;
                 let state_changed;
                 {
                     let mut snap = self.shared.snapshot.write();
-                    state_changed = snap.state != "running" || snap.source_width != fw || snap.source_height != fh;
+                    state_changed = snap.state != "running"
+                        || snap.source_width != fw
+                        || snap.source_height != fh
+                        || snap.width != chunk.width as u32
+                        || snap.height != chunk.height as u32;
                     snap.state = "running".to_string();
                     snap.message = "正在捕获画面".to_string();
                     snap.source_width = fw;
                     snap.source_height = fh;
-                    snap.width = dw as u32;
-                    snap.height = dh as u32;
+                    snap.width = chunk.width as u32;
+                    snap.height = chunk.height as u32;
+                    snap.bitrate_kbps = chunk.bitrate / 1000;
+                    snap.encode_ms = if snap.encode_ms <= 0.0 {
+                        encode_ms
+                    } else {
+                        snap.encode_ms * 0.75 + encode_ms * 0.25
+                    };
                     snap.readback_ms = if snap.readback_ms <= 0.0 {
                         readback_ms
                     } else {
                         snap.readback_ms * 0.75 + readback_ms * 0.25
                     };
                 }
-                self.shared.publish(dw, dh, tiles, encode_ms);
+                if let Some(init) = chunk.init {
+                    self.shared.publish_init(init);
+                }
+                for frame in chunk.frames {
+                    self.shared.publish(frame);
+                }
                 self.last_encode = Some(started);
                 if state_changed {
                     self.shared.broadcast_capture();
                 }
             }
-            Err(e) => self.report_error(e),
+            Err(e) => {
+                self.encoder.reset();
+                self.report_error(e);
+            }
         }
         Some(data)
     }
@@ -884,14 +952,15 @@ impl CaptureManager {
         target: Option<CaptureTarget>,
         enabled: bool,
     ) -> Self {
-        let (frame_tx, _) = watch::channel(0u64);
+        let (stream_tx, _) = broadcast::channel::<StreamEvent>(512);
         let shared = Arc::new(CaptureShared {
             config: RwLock::new(config.sanitize()),
             active_clients: AtomicUsize::new(0),
-            latest: RwLock::new(None),
-            raw_cache: Mutex::new(None),
+            stream_tx,
+            stream_cache: Mutex::new(StreamCache { init: None, gop: Vec::new() }),
+            next_stream_id: AtomicU32::new(0),
+            restart_encoder: AtomicBool::new(false),
             frame_seq: AtomicU64::new(0),
-            frame_tx,
             snapshot: RwLock::new(CaptureSnapshot::default()),
             geometry: RwLock::new(None),
             events,
@@ -941,38 +1010,24 @@ impl CaptureManager {
         self.runtime.lock().enabled
     }
 
-    pub fn subscribe_frames(&self) -> watch::Receiver<u64> {
-        self.shared.frame_tx.subscribe()
+    /// Subscribe to live stream events (init segments and encoded frames).
+    pub fn subscribe_stream(&self) -> broadcast::Receiver<StreamEvent> {
+        self.shared.stream_tx.subscribe()
     }
 
-    pub fn latest_frame(&self) -> Option<Arc<EncodedFrame>> {
-        self.shared.latest.read().clone()
+    /// Current init segment plus all fragments since the most recent keyframe.
+    pub fn client_backlog(&self) -> ClientBacklog {
+        self.shared.client_backlog()
     }
 
-    /// Called when a streaming client connects. Primes the cache if needed and returns the current frame.
-    pub fn on_client_connected(&self) -> Option<Arc<EncodedFrame>> {
-        self.shared.active_clients.fetch_add(1, Ordering::Relaxed);
-        let shared = self.shared.clone();
-        let raw = shared.raw_cache.lock().take();
-        if let Some(raw) = raw {
-            let _ = std::thread::Builder::new()
-                .name("luma-prime".to_string())
-                .spawn(move || {
-                    let cfg = shared.config_snapshot();
-                    let mut enc = FrameEncoder::new();
-                    match enc.encode(&raw.data, raw.width, raw.height, &cfg) {
-                        Ok((w, h, tiles)) => {
-                            // encode time unknown; 0 keeps the rolling average sane.
-                            let started = Instant::now();
-                            shared.publish(w, h, tiles, started.elapsed().as_secs_f32() * 1000.0);
-                        }
-                        Err(e) => {
-                            tracing::warn!("prime cache failed: {e}");
-                        }
-                    }
-                });
+    /// Called when a streaming client connects. The first client starts a fresh encoder
+    /// session; later clients receive the current init segment and GOP cache immediately.
+    pub fn on_client_connected(&self) -> ClientBacklog {
+        let prev = self.shared.active_clients.fetch_add(1, Ordering::Relaxed);
+        if prev == 0 {
+            self.shared.clear_stream();
         }
-        self.latest_frame()
+        self.shared.client_backlog()
     }
 
     pub fn on_client_disconnected(&self) {
@@ -1009,8 +1064,7 @@ impl CaptureManager {
             };
         }
         *self.shared.geometry.write() = Some(geom.clone());
-        *self.shared.latest.write() = None;
-        *self.shared.raw_cache.lock() = None;
+        self.shared.clear_stream();
         self.shared.broadcast_capture();
 
         let cursor = self.runtime.lock().cursor;
@@ -1220,64 +1274,8 @@ mod tests {
     }
 
     #[test]
-    fn tile_ranges_cover_frame_without_gaps() {
-        for height in [2usize, 100, 255, 256, 300, 720, 900, 1080, 2160] {
-            for max_tiles in [1usize, 2, 3, 4, 8] {
-                let ranges = tile_ranges(height, max_tiles);
-                assert!(!ranges.is_empty());
-                assert!(ranges.len() <= max_tiles.clamp(1, MAX_ENC_THREADS));
-                let mut y = 0usize;
-                for (i, &(ty, th)) in ranges.iter().enumerate() {
-                    assert_eq!(ty, y);
-                    assert!(th >= 1);
-                    if i + 1 < ranges.len() {
-                        assert_eq!(th % 16, 0, "boundary strip must be MCU aligned");
-                    }
-                    y += th;
-                }
-                assert_eq!(y, height);
-            }
-        }
-        assert_eq!(tile_ranges(900, 4).len(), 4);
-        assert_eq!(tile_ranges(900, 8).len(), 8);
-        assert_eq!(tile_ranges(1200, 12).len(), 12);
-        assert_eq!(tile_ranges(1200, 20).len(), 12);
-        assert_eq!(tile_ranges(100, 4), vec![(0, 100)]);
-    }
-
-    #[test]
-    fn encoder_produces_decodable_tiles() {
-        // 320x320 solid color split into 3 strips; each strip must be a complete JPEG
-        // with the right dimensions and channel order.
-        let (w, h) = (320usize, 320usize);
-        let pixels: Vec<u8> = std::iter::repeat([10u8, 20, 30])
-            .take(w * h)
-            .flatten()
-            .collect();
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
-        let tiles = encode_tiles(Some(&pool), &pixels, w, h, jpeg_encoder::ColorType::Rgb, 85, 3, 12).unwrap();
-        assert!(tiles.len() >= 2, "expected multiple strips");
-        let mut covered = 0u16;
-        for tile in &tiles {
-            assert_eq!(tile.y, covered);
-            assert!(tile.data.starts_with(&[0xff, 0xd8]));
-            assert!(tile.data.ends_with(&[0xff, 0xd9]));
-            let img = image::load_from_memory(&tile.data).expect("tile decodes as JPEG");
-            assert_eq!(img.width(), w as u32);
-            assert_eq!(img.height(), tile.height as u32);
-            let rgb = img.to_rgb8();
-            let p = rgb.get_pixel(8, tile.height as u32 / 2);
-            assert!((p[0] as i32 - 10).abs() <= 3, "R={}", p[0]);
-            assert!((p[1] as i32 - 20).abs() <= 3, "G={}", p[1]);
-            assert!((p[2] as i32 - 30).abs() <= 3, "B={}", p[2]);
-            covered += tile.height;
-        }
-        assert_eq!(covered, h as u16);
-    }
-
-    #[test]
-    fn frame_encoder_scales_then_tiles() {
-        let (sw, sh) = (1024u32, 1024u32);
+    fn video_frame_encoder_produces_init_and_h264_fragments() {
+        let (sw, sh) = (1024u32, 576u32);
         let mut src = vec![0u8; sw as usize * sh as usize * 4];
         for (i, px) in src.chunks_exact_mut(4).enumerate() {
             let x = i % sw as usize;
@@ -1289,23 +1287,36 @@ mod tests {
             max_width: 640,
             quality: 70,
         };
-        let mut enc = FrameEncoder::new();
-        let (w, h, tiles) = enc.encode(&src, sw, sh, &cfg).unwrap();
-        assert_eq!((w, h), (640, 640));
-        assert_eq!(tiles.iter().map(|t| t.height as u32).sum::<u32>(), h as u32);
-        for (i, tile) in tiles.iter().enumerate() {
-            assert!(tile.data.starts_with(&[0xff, 0xd8]));
-            assert!(tile.data.ends_with(&[0xff, 0xd9]));
-            let img = image::load_from_memory(&tile.data).unwrap();
-            assert_eq!(img.width(), w as u32);
-            assert_eq!(img.height(), tile.height as u32);
-            if i > 0 {
-                assert_eq!(tile.y, tiles[i - 1].y + tiles[i - 1].height);
+        let next_id = AtomicU32::new(0);
+        let mut enc = VideoFrameEncoder::new();
+        let mut init = None;
+        let mut frames = Vec::new();
+        for _ in 0..4 {
+            let chunk = enc.encode(&src, sw, sh, &cfg, &next_id, false).unwrap();
+            assert_eq!((chunk.width, chunk.height), (640, 360));
+            if let Some(i) = chunk.init {
+                init = Some(i);
             }
+            frames.extend(chunk.frames);
         }
-        // Second call reuses the cached resize plan and must stay consistent.
-        let (w2, h2, tiles2) = enc.encode(&src, sw, sh, &cfg).unwrap();
-        assert_eq!((w2, h2), (w, h));
-        assert_eq!(tiles2.len(), tiles.len());
+        let init = init.expect("init segment");
+        assert_eq!(init.stream_id, 1);
+        assert_eq!(&init.init[4..8], b"ftyp");
+        assert!(init.init.windows(4).any(|w| w == b"moov"));
+        assert!(init.init.windows(4).any(|w| w == b"avcC"));
+        assert!(!frames.is_empty(), "no encoded fragments");
+        assert!(frames[0].keyframe, "first fragment must be a keyframe");
+        assert_eq!(frames[0].seq, 1);
+        for w in frames.windows(2) {
+            assert_eq!(w[1].seq, w[0].seq + 1);
+        }
+        for f in &frames {
+            assert_eq!(&f.payload[4..8], b"moof");
+            assert!(f.payload.windows(4).any(|x| x == b"mdat"));
+        }
+        // A config change (lower FPS) must restart the encoder with a new stream id.
+        let cfg2 = EncoderConfig { fps: 30, ..cfg };
+        let chunk = enc.encode(&src, sw, sh, &cfg2, &next_id, false).unwrap();
+        assert_eq!(chunk.init.expect("new init").stream_id, 2);
     }
 }

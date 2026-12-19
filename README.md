@@ -16,12 +16,12 @@
   - 编辑游戏名称、路径、启动参数、工作目录、是否自动切换采集窗口；一键启动 / 停止，记录游玩次数与上次游玩时间。
   - 启动游戏后自动把采集目标切换到游戏窗口，退出后自动切回主显示器。
   - 「串流与连接」页：二维码 + 6 位配对码、局域网地址一键复制、显示器 / 窗口采集目标切换、手柄后端状态与映射说明、实时画质统计。
-  - 「设置」页：帧率（15–60）、串流分辨率（原始 / 720p / 1080p / 1440p / 自定义宽度）、JPEG 画质（40–95）、是否采集鼠标指针、启动游戏时最小化启动器、自动切换采集、手柄模式、端口等。
+  - 「设置」页：帧率（15–60）、串流分辨率（原始 / 720p / 1080p / 1440p / 自定义宽度）、H.264 画质 / 码率（40–95，映射为 1.5–60 Mbps 码率目标）、是否采集鼠标指针、启动游戏时最小化启动器、自动切换采集、手柄模式、端口等。
 - **浏览器串流（无需客户端）**
   - 浏览器打开 `http://<Windows 局域网 IP>:<端口>/?key=<配对码>`，或输入 6 位配对码即可连接。
-  - 画面采用「只保留最新帧」的低延迟模型：WebSocket 二进制帧（`LMF2` 帧头 + 多条横向分片 JPEG），Windows Graphics Capture 回调线程只做帧回读并立即交给专用编码线程；主机端使用持久 D3D11 staging 纹理、Rayon 线程池并行缩放与分片 JPEG 编码（默认 12 分片，16 像素对齐），浏览器端使用两个常驻 Web Worker 并行构造 Blob 并解码分片（`createImageBitmap`），解码后的 `ImageBitmap` 零拷贝传回主线程绘制，主线程不再承担解码与 Blob 拷贝工作；Worker 不可用或失败时自动回退主线程解码。客户端较慢时自动丢弃旧帧，不积压延迟。默认配置为 1920px 宽 / JPEG 画质 85 / 60 FPS。
-  - 支持画面缩放适配、全屏、鼠标锁定 / 桌面鼠标两种模式、画质面板实时调整（帧率 / 分辨率 / JPEG 质量 / 鼠标灵敏度）。
-  - 断线自动重连。
+  - 采用 **H.264 视频编码 + fMP4 + 浏览器 MSE** 的低延迟串流：主机端直接驱动 Media Foundation H.264 编码器 MFT（NV12 输入、CBR、低延迟 slice 编码、无 B 帧、1 秒 GOP），自建 fMP4 封装器把每个访问单元打成独立的 `moof` + `mdat`，通过 WebSocket 以 `LMI1`（初始化段 `ftyp` + `moov`）和 `LMF1`（单帧视频分片）二进制消息推送；Windows Graphics Capture 回调线程只做帧回读，专用高优先级编码线程完成缩放、NV12 转换与 H.264 编码并广播给所有客户端。新加入的客户端会立即收到初始化段和当前 GOP 缓存以快速出画；客户端按 `stream_id` / 序号去重，网络拥塞丢帧后自动从 GOP 缓存重新同步。浏览器端用 `MediaSource` + `SourceBuffer` 逐帧追加并持续追到直播边缘（缓冲延迟控制在约 0.2 秒内），自动回收旧缓冲。默认配置为 1920px 宽 / H.264 画质 85 / 60 FPS（码率目标约 14 Mbps）。
+  - 支持画面缩放适配、全屏、鼠标锁定 / 桌面鼠标两种模式、画质面板实时调整（帧率 / 分辨率 / H.264 画质 / 鼠标灵敏度）。
+  - 断线自动重连；浏览器不支持 MSE H.264 时给出明确提示。
 - **输入注入**
   - 键盘：浏览器 `KeyboardEvent.code` 映射为 Windows PS/2 Set 1 扫描码，经 Win32 `SendInput` 注入（`KEYEVENTF_SCANCODE`），兼容 RawInput 游戏。
   - 鼠标：锁定模式发送相对位移（适合 3D / FPS），桌面模式发送绝对位置（像远程桌面一样点击 Windows 界面）；支持左中右键、滚轮、侧键；窗口失焦或断开时自动释放所有按键。
@@ -86,7 +86,8 @@ LumaPlay [选项]
 | `LUMAPLAY_DATA_DIR` | 等同于 `--data-dir` |
 | `RUST_LOG` | 日志过滤，如 `lumaplay=debug` |
 | `LUMAPLAY_DRY_RUN_INPUT=1` | 测试用：不真正注入键鼠，只统计输入事件 |
-| `LUMAPLAY_TILES` | 可选：串流横向分片数（1–12，默认 12）。分片越多主机单帧编码越快、帧率越高；浏览器端性能较弱时可改为 8 或 6 以降低每帧解码开销 |
+
+> 串流编码使用 Windows 自带的 Media Foundation H.264 编码器（`H264 Encoder MFT`），无需额外安装编码器或驱动；旧的 `LUMAPLAY_TILES` 分片 JPEG 参数已不再使用。
 
 `--headless` 模式会在控制台打印配对码、所有局域网访问 URL 与数据目录，适合服务器 / 无人值守场景，也可通过 REST API 管理游戏库与采集目标。
 
@@ -137,8 +138,9 @@ src/
   main.rs      入口、命令行参数、日志、启动 HTTP 服务 / 原生 GUI
   gui.rs       egui/eframe 原生启动器（游戏库、串流与连接、设置、模态框、拖放、toast）
   app.rs       AppState：配对码与鉴权限流、游戏库状态、串流设置、启动/停止游戏与窗口跟踪
-  server.rs    Axum HTTP + WebSocket 服务（内嵌前端资源、REST API、WS 帧推送、断开客户端）
-  capture.rs   Windows Graphics Capture 采集、WGC 回调与编码解耦、持久 D3D11 staging 回读、Rayon 并行缩放与分片 JPEG 编码（只保留最新帧）
+  server.rs    Axum HTTP + WebSocket 服务（内嵌前端资源、REST API、LMI1/LMF1 推流、GOP 重同步、断开客户端）
+  capture.rs   Windows Graphics Capture 采集、WGC 回调与编码解耦、持久 D3D11 staging 回读、Rayon 并行缩放、H.264 视频帧编码与 GOP 缓存
+  h264.rs      Media Foundation H.264 编码器封装（IMFTransform / ICodecAPI）、NV12 转换、fMP4（ftyp/moov/moof/mdat）封装与码率模型
   input.rs     Win32 SendInput 键鼠注入、手柄后端（ViGEm 或键鼠映射）
   keymap.rs    KeyboardEvent.code → Windows 扫描码映射
   library.rs   游戏库与设置的读写、封面导入/裁切、路径规范化
@@ -147,7 +149,7 @@ src/
   protocol.rs  主机 ↔ 浏览器 JSON 消息（hello/status/config/stats 等）
 web/
   index.html   浏览器端页面（连接页 + 串流页）
-  app.js       浏览器端逻辑（WS、二进制帧解码、键鼠/手柄采集、HUD、面板）
+  app.js       浏览器端逻辑（WS、H.264 MSE 流播放、键鼠/手柄采集、HUD、面板）
   style.css    浏览器端样式
   favicon.svg  站点图标
 scripts/
@@ -157,7 +159,7 @@ scripts/
 
 ### 架构与协议概要
 
-- **视频**：`windows-capture` 捕获显示器或窗口 → WGC 回调只从持久复用的 D3D11 staging 纹理回读帧（`CopyResource` + `Map`，避免每帧重建纹理），把 owned 像素缓冲交给独立的 `luma-frame-worker` 编码线程（只保留最新待编码帧，旧缓冲回收复用）→ 持久 Rayon 线程池（最多 12 线程）并行双线性缩放（RGBA→RGB，缓存采样表）与按 16 像素对齐的横向分片并行 `jpeg-encoder` 编码 → 仅保留最新帧并通过 WebSocket 广播给所有客户端。服务端监听连接启用 `TCP_NODELAY` 关闭 Nagle 算法。二进制帧格式：24 字节基础头（魔数 `LMF2`、序号、宽高、时间戳、分片数、保留字段）+ 每片 8 字节描述（起始 y、高度、JPEG 长度）+ 各分片完整 JPEG 数据；浏览器把分片拆给两个常驻 Web Worker 并行构造 Blob、并行 `createImageBitmap`，再把 `ImageBitmap` 零拷贝传回主线程按 y 偏移绘制到 canvas（Worker 异常时回退主线程）。WGC 采集回调线程与 `luma-frame-worker` 编码线程设置为高优先级（`THREAD_PRIORITY_HIGHEST`），降低后台 CPU 负载对帧节奏的干扰。默认 1920px / 画质 85 / 60 FPS：本机实测 1920×1246 高动态动画窗口（RTX 3060 Laptop / Ryzen 9 5900HX）主机端 WebSocket 输出约 48–59 FPS、33–43 Mbps（随系统后台负载波动，负载较低时约 58–59 FPS / 41–43 Mbps），`encode_ms` 约 11–20 ms、`readback_ms` 约 4–8 ms（旧版单线程整帧路径约 30 FPS / 18–24 Mbps）。浏览器端 A/B（Edge 132 无头、同机同源）：引入双 Worker 解码后，HUD 接收→绘制延迟均值由约 11.3 ms 降到约 7.3 ms（采样 4.6–9.0 ms），浏览器平均帧率由约 39.8 FPS 提升到约 47.1 FPS（提升约 18%，基本追平主机输出帧率）；旧版在主线程逐片 `new Blob` + `createImageBitmap` 时这部分耗时约 29 ms/帧，双 Worker 独立微基准约 13.5 ms/帧。帧率仍受源窗口合成帧率、CPU 负载与浏览器端设备性能限制；分片数可通过 `LUMAPLAY_TILES` 调整。
+- **视频**：`windows-capture` 捕获显示器或窗口 → WGC 回调只从持久复用的 D3D11 staging 纹理回读帧（`CopyResource` + `Map`）并交给独立的 `luma-frame-worker` 编码线程（只保留最新待编码帧，旧缓冲回收复用）→ 编码线程用持久 Rayon 线程池并行双线性缩放（RGBA→RGB）与并行 NV12 转换（BT.601 limited range）→ 直接驱动 Media Foundation `H.264 Encoder MFT`（`IMFTransform` + `ICodecAPI`：CBR、目标码率、1 秒 GOP、BPictureCount=0、`AVLowLatencyMode` slice 编码；这些属性必须在 `SetOutputType` 之前设置，否则编码器会回到多帧流水线并引入约 18 帧延迟），输出 AVCC 访问单元 → 自建 fMP4 封装器生成 `ftyp` + `moov`（`avc1` + `avcC`）初始化段和逐帧 `moof` + `mdat` 分片（`tfhd` 使用 default-base-is-moof，`tfdt` v1，`trun` 的 `data_offset` 相对 `moof` 起点指向 `mdat` 负载）。主机按 `stream_id` 管理编码会话（分辨率 / 帧率 / 码率或采集目标变化时重建编码器并递增 `stream_id`），在 `CaptureShared` 中维护当前初始化段与最近 GOP 缓存（最多 600 帧），客户端入场或广播积压（`Lagged`）时补发初始化段与完整 GOP 实现快速重同步。WebSocket 二进制消息：`LMI1` 初始化消息 = 16 字节小端头（魔数 `LMI1`、`stream_id` u32、宽 u16、高 u16、FPS u16、码率 kbps u16）+ `ftyp` + `moov`；`LMF1` 帧消息 = 24 字节小端头（魔数 `LMF1`、`stream_id` u32、`seq` u32、`ts_ms` u64、`flags` u32，bit0=关键帧）+ `moof` + `mdat`。服务端监听连接启用 `TCP_NODELAY`，按客户端 `stream_id` / `seq` 去重；浏览器端从 `avcC` 提取 profile/level 生成 `avc1.PPCCLL`，用 `MediaSource` + `SourceBuffer` 追加初始化段和逐帧分片，持续追到直播边缘（缓冲深度控制在约 0.2 秒内）并回收旧缓冲，解码 / 追加异常时自动重连主机重新获取初始化段与 GOP。默认 1920×1080@60、画质 85 时码率目标约 14.25 Mbps；本机 release 实测静态桌面约 0.5 Mbps（P 帧极小），主机 `encode_ms` 约 12 ms、`readback_ms` 约 17 ms，1080p 输出尺寸与首帧关键帧正确。WGC 采集回调线程与编码线程设置为高优先级（`THREAD_PRIORITY_HIGHEST`），降低后台 CPU 负载对帧节奏的干扰；实际帧率与带宽随画面动态程度、源窗口合成帧率、网络与浏览器解码能力变化。
 - **控制消息（WebSocket 文本 JSON）**：`hello` / `status` / `capture_state` / `config` / `stats` / `pong` / `notice` / `error`；客户端发送 `input`（`keyboard` / `mouse` / `gamepad` / `focus`）、`ping`、`set_config` 等。
 - **REST API**（均需 `?key=<配对码>` 或 `X-Luma-Key` 请求头）：
   - `GET /api/connect`、`GET /api/status`
@@ -171,7 +173,7 @@ scripts/
 ## 测试
 
 ```powershell
-# 单元测试（图标提取、采集缩放、键码映射、封面裁切等）
+# 单元测试（Media Foundation H.264 编码与 fMP4 封装、NV12 转换、视频帧编码链路、图标提取、采集缩放、键码映射、封面裁切等）
 cargo test
 
 # REST + WS + 启动游戏 / 自动切换窗口 E2E（需要先启动一个 headless 主机）
@@ -193,14 +195,15 @@ node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --s
 
 - **Mac 浏览器打不开页面**：确认 Mac 与 Windows 在同一局域网；Windows 防火墙允许 `LumaPlay.exe` 或放行 TCP 端口（默认 8765）。可在管理员 PowerShell 中执行：
   `New-NetFirewallRule -DisplayName "LumaPlay" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow -Profile Private`
-- **画面卡顿 / 帧率低**：先在浏览器「画质」或启动器设置中切换预设（流畅 720p / 均衡 1080p / 清晰 1080p），降低 JPEG 画质或分辨率；优先使用有线网络或 5GHz Wi-Fi。主机端已默认开启 1920px / 60 FPS / 画质 85、TCP_NODELAY 与高优先级采集/编码线程；浏览器端默认使用双 Web Worker 并行解码分片；若主机 CPU 强但浏览器设备较旧，可设置环境变量 `LUMAPLAY_TILES=8`（或 6）减少分片解码开销；反之可保持默认 12 分片以吃满主机编码吞吐。
+- **画面卡顿 / 帧率低**：先在浏览器「画质」或启动器设置中降低分辨率、帧率或 H.264 画质（码率目标）；优先使用有线网络或 5GHz Wi-Fi。主机端已默认开启 1920px / 60 FPS / H.264 画质 85、TCP_NODELAY 与高优先级采集/编码线程；H.264 使用 1 秒 GOP，断流后会自动从最近关键帧重同步。若画面动态很大导致带宽占满，可降低 H.264 画质档位（40–95 对应约 0.045–0.130 bit/pixel/frame，1080p60 约 1.5–60 Mbps）。
 - **某些游戏黑屏或无法输入**：请把游戏设为「无边框窗口」或「窗口化全屏」；独占全屏（Exclusive Fullscreen）模式可能绕过桌面合成导致捕获黑屏。部分以管理员权限运行的游戏需要在管理员权限下运行 LumaPlay 才能注入输入。
 - **手柄没有反应**：确认浏览器检测到手柄（页面底部手柄状态），并检查主机的「手柄后端」；安装 ViGEmBus 可获得原生 XInput 手柄，否则使用键鼠映射。远程桌面 / 虚拟机 / 部分浏览器后台标签页可能暂停 Gamepad API 轮询。
-- **帧率上限**：默认 1920px 宽 / 60 FPS / 画质 85；主机端 WGC 回读与编码解耦（采集/编码线程最高优先级）、最多 12 线程并行缩放与 12 分片 JPEG 编码，1920px 输出实测约 48–59 FPS / 33–43 Mbps（随系统负载波动）；浏览器端使用双 Web Worker 并行解码分片，实测浏览器显示帧率提升约 18%、接收→绘制延迟均值约 7.3 ms。实际帧率还受源窗口合成帧率、Wi-Fi 带宽与浏览器端解码能力限制（可在设置中调整分辨率 / 帧率 / 画质，或用 `LUMAPLAY_TILES` 调整分片数）。
+- **帧率上限**：默认 1920px 宽 / 60 FPS / H.264 画质 85；主机端 WGC 回读与 H.264 编码解耦（采集/编码线程最高优先级）、使用 Media Foundation 低延迟 slice 编码与 1 秒 GOP，默认 1080p60 码率目标约 14.25 Mbps。实际帧率还受源窗口合成帧率、画面变化频率、Wi-Fi 带宽与浏览器端 H.264 硬件/软件解码能力限制（可在设置中调整分辨率 / 帧率 / H.264 画质）。
 - **已知限制**：
   - 仅支持 **Windows 主机**；目前**不支持音频串流**。
   - 仅支持单一运行中游戏与单一采集目标（不支持多手柄 / 多路同时采集）。
   - 无 TLS 加密，仅面向可信局域网使用，请勿把端口暴露到公网。
+  - 浏览器端需要支持 MSE H.264（`MediaSource.isTypeSupported('video/mp4; codecs="avc1.xxyyzz"')`）；推荐桌面版 Chrome / Edge / Safari，老旧或缺少 H.264 解码器的浏览器会显示错误提示而不能播放。
   - 封面导入与编辑在原生启动器中完成；REST API 不提供封面上传。
   - 需要 Windows 10 1903+ / Windows 11 的 Windows Graphics Capture 能力。
 - **数据目录**：调试构建默认 `./data`，发布构建默认在 `<exe 所在目录>/data`；可用 `--data-dir` 或 `LUMAPLAY_DATA_DIR` 覆盖。删除 `data/` 即重置全部设置与游戏库。

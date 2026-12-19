@@ -166,7 +166,10 @@
   <!-- ============================================================ -->
   <section id="screen-stream" class="screen stream-screen" hidden>
     <div class="stage" id="stage">
-      <canvas id="stream-canvas" tabindex="0" aria-label="远程游戏画面"></canvas>
+      <div class="stream-frame" id="stream-frame">
+        <video id="stream-video" muted playsinline autoplay disablepictureinpicture></video>
+        <canvas id="stream-canvas" tabindex="0" aria-label="远程游戏画面"></canvas>
+      </div>
     </div>
 
     <!-- 画面状态遮罩（首帧 / 启动 / 暂停 / 窗口关闭 / 错误） -->
@@ -288,7 +291,7 @@
       </div>
 
       <div class="field">
-        <div class="field-head"><label for="set-quality">JPEG 画质</label><span id="val-quality">85</span></div>
+        <div class="field-head"><label for="set-quality">H.264 画质 · 码率</label><span id="val-quality">85</span></div>
         <input id="set-quality" type="range" min="40" max="95" step="1" value="85">
       </div>
 

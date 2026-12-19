@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::app::{AppState, AuthError};
-use crate::capture::EncodedFrame;
+use crate::capture::{EncodedFrame, StreamEvent, StreamInit};
 use crate::models::{CaptureTarget, EncoderConfig};
 use crate::protocol;
 use crate::winutil;
@@ -346,41 +346,45 @@ async fn ws_handler(
     if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
         return resp;
     }
-    ws.max_message_size(4 * 1024 * 1024)
-        .max_frame_size(4 * 1024 * 1024)
+    ws.max_message_size(16 * 1024 * 1024)
+        .max_frame_size(16 * 1024 * 1024)
         .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
+/// H.264 stream initialization message (little endian):
+///   magic "LMI1" | stream_id u32 | width u16 | height u16 | fps u16 | bitrate_kbps u16
+///   followed by the fMP4 initialization segment (`ftyp` + `moov`).
+fn init_message(init: &StreamInit) -> Message {
+    let mut buf = Vec::with_capacity(16 + init.init.len());
+    buf.extend_from_slice(b"LMI1");
+    buf.extend_from_slice(&init.stream_id.to_le_bytes());
+    buf.extend_from_slice(&init.width.to_le_bytes());
+    buf.extend_from_slice(&init.height.to_le_bytes());
+    buf.extend_from_slice(&(init.fps.min(u16::MAX as u32) as u16).to_le_bytes());
+    buf.extend_from_slice(&((init.bitrate / 1000).min(u16::MAX as u32) as u16).to_le_bytes());
+    buf.extend_from_slice(&init.init);
+    Message::Binary(buf.into())
+}
+
+/// H.264 fragment message (little endian):
+///   magic "LMF1" | stream_id u32 | seq u32 | ts_ms u64 | flags u32
+///   followed by one `moof` + `mdat` fragment. flags bit 0 = keyframe.
 fn binary_message(frame: &EncodedFrame) -> Message {
-    // Header (24 bytes, little endian):
-    //   magic "LMF2" | seq u32 | width u16 | height u16 | ts_ms u64 | tile_count u16 | reserved u16
-    // Followed by `tile_count` descriptors (8 bytes each):
-    //   y u16 | height u16 | jpeg_len u32
-    // Followed by the concatenated JPEG bitstreams (one complete JPEG per strip).
-    let table_len = frame.tiles.len() * 8;
-    let payload_len: usize = frame.tiles.iter().map(|t| t.data.len()).sum();
-    let mut buf = Vec::with_capacity(24 + table_len + payload_len);
-    buf.extend_from_slice(b"LMF2");
-    buf.extend_from_slice(&(frame.seq as u32).to_le_bytes());
-    buf.extend_from_slice(&frame.width.to_le_bytes());
-    buf.extend_from_slice(&frame.height.to_le_bytes());
+    let mut buf = Vec::with_capacity(24 + frame.payload.len());
+    buf.extend_from_slice(b"LMF1");
+    buf.extend_from_slice(&frame.stream_id.to_le_bytes());
+    buf.extend_from_slice(&frame.seq.to_le_bytes());
     buf.extend_from_slice(&frame.ts_ms.to_le_bytes());
-    buf.extend_from_slice(&(frame.tiles.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    for tile in &frame.tiles {
-        buf.extend_from_slice(&tile.y.to_le_bytes());
-        buf.extend_from_slice(&tile.height.to_le_bytes());
-        buf.extend_from_slice(&(tile.data.len() as u32).to_le_bytes());
-    }
-    for tile in &frame.tiles {
-        buf.extend_from_slice(&tile.data);
-    }
+    buf.extend_from_slice(&(if frame.keyframe { 1u32 } else { 0u32 }).to_le_bytes());
+    buf.extend_from_slice(&frame.payload);
     Message::Binary(buf.into())
 }
 
 enum NextOut {
     Text(String),
-    Frame,
+    Init(Arc<StreamInit>),
+    Frame(Arc<EncodedFrame>),
+    Resync,
     Kick,
 }
 
@@ -416,26 +420,40 @@ async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: &mpsc::
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
-    let initial = state.capture.on_client_connected();
     let client_no = state.clients.fetch_add(1, Ordering::Relaxed) + 1;
     state.broadcast_status();
 
     let (mut sender, mut receiver) = socket.split();
     let mut events_rx = state.events.subscribe();
-    let mut frame_rx = state.capture.subscribe_frames();
+    // Subscribe before registering the client so no init/frame published concurrently is missed.
+    let mut stream_rx = state.capture.subscribe_stream();
+    let backlog = state.capture.on_client_connected();
     let mut kick_rx = state.kick_tx.subscribe();
     let (reply_tx, mut reply_rx) = mpsc::channel::<String>(64);
 
-    // Greeting + first frame (if one is already cached).
+    // Greeting + cached init segment and GOP so the first frame renders immediately.
     let hello = protocol::hello_json(&state).to_string();
     if sender.send(Message::Text(hello.into())).await.is_err() {
         cleanup_client(&state).await;
         return;
     }
-    if let Some(frame) = initial.or_else(|| state.capture.latest_frame()) {
-        if sender.send(binary_message(&frame)).await.is_err() {
+    let mut last_stream_id: u32 = 0;
+    let mut last_seq: u32 = 0;
+    if let Some(init) = backlog.init {
+        last_stream_id = init.stream_id;
+        if sender.send(init_message(&init)).await.is_err() {
             cleanup_client(&state).await;
             return;
+        }
+        for frame in backlog.frames {
+            if frame.stream_id != last_stream_id || frame.seq <= last_seq {
+                continue;
+            }
+            last_seq = frame.seq;
+            if sender.send(binary_message(&frame)).await.is_err() {
+                cleanup_client(&state).await;
+                return;
+            }
         }
     }
 
@@ -454,9 +472,27 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     Err(broadcast::error::RecvError::Lagged(_)) => NextOut::Text(protocol::status_json(&state).to_string()),
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
-                r = frame_rx.changed() => {
-                    if r.is_err() { break; }
-                    NextOut::Frame
+                r = stream_rx.recv() => match r {
+                    Ok(StreamEvent::Init(init)) => {
+                        if init.stream_id == last_stream_id && last_stream_id != 0 {
+                            continue;
+                        }
+                        last_stream_id = init.stream_id;
+                        last_seq = 0;
+                        NextOut::Init(init)
+                    }
+                    Ok(StreamEvent::Frame(frame)) => {
+                        if last_stream_id != 0 && frame.stream_id != last_stream_id {
+                            continue;
+                        }
+                        if frame.stream_id == last_stream_id && frame.seq <= last_seq {
+                            continue;
+                        }
+                        last_seq = frame.seq;
+                        NextOut::Frame(frame)
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => NextOut::Resync,
+                    Err(broadcast::error::RecvError::Closed) => break,
                 },
                 r = kick_rx.changed() => {
                     if r.is_err() { break; }
@@ -466,10 +502,33 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             };
             let ok = match next {
                 NextOut::Text(t) => sender.send(Message::Text(t.into())).await.is_ok(),
-                NextOut::Frame => match state.capture.latest_frame() {
-                    Some(frame) => sender.send(binary_message(&frame)).await.is_ok(),
-                    None => true,
-                },
+                NextOut::Init(init) => sender.send(init_message(&init)).await.is_ok(),
+                NextOut::Frame(frame) => sender.send(binary_message(&frame)).await.is_ok(),
+                NextOut::Resync => {
+                    // The client fell behind the broadcast queue: restart from the cached
+                    // init segment and the most recent keyframe so MSE can resynchronise.
+                    let mut ok = true;
+                    let fresh = state.capture.client_backlog();
+                    if let Some(init) = fresh.init {
+                        last_stream_id = init.stream_id;
+                        last_seq = 0;
+                        if sender.send(init_message(&init)).await.is_err() {
+                            ok = false;
+                        } else {
+                            for frame in fresh.frames {
+                                if frame.stream_id != last_stream_id || frame.seq <= last_seq {
+                                    continue;
+                                }
+                                last_seq = frame.seq;
+                                if sender.send(binary_message(&frame)).await.is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ok
+                }
                 NextOut::Kick => {
                     let msg = json!({"type": "notice", "message": "主机已断开连接", "fatal": true}).to_string();
                     let _ = sender.send(Message::Text(msg.into())).await;

@@ -1275,14 +1275,14 @@ impl LauncherApp {
                     if snapshot.width > 0 && snapshot.height > 0 {
                         ui.label(
                             RichText::new(format!(
-                                "输出 {}×{} · 源 {}×{} · 编码 {:.1} ms · {} FPS 上限 · JPEG {} · {} 个客户端",
+                                "输出 {}×{} · 源 {}×{} · 编码 {:.1} ms · {} FPS 上限 · H.264 码率上限 {} kbps · {} 个客户端",
                                 snapshot.width,
                                 snapshot.height,
                                 snapshot.source_width,
                                 snapshot.source_height,
                                 snapshot.encode_ms,
                                 cfg.fps,
-                                cfg.quality,
+                                snapshot.bitrate_kbps,
                                 clients
                             ))
                             .size(11.0)
@@ -1291,7 +1291,7 @@ impl LauncherApp {
                     } else {
                         ui.label(
                             RichText::new(format!(
-                                "{} · 上限 {} FPS · JPEG {}",
+                                "{} · 上限 {} FPS · H.264 画质 {}",
                                 width_label(cfg.max_width),
                                 cfg.fps,
                                 cfg.quality
@@ -1598,10 +1598,10 @@ impl LauncherApp {
                     );
                     ui.add_space(10.0);
 
-                    settings_label_row(ui, "JPEG 画质", &format!("{}", self.settings_draft.jpeg_quality));
+                    settings_label_row(ui, "H.264 画质", &format!("{}", self.settings_draft.jpeg_quality));
                     ui.spacing_mut().slider_width = (ui.available_width() - 6.0).max(120.0);
                     ui.add(egui::Slider::new(&mut self.settings_draft.jpeg_quality, 40..=95).show_value(false));
-                    ui.label(RichText::new("画质越高画面越清晰，带宽占用也越大；局域网建议 75–88。").size(11.0).color(C_MUTED_2));
+                    ui.label(RichText::new("按像素码率动态换算 H.264 目标码率（1080p60 约 4–18 Mbps）；画质越高越清晰，带宽占用也越大，局域网建议 70–88。").size(11.0).color(C_MUTED_2));
                     ui.add_space(10.0);
                     ui.checkbox(
                         &mut self.settings_draft.capture_cursor,
@@ -1615,7 +1615,7 @@ impl LauncherApp {
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "当前生效：{} · {} FPS · JPEG {}",
+                                    "当前生效：{} · {} FPS · H.264 画质 {}",
                                     width_label(live_cfg.max_width),
                                     live_cfg.fps,
                                     live_cfg.quality

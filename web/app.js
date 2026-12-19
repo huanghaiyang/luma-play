@@ -20,13 +20,13 @@
     sharp: { fps: 60, max_width: 1920, quality: 92 },
   };
   const WIDTH_OPTIONS = [0, 960, 1280, 1600, 1920, 2560, 3840];
-  const FRAME_MAGIC = 0x32464d4c; // "LMF2" little-endian
+  const MAGIC_INIT = 0x31494d4c; // "LMI1" little-endian: stream init segment
+  const MAGIC_FRAME = 0x31464d4c; // "LMF1" little-endian: one fMP4 moof+mdat fragment
 
   const $ = (id) => document.getElementById(id);
   const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
   const clampInt = (v, lo, hi) => clamp(Math.round(Number(v) || 0), lo, hi);
-  const hasCreateImageBitmap = typeof createImageBitmap === 'function';
-
+  
   function normalizeCode(raw) {
     return String(raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
   }
@@ -98,6 +98,7 @@
     sensitivity: 1,
     streamReady: false,
     fullscreen: false,
+    mediaError: '',
     settings: { fps: 60, max_width: 1920, quality: 85 },
     latencyMs: null,
     panels: { settings: false, help: false },
@@ -133,12 +134,9 @@
   // Non-reactive runtime handles
   let ws = null;
   let wsGeneration = 0;
-  let pendingFrame = null;
-  let decodingFrame = false;
-  let decodeWorkers = [];
-  let decodeWorkersState = 'unknown';
-  let decodeRequestId = 0;
-  let canvasCtx = null;
+  let media = null; // active MSE session (see createMediaSession)
+  let mediaGeneration = 0;
+  let resyncTimer = 0;
   let reconnectTimer = 0;
   let configSendTimer = 0;
   let toastTimer = 0;
@@ -151,7 +149,7 @@
 
   function cacheEls() {
     const ids = [
-      'screen-connect', 'screen-stream', 'stage', 'stream-canvas', 'stage-status', 'status-spinner',
+      'screen-connect', 'screen-stream', 'stage', 'stream-frame', 'stream-video', 'stream-canvas', 'stage-status', 'status-spinner',
       'status-icon', 'status-title', 'status-sub', 'control-overlay', 'control-title', 'control-sub',
       'overlay-play', 'overlay-mini', 'overlay-target', 'overlay-mode', 'hud-top', 'conn-pill', 'conn-label',
       'target-chip', 'target-name', 'running-chip', 'running-name', 'stat-latency', 'stat-fps',
@@ -169,6 +167,8 @@
     });
     els.codeField = els.codeInput.closest('.code-field');
     els.canvas = els.streamCanvas;
+    els.video = els.streamVideo;
+    els.frame = els.streamFrame;
     els.presetButtons = Array.from(document.querySelectorAll('[data-preset]'));
     els.modeButtons = Array.from(els.mouseMode.querySelectorAll('button[data-mode]'));
     els.closePanelButtons = Array.from(document.querySelectorAll('[data-close-panel]'));
@@ -312,7 +312,9 @@
     resetInputLocal();
     releasePointerLock();
     state.streamReady = false;
+    state.mediaError = '';
     document.body.classList.remove('has-frame', 'pointer-locked', 'control-active');
+    stopMediaSession();
     clearCanvas();
     resetPerf();
 
@@ -433,9 +435,9 @@
       try { msg = JSON.parse(ev.data); } catch (_) { return; }
       handleServerJson(msg);
     } else if (ev.data instanceof ArrayBuffer) {
-      parseAndQueueFrame(ev.data);
+      parseBinaryMessage(ev.data);
     } else if (ev.data && typeof ev.data.arrayBuffer === 'function') {
-      ev.data.arrayBuffer().then(parseAndQueueFrame).catch(() => {});
+      ev.data.arrayBuffer().then(parseBinaryMessage).catch(() => {});
     }
   }
 
@@ -512,16 +514,18 @@
 
   function resetStreamForNewTarget(doRefresh = true) {
     state.streamReady = false;
+    state.mediaError = '';
     document.body.classList.remove('has-frame');
+    stopMediaSession();
     clearCanvas();
     if (doRefresh) refreshUi();
   }
 
   function clearCanvas() {
     if (!els.canvas) return;
-    if (canvasCtx) {
-      try { canvasCtx.clearRect(0, 0, els.canvas.width, els.canvas.height); } catch (_) { /* ignore */ }
-    }
+    // The canvas is a transparent input overlay above the MSE <video>; only its intrinsic
+    // dimensions matter for pointer coordinate mapping and E2E diagnostics.
+    try { els.canvas.width = 0; els.canvas.height = 0; } catch (_) { /* ignore */ }
   }
 
   function onServerConfig(cfg) {
@@ -538,294 +542,299 @@
     updateStatsUi();
   }
 
+// ------------------------------------------------------------
+  // H.264 MSE frame pipeline
   // ------------------------------------------------------------
-  // Frame pipeline (latest-frame-wins)
-  // ------------------------------------------------------------
-  function parseAndQueueFrame(buf) {
-    if (!(buf instanceof ArrayBuffer) || buf.byteLength < 24) return;
-    const dv = new DataView(buf);
-    if (dv.getUint32(0, true) !== FRAME_MAGIC) return;
-    const seq = dv.getUint32(4, true);
-    const w = dv.getUint16(8, true);
-    const h = dv.getUint16(10, true);
-    const tileCount = dv.getUint16(20, true);
-    if (w < 2 || h < 2 || tileCount < 1 || tileCount > 64) return;
-    const tableEnd = 24 + tileCount * 8;
-    if (tableEnd > buf.byteLength) return;
-    const tiles = [];
-    let cursor = tableEnd;
-    let expectY = 0;
-    let payloadBytes = 0;
-    for (let i = 0; i < tileCount; i++) {
-      const base = 24 + i * 8;
-      const ty = dv.getUint16(base, true);
-      const th = dv.getUint16(base + 2, true);
-      const len = dv.getUint32(base + 4, true);
-      if (th < 1 || ty !== expectY || len < 2 || cursor + len > buf.byteLength) return;
-      tiles.push({ y: ty, h: th, offset: cursor, len });
-      cursor += len;
-      expectY += th;
-      payloadBytes += len;
+  function findAvcCodec(bytes) {
+    for (let i = 0; i + 8 < bytes.length; i++) {
+      if (bytes[i] === 0x61 && bytes[i + 1] === 0x76 && bytes[i + 2] === 0x63 && bytes[i + 3] === 0x43) {
+        const profile = bytes[i + 5].toString(16).padStart(2, '0');
+        const compat = bytes[i + 6].toString(16).padStart(2, '0');
+        const level = bytes[i + 7].toString(16).padStart(2, '0');
+        return `avc1.${profile}${compat}${level}`;
+      }
     }
-    if (expectY !== h) return;
-    pendingFrame = { buffer: buf, seq, w, h, tiles, payloadBytes, recvAt: nowMs() };
-    pumpFrameDecode();
+    return 'avc1.42C020';
+  }
+
+  function syncVideoGeometry(m) {
+    const v = els.video;
+    if (!v) return;
+    const vw = v.videoWidth || (m && m.width) || 0;
+    const vh = v.videoHeight || (m && m.height) || 0;
+    if (vw > 0 && vh > 0 && els.canvas) {
+      if (els.canvas.width !== vw) els.canvas.width = vw;
+      if (els.canvas.height !== vh) els.canvas.height = vh;
+    }
+    layoutStream();
+  }
+
+  function layoutStream() {
+    const v = els.video;
+    const frame = els.frame;
+    const stage = els.stage;
+    if (!v || !frame || !stage) return;
+    const vw = v.videoWidth || (media && media.width) || 0;
+    const vh = v.videoHeight || (media && media.height) || 0;
+    const sw = stage.clientWidth;
+    const sh = stage.clientHeight;
+    if (!vw || !vh || !sw || !sh) return;
+    const scale = Math.min(sw / vw, sh / vh);
+    frame.style.width = `${Math.max(2, Math.floor(vw * scale))}px`;
+    frame.style.height = `${Math.max(2, Math.floor(vh * scale))}px`;
+  }
+
+  function stopMediaSession() {
+    if (resyncTimer) {
+      clearTimeout(resyncTimer);
+      resyncTimer = 0;
+    }
+    const m = media;
+    media = null;
+    if (m) {
+      m.generation++;
+      m.queue.length = 0;
+      if (m.sb) {
+        try { m.sb.removeEventListener('updateend', m.onUpdateEnd); } catch (_) { /* ignore */ }
+        try { m.sb.removeEventListener('error', m.onSbError); } catch (_) { /* ignore */ }
+      }
+      if (m.ms) {
+        try { if (m.ms.readyState === 'open') m.ms.endOfStream(); } catch (_) { /* ignore */ }
+        try { m.ms.removeEventListener('sourceopen', m.onSourceOpen); } catch (_) { /* ignore */ }
+      }
+      if (m.url) {
+        try { URL.revokeObjectURL(m.url); } catch (_) { /* ignore */ }
+      }
+    }
+    const v = els.video;
+    if (v) {
+      try { v.pause(); } catch (_) { /* ignore */ }
+      try { v.removeAttribute('src'); v.load(); } catch (_) { /* ignore */ }
+    }
   }
 
   function clearPendingFrames() {
-    pendingFrame = null;
+    stopMediaSession();
   }
 
-  async function decodeJpegBlob(blob) {
-    if (hasCreateImageBitmap) {
-      try {
-        // Plain 1-arg createImageBitmap is measurably faster in Chromium than passing
-        // color-space/premultiply options, and JPEG screen tiles have no alpha/EXIF anyway.
-        return await createImageBitmap(blob);
-      } catch (_) {
-        return await decodeWithImage(blob);
+  function scheduleMediaResync(m, reason) {
+    if (media !== m) return;
+    if (resyncTimer) return;
+    console.warn('[LumaPlay] H.264 stream resync:', reason);
+    resyncTimer = setTimeout(() => {
+      resyncTimer = 0;
+      if (media !== m) return;
+      if (state.connected && state.screen === 'stream') {
+        toast('视频流正在重新同步…', 1800);
+        openSocket(true);
       }
-    }
-    return await decodeWithImage(blob);
+    }, 160);
   }
 
-  function closeDrawable(drawable) {
-    try { if (drawable && typeof drawable.close === 'function') drawable.close(); } catch (_) { /* ignore */ }
-  }
-
-  // Two persistent Web Workers decode the JPEG strips in parallel (Blob construction +
-  // createImageBitmap) and transfer the resulting ImageBitmaps back to the page. The main thread
-  // only schedules the split and draws the bitmaps, so input/stats/UI never block on decode.
-  function disableDecodeWorkers() {
-    decodeWorkersState = 'broken';
-    const entries = decodeWorkers;
-    decodeWorkers = [];
-    for (const entry of entries) {
-      if (entry.pending) {
-        const pending = entry.pending;
-        entry.pending = null;
-        pending.reject(new Error('decode worker disabled'));
-      }
-      try { entry.worker.terminate(); } catch (_) { /* ignore */ }
-    }
-  }
-
-  function ensureDecodeWorkers() {
-    if (decodeWorkersState === 'ready') return true;
-    if (decodeWorkersState === 'broken') return false;
-    if (typeof Worker !== 'function' || !hasCreateImageBitmap) {
-      decodeWorkersState = 'broken';
-      return false;
-    }
-    try {
-      const source = `
-        self.onmessage = async (event) => {
-          const d = event.data;
-          try {
-            const blobs = d.tiles.map((t) => new Blob([new Uint8Array(d.buffer, t.off, t.len)], { type: 'image/jpeg' }));
-            const results = await Promise.allSettled(blobs.map((b) => createImageBitmap(b)));
-            const bitmaps = [];
-            let failure = null;
-            for (const r of results) {
-              if (r.status === 'fulfilled') bitmaps.push(r.value);
-              else failure = r.reason;
-            }
-            if (failure) {
-              for (const bm of bitmaps) { try { bm.close(); } catch (_) {} }
-              self.postMessage({ id: d.id, error: String((failure && failure.message) || failure) });
-              return;
-            }
-            self.postMessage({ id: d.id, bitmaps }, bitmaps);
-          } catch (err) {
-            self.postMessage({ id: d.id, error: String((err && err.message) || err) });
-          }
-        };
-      `;
-      const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
-      const entries = [];
-      decodeWorkers = entries;
-      for (let i = 0; i < 2; i++) {
-        const worker = new Worker(url);
-        const entry = { worker, pending: null };
-        worker.onmessage = (ev) => {
-          const pending = entry.pending;
-          const data = ev.data || {};
-          if (!pending || data.id !== pending.id) return;
-          entry.pending = null;
-          if (data.error) pending.reject(new Error(data.error));
-          else pending.resolve(Array.isArray(data.bitmaps) ? data.bitmaps : []);
-        };
-        worker.onerror = (ev) => {
-          const pending = entry.pending;
-          if (pending) {
-            entry.pending = null;
-            pending.reject(new Error((ev && ev.message) || 'decode worker error'));
-          }
-          disableDecodeWorkers();
-        };
-        entries.push(entry);
-      }
-      decodeWorkersState = 'ready';
-      return true;
-    } catch (_) {
-      disableDecodeWorkers();
-      return false;
+  function parseBinaryMessage(buf) {
+    if (!(buf instanceof ArrayBuffer) || buf.byteLength < 16) return;
+    const dv = new DataView(buf);
+    const magic = dv.getUint32(0, true);
+    if (magic === MAGIC_INIT) {
+      if (buf.byteLength <= 16) return;
+      const streamId = dv.getUint32(4, true);
+      const width = dv.getUint16(8, true);
+      const height = dv.getUint16(10, true);
+      const fps = dv.getUint16(12, true);
+      const bitrate = dv.getUint16(14, true) * 1000;
+      handleStreamInit(streamId, width, height, fps, bitrate, new Uint8Array(buf, 16));
+    } else if (magic === MAGIC_FRAME) {
+      if (buf.byteLength <= 24) return;
+      const streamId = dv.getUint32(4, true);
+      const seq = dv.getUint32(8, true);
+      const tsMs = Number(dv.getBigUint64(12, true));
+      const flags = dv.getUint32(20, true);
+      handleStreamFrame(streamId, seq, tsMs, (flags & 1) !== 0, new Uint8Array(buf, 24));
     }
   }
 
-  function postDecodeTask(entry, payload, transfer) {
-    return new Promise((resolve, reject) => {
-      if (!entry || entry.pending) {
-        reject(new Error('decode worker unavailable'));
-        return;
-      }
-      const id = ++decodeRequestId;
-      entry.pending = { id, resolve, reject };
-      try {
-        entry.worker.postMessage({ id, ...payload }, transfer);
-      } catch (err) {
-        entry.pending = null;
-        reject(err);
-      }
-    });
-  }
-
-  async function decodeWithWorkers(job) {
-    const n = job.tiles.length;
-    const workerCount = Math.min(decodeWorkers.length, n >= 2 ? 2 : 1);
-    const perWorker = Math.ceil(n / workerCount);
-    const tasks = [];
-    for (let w = 0; w < workerCount; w++) {
-      const startIdx = w * perWorker;
-      const endIdx = w === workerCount - 1 ? n : Math.min(n, startIdx + perWorker);
-      if (startIdx >= endIdx) continue;
-      const first = job.tiles[startIdx];
-      const last = job.tiles[endIdx - 1];
-      const start = first.offset;
-      const end = last.offset + last.len;
-      const buffer = job.buffer.slice(start, end);
-      const metas = [];
-      for (let i = startIdx; i < endIdx; i++) {
-        const tile = job.tiles[i];
-        metas.push({ off: tile.offset - start, len: tile.len });
-      }
-      tasks.push({
-        entry: decodeWorkers[w],
-        payload: { tiles: metas, buffer },
-        transfer: [buffer],
-      });
-    }
-    const settled = await Promise.allSettled(tasks.map((t) => postDecodeTask(t.entry, t.payload, t.transfer)));
-    const batches = [];
-    let failure = null;
-    let count = 0;
-    for (const s of settled) {
-      if (s.status === 'fulfilled') {
-        batches.push(s.value);
-        count += s.value.length;
-      } else {
-        failure = s.reason;
-      }
-    }
-    if (failure || count !== n) {
-      for (const batch of batches) for (const drawable of batch) closeDrawable(drawable);
-      throw failure || new Error('decode worker returned incomplete tiles');
-    }
-    return batches.flat();
-  }
-
-  async function decodeOnMain(job) {
-    const drawables = [];
-    try {
-      return await Promise.all(job.tiles.map(async (tile) => {
-        const blob = new Blob([new Uint8Array(job.buffer, tile.offset, tile.len)], { type: 'image/jpeg' });
-        const drawable = await decodeJpegBlob(blob);
-        drawables.push(drawable);
-        return drawable;
-      }));
-    } catch (err) {
-      for (const drawable of drawables) closeDrawable(drawable);
-      throw err;
-    }
-  }
-
-  async function decodeFrameTiles(job) {
-    if (decodeWorkersState !== 'broken' && ensureDecodeWorkers()) {
-      try {
-        return await decodeWithWorkers(job);
-      } catch (err) {
-        console.warn('[LumaPlay] worker decode failed, falling back to main thread:', err);
-        disableDecodeWorkers();
-      }
-    }
-    return await decodeOnMain(job);
-  }
-
-  async function pumpFrameDecode() {
-    if (decodingFrame) return;
-    decodingFrame = true;
-    try {
-      while (pendingFrame) {
-        const job = pendingFrame;
-        pendingFrame = null;
-        let drawables = [];
-        try {
-          drawables = await decodeFrameTiles(job);
-          if (state.screen !== 'stream') continue;
-          drawFrame(job, drawables);
-        } catch (err) {
-          console.warn('[LumaPlay] frame decode failed:', err);
-        } finally {
-          for (const drawable of drawables) closeDrawable(drawable);
-        }
-      }
-    } finally {
-      decodingFrame = false;
-    }
-    if (pendingFrame) pumpFrameDecode();
-  }
-
-  function decodeWithImage(blob) {
-    return new Promise((resolve, reject) => {
-      const url = URL.createObjectURL(blob);
-      const img = new Image();
-      img.onload = () => { URL.revokeObjectURL(url); resolve(img); };
-      img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('image decode error')); };
-      img.src = url;
-    });
-  }
-
-  function drawFrame(job, drawables) {
-    const canvas = els.canvas;
-    if (!canvasCtx) {
-      canvasCtx = canvas.getContext('2d', { alpha: false, desynchronized: true });
-    }
-    if (canvas.width !== job.w || canvas.height !== job.h) {
-      canvas.width = job.w;
-      canvas.height = job.h;
-    }
-    try {
-      for (let i = 0; i < job.tiles.length; i++) {
-        const tile = job.tiles[i];
-        canvasCtx.drawImage(drawables[i], 0, tile.y, job.w, tile.h);
-      }
-    } catch (_) {
+  function handleStreamInit(streamId, width, height, fps, bitrate, initBytes) {
+    const MS = window.MediaSource || window.ManagedMediaSource;
+    if (!MS) {
+      state.mediaError = '当前浏览器不支持 Media Source Extensions，无法播放 H.264 串流。请使用最新版 Chrome / Edge / Safari。';
+      updateStatusOverlay();
       return;
     }
+    const codec = findAvcCodec(initBytes);
+    const mime = `video/mp4; codecs="${codec}"`;
+    if (typeof MS.isTypeSupported === 'function' && !MS.isTypeSupported(mime)) {
+      state.mediaError = `当前浏览器不支持 H.264 MSE 解码（${codec}）。请更新 Chrome / Edge，或改用 Safari / Chrome。`;
+      updateStatusOverlay();
+      return;
+    }
+    state.mediaError = '';
+    state.streamReady = false;
+    document.body.classList.remove('has-frame');
+    stopMediaSession();
+    const gen = ++mediaGeneration;
+    const ms = new MS();
+    const m = {
+      generation: gen,
+      streamId, width, height, fps, bitrate, codec, mime, ms,
+      url: URL.createObjectURL(ms),
+      sb: null, queue: [], op: null, appending: false,
+      lastSeq: 0, firstFrame: false, ended: false,
+      onUpdateEnd: null, onSbError: null, onSourceOpen: null,
+    };
+    media = m;
+    m.onSourceOpen = () => {
+      if (media !== m) return;
+      try {
+        const sb = ms.addSourceBuffer(mime);
+        sb.mode = 'segments';
+        m.sb = sb;
+        m.onUpdateEnd = () => onSourceBufferUpdateEnd(m);
+        m.onSbError = () => scheduleMediaResync(m, 'SourceBuffer error event');
+        sb.addEventListener('updateend', m.onUpdateEnd);
+        sb.addEventListener('error', m.onSbError);
+        m.queue.unshift({ type: 'init', data: initBytes, size: 0 });
+        pumpMedia(m);
+      } catch (err) {
+        scheduleMediaResync(m, `addSourceBuffer failed: ${err && err.message}`);
+      }
+    };
+    ms.addEventListener('sourceopen', m.onSourceOpen, { once: true });
+    const v = els.video;
+    v.muted = true;
+    v.playsInline = true;
+    v.autoplay = true;
+    v.src = m.url;
+    syncVideoGeometry(m);
+    refreshUi();
+  }
+
+  function handleStreamFrame(streamId, seq, tsMs, keyframe, payload) {
+    const m = media;
+    if (!m || m.streamId !== streamId) return;
+    if (seq <= m.lastSeq) return;
+    m.lastSeq = seq;
+    if (m.queue.length > 480) {
+      scheduleMediaResync(m, 'append queue backlog');
+      return;
+    }
+    m.queue.push({ type: 'frame', seq, tsMs, keyframe, data: payload, size: payload.byteLength });
+    pumpMedia(m);
+  }
+
+  function pumpMedia(m) {
+    if (!m || media !== m || !m.sb || m.appending || !m.queue.length || m.ended) return;
+    const item = m.queue.shift();
+    m.appending = true;
+    m.op = item;
+    try {
+      m.sb.appendBuffer(item.data);
+    } catch (err) {
+      m.appending = false;
+      m.op = null;
+      if (err && err.name === 'QuotaExceededError') {
+        m.queue.unshift(item);
+        trimBuffer(m, true);
+        return;
+      }
+      scheduleMediaResync(m, `appendBuffer failed: ${err && err.message}`);
+    }
+  }
+
+  function onSourceBufferUpdateEnd(m) {
+    if (media !== m) return;
+    m.appending = false;
+    const op = m.op;
+    m.op = null;
+    if (op && op.type === 'frame') onFrameAppended(m, op);
+    pumpMedia(m);
+  }
+
+  function onFrameAppended(m, item) {
+    if (media !== m) return;
     const t = nowMs();
-    const first = !state.streamReady;
+    const first = !m.firstFrame || !state.streamReady;
     if (first) {
+      m.firstFrame = true;
       state.streamReady = true;
       document.body.classList.add('has-frame');
+      syncVideoGeometry(m);
       perf.windowStart = 0;
       updateStatusOverlay();
       refreshUi();
+      startVideoPlayback(m);
     }
     perf.framesInWindow++;
-    perf.bytesInWindow += job.payloadBytes;
-    perf.decodeMsInWindow += Math.max(0, t - job.recvAt);
+    perf.bytesInWindow += (item.size || 0) + 24;
+    perf.decodeMsInWindow += 0;
     perf.lastFrameAt = t;
     perf.totalFrames++;
+  }
+
+  function startVideoPlayback(m) {
+    const v = els.video;
+    if (!v || media !== m) return;
+    v.muted = true;
+    const p = v.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        if (media !== m) return;
+        setTimeout(() => {
+          if (media === m) {
+            const retry = v.play();
+            if (retry && typeof retry.catch === 'function') retry.catch(() => {});
+          }
+        }, 220);
+      });
+    }
+    chaseLiveEdge();
+  }
+
+  function chaseLiveEdge() {
+    const v = els.video;
+    const m = media;
+    if (!v || !m || !state.streamReady) return;
+    if (v.readyState < 2) return;
+    const b = v.buffered;
+    if (!b.length) return;
+    const start = b.start(0);
+    const end = b.end(b.length - 1);
+    const ct = v.currentTime;
+    const target = Math.max(start, end - 0.06);
+    if (ct < start - 0.02 || ct > end - 0.004) {
+      try { v.currentTime = target; } catch (_) { /* ignore */ }
+      return;
+    }
+    // Keep playback at the live edge so MSE buffering never accumulates latency.
+    if (end - ct > 0.20) {
+      try { v.currentTime = target; } catch (_) { /* ignore */ }
+    }
+  }
+
+  function trimBuffer(m, aggressive = false) {
+    if (!m || media !== m || !m.sb || m.appending || m.ended) return;
+    if (m.queue.length > 0 && !aggressive) return;
+    if (m.ms.readyState !== 'open') return;
+    const v = els.video;
+    if (!v) return;
+    const b = v.buffered;
+    if (!b.length) return;
+    const start = b.start(0);
+    const ct = v.currentTime;
+    let removeEnd = ct - 1.2;
+    if (aggressive) removeEnd = Math.max(start, b.end(b.length - 1) - 0.5);
+    if (removeEnd - start < 0.8) return;
+    m.appending = true;
+    m.op = { type: 'remove' };
+    try {
+      m.sb.remove(start, removeEnd);
+    } catch (_) {
+      m.appending = false;
+      m.op = null;
+      return;
+    }
+    if (aggressive) {
+      // If a previous queue item existed, retry it after the remove completes.
+    }
   }
 
   function resetPerf() {
@@ -843,12 +852,21 @@
   function tickStats() {
     if (state.screen === 'stream' && state.connected) {
       const t = nowMs();
+      chaseLiveEdge();
+      const v = els.video;
+      if (state.streamReady && v && v.paused && media && media.ms && media.ms.readyState === 'open') {
+        try {
+          const p = v.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (_) { /* ignore */ }
+      }
+      if (media) trimBuffer(media);
       if (!perf.windowStart) perf.windowStart = t;
       const dt = (t - perf.windowStart) / 1000;
       if (dt >= 0.45) {
         perf.fpsDisplay = perf.framesInWindow / dt;
         perf.mbpsDisplay = (perf.bytesInWindow * 8) / dt / 1e6;
-        perf.decodeDisplay = perf.framesInWindow ? perf.decodeMsInWindow / perf.framesInWindow : 0;
+        perf.decodeDisplay = 0;
         perf.framesInWindow = 0;
         perf.bytesInWindow = 0;
         perf.decodeMsInWindow = 0;
@@ -1337,7 +1355,8 @@
     els.statRes.textContent = c.width && c.height ? `${c.width}×${c.height}` : '—';
     const enc = Number(c.encode_ms) || 0;
     if (c.width && c.height) {
-      els.setNote.textContent = `主机编码耗时约 ${enc.toFixed(1)} ms · 目标 ${state.config.fps} FPS · 输出 ${c.width}×${c.height}（源 ${c.source_width}×${c.source_height}）`;
+      const kbps = Number(c.bitrate_kbps) || 0;
+      els.setNote.textContent = `H.264 低延迟串流 · 主机编码约 ${enc.toFixed(1)} ms${kbps ? ` · 码率上限 ${kbps} kbps` : ''} · 输出 ${c.width}×${c.height}（源 ${c.source_width}×${c.source_height}）`;
     } else {
       const w = state.config.max_width === 0 ? '原始分辨率' : `${state.config.max_width} px`;
       els.setNote.textContent = `调整会立即应用到正在运行的串流。主机当前 ${w} · ${state.config.fps} FPS · 画质 ${state.config.quality}。`;
@@ -1447,11 +1466,16 @@
       return;
     }
     const c = state.capture;
+    if (state.mediaError) {
+      showStageStatus('error', '无法解码 H.264 串流', state.mediaError);
+      els.controlOverlay.hidden = true;
+      return;
+    }
     const st = c.state || 'idle';
     let showControl = false;
     if (st === 'running') {
       if (!state.streamReady) {
-        showStageStatus('loading', '正在接收主机画面…', '首帧即将到达 · 正在解码画面');
+        showStageStatus('loading', '正在接收主机画面…', '首帧即将到达 · 正在建立 H.264 低延迟串流');
       } else {
         els.stageStatus.hidden = true;
         showControl = !state.input.enabled && state.connected && !state.reconnecting;
@@ -1557,6 +1581,17 @@
     els.stage.addEventListener('contextmenu', (ev) => ev.preventDefault());
     window.addEventListener('mouseup', onWindowMouseUp);
     window.addEventListener('mousemove', onDocumentMouseMove);
+    window.addEventListener('resize', layoutStream);
+    if (els.video) {
+      els.video.addEventListener('loadedmetadata', () => { syncVideoGeometry(media); chaseLiveEdge(); });
+      els.video.addEventListener('resize', () => syncVideoGeometry(media));
+      els.video.addEventListener('timeupdate', chaseLiveEdge);
+      els.video.addEventListener('error', () => {
+        if (!media) return;
+        const err = els.video.error;
+        scheduleMediaResync(media, `video error ${err ? `${err.code}:${err.message || ''}` : ''}`);
+      });
+    }
 
     // Keyboard
     window.addEventListener('keydown', onKeyDown, true);

@@ -140,47 +140,56 @@ async function main() {
     const ws = new WebSocket(wsurl);
     ws.binaryType = 'arraybuffer';
     const seen = new Set();
-    let hello = null, frame = null, pong = null, closeInfo = null;
+    let hello = null, init = null, frame = null, pong = null, closeInfo = null;
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
         const m = JSON.parse(ev.data);
         seen.add(m.type);
         if (m.type === 'hello') hello = m;
         if (m.type === 'pong') pong = m;
-      } else if (!frame) {
+      } else {
         const buf = Buffer.from(ev.data);
+        if (buf.length < 16) return;
         const magic = buf.subarray(0, 4).toString('ascii');
-        const seq = buf.readUInt32LE(4), w = buf.readUInt16LE(8), h = buf.readUInt16LE(10);
-        const tileCount = buf.length >= 24 ? buf.readUInt16LE(20) : 0;
-        const tableEnd = 24 + tileCount * 8;
-        const tileHeights = [];
-        let tilesComplete = tileCount >= 1 && tileCount <= 64 && buf.length >= tableEnd;
-        let cursor = tableEnd, expectY = 0, sumLen = 0;
-        for (let i = 0; tilesComplete && i < tileCount; i++) {
-          const base = 24 + i * 8;
-          const y = buf.readUInt16LE(base), th = buf.readUInt16LE(base + 2), len = buf.readUInt32LE(base + 4);
-          tileHeights.push(th);
-          const slice = buf.subarray(cursor, cursor + len);
-          if (y !== expectY || th < 1 || len < 4 || cursor + len > buf.length ||
-              slice[0] !== 0xff || slice[1] !== 0xd8 || slice[len - 2] !== 0xff || slice[len - 1] !== 0xd9) {
-            tilesComplete = false;
-            break;
-          }
-          cursor += len; expectY += th; sumLen += len;
+        if (magic === 'LMI1' && !init) {
+          const payload = buf.subarray(16);
+          init = {
+            magic,
+            streamId: buf.readUInt32LE(4),
+            w: buf.readUInt16LE(8),
+            h: buf.readUInt16LE(10),
+            fps: buf.readUInt16LE(12),
+            bitrateKbps: buf.readUInt16LE(14),
+            payloadBytes: payload.length,
+            hasFtyp: payload.subarray(4, 8).toString('ascii') === 'ftyp',
+            hasMoov: payload.includes(Buffer.from('moov')),
+            hasAvcC: payload.includes(Buffer.from('avcC')),
+            total: buf.length,
+          };
+        } else if (magic === 'LMF1' && !frame) {
+          const payload = buf.subarray(24);
+          frame = {
+            magic,
+            streamId: buf.readUInt32LE(4),
+            seq: buf.readUInt32LE(8),
+            tsMs: buf.readBigUInt64LE(12).toString(),
+            flags: buf.readUInt32LE(20),
+            keyframe: (buf.readUInt32LE(20) & 1) === 1,
+            payloadBytes: payload.length,
+            hasMoof: payload.subarray(4, 8).toString('ascii') === 'moof',
+            hasMdat: payload.includes(Buffer.from('mdat')),
+            total: buf.length,
+          };
         }
-        tilesComplete = tilesComplete && expectY === h && cursor === buf.length;
-        frame = {
-          magic, seq, w, h, tileCount, tileHeights, total: buf.length,
-          tilesComplete, bytesMatch: buf.length === tableEnd + sumLen,
-        };
       }
     };
     ws.onclose = (ev) => { closeInfo = { code: ev.code, reason: ev.reason }; };
-    await waitUntil(() => hello && frame, 8000, 'hello + binary frame');
+    await waitUntil(() => hello && init && frame, 8000, 'hello + H.264 init + frame');
     ws.send(JSON.stringify({ type: 'ping', t: roundTripMarker() }));
     await waitUntil(() => pong, 3000, 'pong').catch(() => {});
     check('WS hello received', !!hello && hello.type === 'hello' && !!hello.config, `host=${hello?.host}`);
-    check('WS sends binary LMF2 tiled JPEG frame', frame && frame.magic === 'LMF2' && frame.w === 1920 && frame.h === 1080 && frame.tilesComplete && frame.bytesMatch, JSON.stringify(frame));
+    check('WS sends LMI1 H.264 init segment', !!init && init.w === 1920 && init.h === 1080 && init.fps >= 15 && init.bitrateKbps > 0 && init.hasFtyp && init.hasMoov && init.hasAvcC && init.total === 16 + init.payloadBytes, JSON.stringify(init));
+    check('WS sends LMF1 H.264 keyframe fragment', !!frame && frame.streamId === (init && init.streamId) && frame.seq >= 1 && frame.keyframe && frame.hasMoof && frame.hasMdat && frame.total === 24 + frame.payloadBytes, JSON.stringify(frame));
     check('WS answers ping with pong', !!pong, JSON.stringify(pong));
 
     // Kick all clients: expect notice + close 4001.

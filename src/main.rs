@@ -1,6 +1,7 @@
 mod app;
 mod capture;
 mod gui;
+mod h264;
 mod input;
 mod keymap;
 mod library;
