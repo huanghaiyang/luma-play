@@ -75,8 +75,8 @@ impl Default for Settings {
         Self {
             port: 8765,
             fps: 60,
-            stream_width: 1600,
-            jpeg_quality: 80,
+            stream_width: 1920,
+            jpeg_quality: 85,
             capture_cursor: true,
             auto_capture_game: true,
             minimize_on_launch: true,
@@ -115,8 +115,8 @@ impl Default for EncoderConfig {
     fn default() -> Self {
         Self {
             fps: 60,
-            max_width: 1600,
-            quality: 80,
+            max_width: 1920,
+            quality: 85,
         }
     }
 }

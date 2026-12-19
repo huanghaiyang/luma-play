@@ -9,9 +9,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, watch};
+use windows::Win32::Graphics::Direct3D11::{
+    ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -61,6 +66,7 @@ pub struct CaptureSnapshot {
     pub source_width: u32,
     pub source_height: u32,
     pub encode_ms: f32,
+    pub readback_ms: f32,
     pub frame_seq: u64,
 }
 
@@ -75,6 +81,7 @@ impl Default for CaptureSnapshot {
             source_width: 0,
             source_height: 0,
             encode_ms: 0.0,
+            readback_ms: 0.0,
             frame_seq: 0,
         }
     }
@@ -91,6 +98,7 @@ impl CaptureSnapshot {
             "source_width": self.source_width,
             "source_height": self.source_height,
             "encode_ms": (self.encode_ms * 10.0).round() / 10.0,
+            "readback_ms": (self.readback_ms * 10.0).round() / 10.0,
             "frame_seq": self.frame_seq,
             "fps_limit": cfg.fps,
             "max_width": cfg.max_width,
@@ -248,30 +256,38 @@ fn resize_rows(src: &[u8], plan: &ResizePlan, dst: &mut [u8], y_start: usize, y_
     }
 }
 
-fn resize_rgb(src: &[u8], plan: &ResizePlan, dst: &mut Vec<u8>, threads: usize) {
+const MAX_ENC_THREADS: usize = 12;
+/// Default strip count. It trades host encode throughput (more strips = shorter single-tile
+/// encode) against browser per-tile decode overhead; override with `LUMAPLAY_TILES` (1–12).
+const MAX_TILES: usize = 12;
+
+fn resize_rgb(pool: Option<&rayon::ThreadPool>, src: &[u8], plan: &ResizePlan, dst: &mut Vec<u8>, threads: usize) {
     dst.resize(plan.dw * plan.dh * 3, 0);
-    let workers = threads.min(8).min(plan.dh / 32).max(1);
+    let workers = threads.min(MAX_ENC_THREADS).min(plan.dh / 32).max(1);
     if workers <= 1 {
         resize_rows(src, plan, dst, 0, plan.dh);
         return;
     }
-    let rows_per = (plan.dh + workers - 1) / workers;
+    let rows_per_chunk = (plan.dh + workers - 1) / workers;
     let out_stride = plan.dw * 3;
-    std::thread::scope(|scope| {
-        let mut rest: &mut [u8] = dst;
-        let mut dy = 0usize;
-        for _ in 0..workers {
-            if dy >= plan.dh {
-                break;
-            }
-            let rows = rows_per.min(plan.dh - dy);
-            let (chunk, tail) = rest.split_at_mut(rows * out_stride);
-            rest = tail;
-            let start = dy;
-            scope.spawn(move || resize_rows(src, plan, chunk, start, start + rows));
-            dy += rows;
-        }
-    });
+    if let Some(pool) = pool {
+        pool.install(|| {
+            dst.par_chunks_mut(rows_per_chunk * out_stride)
+                .enumerate()
+                .for_each(|(ci, chunk)| {
+                    let rows = chunk.len() / out_stride;
+                    let start = ci * rows_per_chunk;
+                    resize_rows(src, plan, chunk, start, start + rows);
+                });
+        });
+        return;
+    }
+    // Fallback when no worker pool is available: process chunks sequentially.
+    for (ci, chunk) in dst.chunks_mut(rows_per_chunk * out_stride).enumerate() {
+        let rows = chunk.len() / out_stride;
+        let start = ci * rows_per_chunk;
+        resize_rows(src, plan, chunk, start, start + rows);
+    }
 }
 
 pub fn output_dimensions(sw: u32, sh: u32, max_width: u32) -> (u32, u32) {
@@ -286,11 +302,11 @@ pub fn output_dimensions(sw: u32, sh: u32, max_width: u32) -> (u32, u32) {
 /// Split the output height into horizontal strips. Strip boundaries are 16-pixel aligned
 /// whenever possible to preserve JPEG 4:2:0 MCU alignment.
 fn tile_ranges(height: usize, max_tiles: usize) -> Vec<(usize, usize)> {
-    let max_tiles = max_tiles.clamp(1, 4);
-    if max_tiles <= 1 || height < 256 {
+    let max_tiles = max_tiles.clamp(1, MAX_ENC_THREADS);
+    if max_tiles <= 1 || height < 192 {
         return vec![(0, height)];
     }
-    let n = max_tiles.min(height / 128).max(1);
+    let n = max_tiles.min(height / 96).max(1);
     if n <= 1 {
         return vec![(0, height)];
     }
@@ -329,53 +345,55 @@ fn encode_jpeg_tile(
 }
 
 fn encode_tiles(
+    pool: Option<&rayon::ThreadPool>,
     pixels: &[u8],
     width: usize,
     height: usize,
     color_type: jpeg_encoder::ColorType,
     quality: u8,
     threads: usize,
+    max_tiles: usize,
 ) -> Result<Vec<EncodedTile>, String> {
     let bpp = match color_type {
         jpeg_encoder::ColorType::Rgb => 3,
         _ => 4,
     };
-    let ranges = tile_ranges(height, threads.min(4));
-    if ranges.len() <= 1 || threads <= 1 {
-        let (y, h) = ranges[0];
+    let ranges = tile_ranges(height, threads.min(max_tiles));
+    let encode_range = |(y, h): (usize, usize)| -> Result<EncodedTile, String> {
         let start = y * width * bpp;
-        let data = encode_jpeg_tile(&pixels[start..start + width * h * bpp], width as u16, h as u16, color_type, quality)?;
-        return Ok(vec![EncodedTile {
+        let data = encode_jpeg_tile(
+            &pixels[start..start + width * h * bpp],
+            width as u16,
+            h as u16,
+            color_type,
+            quality,
+        )?;
+        Ok(EncodedTile {
             y: y as u16,
             height: h as u16,
             data,
-        }]);
+        })
+    };
+    if ranges.len() <= 1 || threads <= 1 {
+        return Ok(vec![encode_range(ranges[0])?]);
     }
-
-    let results: Vec<Result<EncodedTile, String>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(ranges.len());
-        for &(y, h) in &ranges {
-            let start = y * width * bpp;
-            let slice = &pixels[start..start + width * h * bpp];
-            handles.push(scope.spawn(move || -> Result<EncodedTile, String> {
-                let data = encode_jpeg_tile(slice, width as u16, h as u16, color_type, quality)?;
-                Ok(EncodedTile {
-                    y: y as u16,
-                    height: h as u16,
-                    data,
-                })
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err("JPEG 编码线程异常".to_string())))
-            .collect()
-    });
-    results.into_iter().collect()
+    if let Some(pool) = pool {
+        let results: Vec<Result<EncodedTile, String>> = pool.install(|| {
+            ranges
+                .par_iter()
+                .map(|&(y, h)| encode_range((y, h)))
+                .collect()
+        });
+        return results.into_iter().collect();
+    }
+    // Fallback when no worker pool is available: encode strips sequentially.
+    ranges.into_iter().map(encode_range).collect()
 }
 
 struct FrameEncoder {
     threads: usize,
+    max_tiles: usize,
+    pool: Option<rayon::ThreadPool>,
     resized: Vec<u8>,
     plan: Option<ResizePlan>,
 }
@@ -385,9 +403,25 @@ impl FrameEncoder {
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 8);
+            .clamp(1, MAX_ENC_THREADS);
+        let max_tiles = std::env::var("LUMAPLAY_TILES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(MAX_TILES)
+            .clamp(1, MAX_ENC_THREADS);
+        let pool = if threads > 1 {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|i| format!("luma-enc-{i}"))
+                .build()
+                .ok()
+        } else {
+            None
+        };
         Self {
             threads,
+            max_tiles,
+            pool,
             resized: Vec::new(),
             plan: None,
         }
@@ -415,18 +449,20 @@ impl FrameEncoder {
                 self.plan = Some(ResizePlan::new(sw_u, sh_u, dw_u, dh_u));
             }
             let plan = self.plan.as_ref().expect("resize plan initialized");
-            resize_rgb(src, plan, &mut self.resized, self.threads);
+            resize_rgb(self.pool.as_ref(), src, plan, &mut self.resized, self.threads);
             (&self.resized[..], jpeg_encoder::ColorType::Rgb)
         } else {
             (src, jpeg_encoder::ColorType::Rgba)
         };
         let tiles = encode_tiles(
+            self.pool.as_ref(),
             pixels,
             dw as usize,
             dh as usize,
             color_type,
             cfg.quality,
             self.threads,
+            self.max_tiles,
         )?;
         Ok((dw as u16, dh as u16, tiles))
     }
@@ -439,11 +475,175 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub struct CaptureSession {
+/// Raw pixels handed from the WGC callback thread to the dedicated encode worker.
+struct PendingFrame {
+    width: u32,
+    height: u32,
+    data: Vec<u8>,
+    readback_ms: f32,
+}
+
+struct WorkerState {
+    pending: Option<PendingFrame>,
+    /// Recycled pixel buffers (callback and encoder never allocate per frame after warmup).
+    spare: Vec<Vec<u8>>,
+    stop: bool,
+}
+
+struct WorkerShared {
+    state: Mutex<WorkerState>,
+    ready: Condvar,
+}
+
+/// Owns the encoder and runs on its own thread so the Windows Graphics Capture callback
+/// returns immediately after copying the frame. Keeping encode work off the WGC callback
+/// thread prevents missed compositor frames (which otherwise caps a 60 Hz source at ~30 fps).
+struct EncodeWorker {
     shared: Arc<CaptureShared>,
     encoder: FrameEncoder,
-    scratch: Vec<u8>,
     last_encode: Option<Instant>,
+    last_error_report: Option<Instant>,
+}
+
+impl EncodeWorker {
+    fn new(shared: Arc<CaptureShared>) -> Self {
+        Self {
+            shared,
+            encoder: FrameEncoder::new(),
+            last_encode: None,
+            last_error_report: None,
+        }
+    }
+
+    fn report_error(&mut self, message: String) {
+        let now = Instant::now();
+        if self.last_error_report.map(|t| now.duration_since(t) < Duration::from_millis(500)).unwrap_or(false) {
+            return;
+        }
+        self.last_error_report = Some(now);
+        {
+            let mut snap = self.shared.snapshot.write();
+            snap.state = "error".to_string();
+            snap.message = message;
+        }
+        self.shared.broadcast_capture();
+    }
+
+    /// Encode one raw frame (or cache it while nobody is watching). Returns the pixel buffer
+    /// for reuse unless ownership was transferred to `raw_cache`.
+    fn handle(&mut self, job: PendingFrame) -> Option<Vec<u8>> {
+        let PendingFrame {
+            width: fw,
+            height: fh,
+            data,
+            readback_ms,
+        } = job;
+        let active = self.shared.active_clients.load(Ordering::Relaxed) > 0;
+        let cfg = self.shared.config_snapshot();
+
+        // Throttle live encoding to the configured FPS limit. A few ms of jitter tolerance
+        // keeps a 60 Hz compositor source from alternating drops (which would cut throughput
+        // to 30 fps when a frame arrives a hair under the nominal 16.67 ms interval), while
+        // still rejecting 75 Hz+ sources that exceed the configured limit.
+        if active {
+            if let Some(last) = self.last_encode {
+                let interval = Duration::from_secs_f64(1.0 / cfg.fps.clamp(15, 60) as f64);
+                let tolerance = Duration::from_millis(3).min(interval.mul_f64(0.2));
+                if last.elapsed() + tolerance < interval {
+                    return Some(data);
+                }
+            }
+        }
+
+        if !active {
+            // Nobody is watching: keep a raw snapshot for instant first-frame delivery
+            // once a client connects, instead of burning CPU on JPEG encoding. Swap the
+            // new buffer into the cache and recycle the stale one to avoid allocating a
+            // fresh multi-megabyte buffer on every frame.
+            let recycled = {
+                let mut cache = self.shared.raw_cache.lock();
+                if let Some(existing) = cache.as_mut() {
+                    existing.width = fw;
+                    existing.height = fh;
+                    Some(std::mem::replace(&mut existing.data, data))
+                } else {
+                    *cache = Some(RawFrame { width: fw, height: fh, data });
+                    None
+                }
+            };
+            self.last_encode = None;
+            let mut changed = false;
+            {
+                let mut snap = self.shared.snapshot.write();
+                if snap.state != "running" {
+                    snap.state = "running".to_string();
+                    snap.message = "正在捕获画面".to_string();
+                    changed = true;
+                }
+                if snap.source_width != fw || snap.source_height != fh {
+                    snap.source_width = fw;
+                    snap.source_height = fh;
+                    changed = true;
+                }
+                snap.readback_ms = if snap.readback_ms <= 0.0 {
+                    readback_ms
+                } else {
+                    snap.readback_ms * 0.75 + readback_ms * 0.25
+                };
+            }
+            if changed {
+                self.shared.broadcast_capture();
+            }
+            return recycled;
+        }
+
+        let started = Instant::now();
+        match self.encoder.encode(&data, fw, fh, &cfg) {
+            Ok((dw, dh, tiles)) => {
+                let encode_ms = started.elapsed().as_secs_f32() * 1000.0;
+                let state_changed;
+                {
+                    let mut snap = self.shared.snapshot.write();
+                    state_changed = snap.state != "running" || snap.source_width != fw || snap.source_height != fh;
+                    snap.state = "running".to_string();
+                    snap.message = "正在捕获画面".to_string();
+                    snap.source_width = fw;
+                    snap.source_height = fh;
+                    snap.width = dw as u32;
+                    snap.height = dh as u32;
+                    snap.readback_ms = if snap.readback_ms <= 0.0 {
+                        readback_ms
+                    } else {
+                        snap.readback_ms * 0.75 + readback_ms * 0.25
+                    };
+                }
+                self.shared.publish(dw, dh, tiles, encode_ms);
+                self.last_encode = Some(started);
+                if state_changed {
+                    self.shared.broadcast_capture();
+                }
+            }
+            Err(e) => self.report_error(e),
+        }
+        Some(data)
+    }
+}
+
+/// Reusable CPU-readable staging texture. The `windows-capture` convenience `Frame::buffer()`
+/// allocates and destroys a full-size staging texture on every frame, which is expensive
+/// (especially for 4K sources). Reusing one texture keeps the WGC callback short.
+struct ReadbackStaging {
+    texture: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+}
+
+pub struct CaptureSession {
+    shared: Arc<CaptureShared>,
+    worker_shared: Arc<WorkerShared>,
+    worker_thread: Option<std::thread::JoinHandle<()>>,
+    staging: Option<ReadbackStaging>,
     last_error_report: Option<Instant>,
 }
 
@@ -462,82 +662,117 @@ impl CaptureSession {
         self.shared.broadcast_capture();
     }
 
-    fn process_frame(&mut self, frame: &mut Frame) -> Result<(), String> {
+    /// Runs on the WGC callback thread: read back the captured texture and hand an owned,
+    /// row-packed RGBA buffer to the encoder worker. Must stay short to keep 60 fps cadence.
+    fn submit_frame(&mut self, frame: &mut Frame) -> Result<(), String> {
         let fw = frame.width();
         let fh = frame.height();
         if fw == 0 || fh == 0 {
             return Ok(());
         }
-        let active = self.shared.active_clients.load(Ordering::Relaxed) > 0;
-        let cfg = self.shared.config_snapshot();
-
-        // Throttle live encoding to the configured FPS limit.
-        if active {
-            if let Some(last) = self.last_encode {
-                let interval = Duration::from_secs_f64(1.0 / cfg.fps.clamp(15, 60) as f64);
-                if last.elapsed() < interval {
-                    return Ok(());
+        let readback_started = Instant::now();
+        let desc = *frame.desc();
+        let width = desc.Width as usize;
+        let height = desc.Height as usize;
+        let row_bytes = width * 4;
+        let total = row_bytes.saturating_mul(height);
+        let need_staging = match &self.staging {
+            Some(s) => s.width != desc.Width || s.height != desc.Height || s.format != desc.Format,
+            None => true,
+        };
+        if need_staging {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: desc.Width,
+                Height: desc.Height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: desc.Format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut tex = None;
+            unsafe { frame.device().CreateTexture2D(&staging_desc, None, Some(&mut tex)) }
+                .map_err(|e| format!("创建回读纹理失败: {e}"))?;
+            let texture = tex.ok_or_else(|| "创建回读纹理失败：设备未返回纹理".to_string())?;
+            self.staging = Some(ReadbackStaging {
+                texture,
+                width: desc.Width,
+                height: desc.Height,
+                format: desc.Format,
+            });
+        }
+        let mut data = self.worker_shared.state.lock().spare.pop().unwrap_or_default();
+        data.resize(total, 0);
+        {
+            let staging = self.staging.as_ref().expect("staging texture initialized");
+            let context = frame.device_context();
+            let result: Result<(), String> = (|| {
+                unsafe {
+                    context.CopyResource(&staging.texture, frame.as_raw_texture());
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    context
+                        .Map(&staging.texture, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .map_err(|e| format!("映射回读纹理失败: {e}"))?;
+                    let copy_result = (|| -> Result<(), String> {
+                        if mapped.pData.is_null() {
+                            return Err("回读纹理映射地址为空".to_string());
+                        }
+                        let row_pitch = mapped.RowPitch as usize;
+                        if row_pitch < row_bytes {
+                            return Err(format!("回读行跨度异常：{row_pitch} < {row_bytes}"));
+                        }
+                        let src = mapped.pData as *const u8;
+                        let dst = data.as_mut_ptr();
+                        if row_pitch == row_bytes {
+                            std::ptr::copy_nonoverlapping(src, dst, total);
+                        } else {
+                            for y in 0..height {
+                                std::ptr::copy_nonoverlapping(src.add(y * row_pitch), dst.add(y * row_bytes), row_bytes);
+                            }
+                        }
+                        Ok(())
+                    })();
+                    context.Unmap(&staging.texture, 0);
+                    copy_result
+                }
+            })();
+            result?;
+        }
+        let readback_ms = readback_started.elapsed().as_secs_f32() * 1000.0;
+        let job = PendingFrame {
+            width: fw,
+            height: fh,
+            data,
+            readback_ms,
+        };
+        {
+            let mut st = self.worker_shared.state.lock();
+            if let Some(old) = st.pending.replace(job) {
+                // Worker is still busy with an older frame: recycle the superseded buffer.
+                if st.spare.len() < 3 {
+                    st.spare.push(old.data);
                 }
             }
         }
+        self.worker_shared.ready.notify_one();
+        Ok(())
+    }
+}
 
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let result: Result<(), String> = (|| {
-            let fb = frame.buffer().map_err(|e| format!("读取捕获帧失败: {}", e))?;
-            let data = fb.as_nopadding_buffer(&mut scratch);
-            if !active {
-                // Nobody is watching: keep a raw snapshot for instant first-frame delivery
-                // once a client connects, instead of burning CPU on JPEG encoding.
-                let raw = RawFrame {
-                    width: fw,
-                    height: fh,
-                    data: data.to_vec(),
-                };
-                *self.shared.raw_cache.lock() = Some(raw);
-                self.last_encode = None;
-                let mut changed = false;
-                {
-                    let mut snap = self.shared.snapshot.write();
-                    if snap.state != "running" {
-                        snap.state = "running".to_string();
-                        snap.message = "正在捕获画面".to_string();
-                        changed = true;
-                    }
-                    if snap.source_width != fw || snap.source_height != fh {
-                        snap.source_width = fw;
-                        snap.source_height = fh;
-                        changed = true;
-                    }
-                }
-                if changed {
-                    self.shared.broadcast_capture();
-                }
-                return Ok(());
-            }
-
-            let started = Instant::now();
-            let (dw, dh, tiles) = self.encoder.encode(data, fw, fh, &cfg)?;
-            let encode_ms = started.elapsed().as_secs_f32() * 1000.0;
-            let state_changed;
-            {
-                let mut snap = self.shared.snapshot.write();
-                state_changed = snap.state != "running" || snap.source_width != fw || snap.source_height != fh;
-                snap.state = "running".to_string();
-                snap.message = "正在捕获画面".to_string();
-                snap.source_width = fw;
-                snap.source_height = fh;
-                snap.width = dw as u32;
-                snap.height = dh as u32;
-            }
-            self.shared.publish(dw, dh, tiles, encode_ms);
-            self.last_encode = Some(started);
-            if state_changed {
-                self.shared.broadcast_capture();
-            }
-            Ok(())
-        })();
-        self.scratch = scratch;
-        result
+impl Drop for CaptureSession {
+    fn drop(&mut self) {
+        {
+            let mut st = self.worker_shared.state.lock();
+            st.stop = true;
+            st.pending = None;
+        }
+        self.worker_shared.ready.notify_all();
+        if let Some(t) = self.worker_thread.take() {
+            let _ = t.join();
+        }
     }
 }
 
@@ -546,11 +781,47 @@ impl GraphicsCaptureApiHandler for CaptureSession {
     type Error = CaptureError;
 
     fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        let shared = ctx.flags;
+        let worker_shared = Arc::new(WorkerShared {
+            state: Mutex::new(WorkerState {
+                pending: None,
+                spare: Vec::new(),
+                stop: false,
+            }),
+            ready: Condvar::new(),
+        });
+        let worker_arc = worker_shared.clone();
+        let worker_data = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("luma-frame-worker".to_string())
+            .spawn(move || {
+                let mut worker = EncodeWorker::new(worker_data);
+                loop {
+                    let job = {
+                        let mut st = worker_arc.state.lock();
+                        loop {
+                            if st.stop {
+                                return;
+                            }
+                            if let Some(job) = st.pending.take() {
+                                break job;
+                            }
+                            worker_arc.ready.wait(&mut st);
+                        }
+                    };
+                    if let Some(buf) = worker.handle(job) {
+                        let mut st = worker_arc.state.lock();
+                        if st.spare.len() < 3 {
+                            st.spare.push(buf);
+                        }
+                    }
+                }
+            })?;
         Ok(Self {
-            shared: ctx.flags,
-            encoder: FrameEncoder::new(),
-            scratch: Vec::new(),
-            last_encode: None,
+            shared,
+            worker_shared,
+            worker_thread: Some(thread),
+            staging: None,
             last_error_report: None,
         })
     }
@@ -560,7 +831,7 @@ impl GraphicsCaptureApiHandler for CaptureSession {
         frame: &mut Frame,
         _capture_control: InternalCaptureControl,
     ) -> Result<(), Self::Error> {
-        if let Err(e) = self.process_frame(frame) {
+        if let Err(e) = self.submit_frame(frame) {
             self.report_error(e.clone());
             return Err(e.into());
         }
@@ -915,8 +1186,9 @@ mod tests {
     fn resizer_writes_rgb_and_averages() {
         let src = vec![255u8; 4 * 4 * 4];
         let plan = ResizePlan::new(4, 4, 2, 2);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
         let mut dst = Vec::new();
-        resize_rgb(&src, &plan, &mut dst, 4);
+        resize_rgb(Some(&pool), &src, &plan, &mut dst, 4);
         assert_eq!(dst.len(), 2 * 2 * 3);
         assert!(dst.iter().all(|v| *v == 255));
 
@@ -927,7 +1199,7 @@ mod tests {
         }
         let plan2 = ResizePlan::new(4, 4, 2, 2);
         let mut out = Vec::new();
-        resize_rgb(&colored, &plan2, &mut out, 1);
+        resize_rgb(None, &colored, &plan2, &mut out, 1);
         assert_eq!(out.len(), 2 * 2 * 3);
         for px in out.chunks_exact(3) {
             assert_eq!(px, &[10, 20, 30]);
@@ -940,7 +1212,7 @@ mod tests {
             for max_tiles in [1usize, 2, 3, 4, 8] {
                 let ranges = tile_ranges(height, max_tiles);
                 assert!(!ranges.is_empty());
-                assert!(ranges.len() <= max_tiles.clamp(1, 4));
+                assert!(ranges.len() <= max_tiles.clamp(1, MAX_ENC_THREADS));
                 let mut y = 0usize;
                 for (i, &(ty, th)) in ranges.iter().enumerate() {
                     assert_eq!(ty, y);
@@ -954,6 +1226,9 @@ mod tests {
             }
         }
         assert_eq!(tile_ranges(900, 4).len(), 4);
+        assert_eq!(tile_ranges(900, 8).len(), 8);
+        assert_eq!(tile_ranges(1200, 12).len(), 12);
+        assert_eq!(tile_ranges(1200, 20).len(), 12);
         assert_eq!(tile_ranges(100, 4), vec![(0, 100)]);
     }
 
@@ -966,7 +1241,8 @@ mod tests {
             .take(w * h)
             .flatten()
             .collect();
-        let tiles = encode_tiles(&pixels, w, h, jpeg_encoder::ColorType::Rgb, 85, 3).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let tiles = encode_tiles(Some(&pool), &pixels, w, h, jpeg_encoder::ColorType::Rgb, 85, 3, 12).unwrap();
         assert!(tiles.len() >= 2, "expected multiple strips");
         let mut covered = 0u16;
         for tile in &tiles {

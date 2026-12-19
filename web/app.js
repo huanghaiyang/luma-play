@@ -16,10 +16,10 @@
   };
   const PRESETS = {
     smooth: { fps: 60, max_width: 1280, quality: 72 },
-    balanced: { fps: 60, max_width: 1600, quality: 80 },
-    sharp: { fps: 45, max_width: 1920, quality: 86 },
+    balanced: { fps: 60, max_width: 1920, quality: 85 },
+    sharp: { fps: 60, max_width: 1920, quality: 92 },
   };
-  const WIDTH_OPTIONS = [0, 960, 1280, 1600, 1920];
+  const WIDTH_OPTIONS = [0, 960, 1280, 1600, 1920, 2560, 3840];
   const FRAME_MAGIC = 0x32464d4c; // "LMF2" little-endian
 
   const $ = (id) => document.getElementById(id);
@@ -39,18 +39,19 @@
     cfg = cfg || {};
     return {
       fps: clampInt(cfg.fps ?? 60, 15, 60),
-      max_width: sanitizeWidth(cfg.max_width ?? 1600),
-      quality: clampInt(cfg.quality ?? 80, 40, 95),
+      max_width: sanitizeWidth(cfg.max_width ?? 1920),
+      quality: clampInt(cfg.quality ?? 85, 40, 95),
     };
   }
   function loadSettings() {
-    const def = { fps: 60, max_width: 1600, quality: 80 };
+    const def = { fps: 60, max_width: 1920, quality: 85 };
     try {
       const raw = JSON.parse(localStorage.getItem(STORAGE.settings) || 'null');
       if (raw && typeof raw === 'object') {
+        const parsedWidth = sanitizeWidth(raw.max_width ?? def.max_width);
         return {
           fps: clampInt(raw.fps ?? def.fps, 15, 60),
-          max_width: sanitizeWidth(raw.max_width ?? def.max_width) || 1600,
+          max_width: Number(raw.max_width) === 0 ? 0 : (parsedWidth || def.max_width),
           quality: clampInt(raw.quality ?? def.quality, 40, 95),
         };
       }
@@ -89,7 +90,7 @@
       state: 'idle', message: '', target_label: '', width: 0, height: 0,
       source_width: 0, source_height: 0, encode_ms: 0, frame_seq: 0, fps_limit: 60,
     },
-    config: { fps: 60, max_width: 1600, quality: 80 },
+    config: { fps: 60, max_width: 1920, quality: 85 },
     gamepadInfo: { backend: 'off', label: '', reason: '', vigem_available: false },
     running: null,
     clients: 0,
@@ -97,7 +98,7 @@
     sensitivity: 1,
     streamReady: false,
     fullscreen: false,
-    settings: { fps: 60, max_width: 1600, quality: 80 },
+    settings: { fps: 60, max_width: 1920, quality: 85 },
     latencyMs: null,
     panels: { settings: false, help: false },
     input: {
@@ -575,14 +576,11 @@
   async function decodeJpegBlob(blob) {
     if (hasCreateImageBitmap) {
       try {
-        // Skip orientation, premultiply and color-space work: bytes are straight screen pixels.
-        return await createImageBitmap(blob, {
-          imageOrientation: 'none',
-          premultiplyAlpha: 'none',
-          colorSpaceConversion: 'none',
-        });
-      } catch (_) {
+        // Plain 1-arg createImageBitmap is measurably faster in Chromium than passing
+        // color-space/premultiply options, and JPEG screen tiles have no alpha/EXIF anyway.
         return await createImageBitmap(blob);
+      } catch (_) {
+        return await decodeWithImage(blob);
       }
     }
     return await decodeWithImage(blob);

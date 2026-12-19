@@ -19,7 +19,7 @@
   - 「设置」页：帧率（15–60）、串流分辨率（原始 / 720p / 1080p / 1440p / 自定义宽度）、JPEG 画质（40–95）、是否采集鼠标指针、启动游戏时最小化启动器、自动切换采集、手柄模式、端口等。
 - **浏览器串流（无需客户端）**
   - 浏览器打开 `http://<Windows 局域网 IP>:<端口>/?key=<配对码>`，或输入 6 位配对码即可连接。
-  - 画面采用「只保留最新帧」的低延迟模型：WebSocket 二进制帧（`LMF2` 帧头 + 多条横向分片 JPEG），主机多线程缩放并并行编码分片，浏览器并行解码后一次性绘制；客户端较慢时自动丢弃旧帧，不积压延迟。
+  - 画面采用「只保留最新帧」的低延迟模型：WebSocket 二进制帧（`LMF2` 帧头 + 多条横向分片 JPEG），Windows Graphics Capture 回调线程只做帧回读并立即交给专用编码线程；主机端使用持久 D3D11 staging 纹理、Rayon 线程池并行缩放与分片 JPEG 编码（默认 12 分片，16 像素对齐），浏览器并行解码后一次性绘制；客户端较慢时自动丢弃旧帧，不积压延迟。默认配置为 1920px 宽 / JPEG 画质 85 / 60 FPS。
   - 支持画面缩放适配、全屏、鼠标锁定 / 桌面鼠标两种模式、画质面板实时调整（帧率 / 分辨率 / JPEG 质量 / 鼠标灵敏度）。
   - 断线自动重连。
 - **输入注入**
@@ -86,6 +86,7 @@ LumaPlay [选项]
 | `LUMAPLAY_DATA_DIR` | 等同于 `--data-dir` |
 | `RUST_LOG` | 日志过滤，如 `lumaplay=debug` |
 | `LUMAPLAY_DRY_RUN_INPUT=1` | 测试用：不真正注入键鼠，只统计输入事件 |
+| `LUMAPLAY_TILES` | 可选：串流横向分片数（1–12，默认 12）。分片越多主机单帧编码越快、帧率越高；浏览器端性能较弱时可改为 8 或 6 以降低每帧解码开销 |
 
 `--headless` 模式会在控制台打印配对码、所有局域网访问 URL 与数据目录，适合服务器 / 无人值守场景，也可通过 REST API 管理游戏库与采集目标。
 
@@ -137,7 +138,7 @@ src/
   gui.rs       egui/eframe 原生启动器（游戏库、串流与连接、设置、模态框、拖放、toast）
   app.rs       AppState：配对码与鉴权限流、游戏库状态、串流设置、启动/停止游戏与窗口跟踪
   server.rs    Axum HTTP + WebSocket 服务（内嵌前端资源、REST API、WS 帧推送、断开客户端）
-  capture.rs   Windows Graphics Capture 采集、多线程缩放、分片并行 JPEG 编码（只保留最新帧）
+  capture.rs   Windows Graphics Capture 采集、WGC 回调与编码解耦、持久 D3D11 staging 回读、Rayon 并行缩放与分片 JPEG 编码（只保留最新帧）
   input.rs     Win32 SendInput 键鼠注入、手柄后端（ViGEm 或键鼠映射）
   keymap.rs    KeyboardEvent.code → Windows 扫描码映射
   library.rs   游戏库与设置的读写、封面导入/裁切、路径规范化
@@ -156,7 +157,7 @@ scripts/
 
 ### 架构与协议概要
 
-- **视频**：`windows-capture` 捕获显示器或窗口 → 多线程双线性缩放（RGBA→RGB，缓存采样表）→ 按 16 像素对齐的横向分片并行 `jpeg-encoder` 编码 → 仅保留最新帧并广播给所有 WebSocket 客户端。二进制帧格式：24 字节基础头（魔数 `LMF2`、序号、宽高、时间戳、分片数、保留字段）+ 每片 8 字节描述（起始 y、高度、JPEG 长度）+ 各分片完整 JPEG 数据；浏览器并行解码所有分片后按 y 偏移一次性绘制到 canvas。单帧编码耗时约为旧的单线程整帧编码的 1/3：4K → 1600×900 实测编码耗时约 13–18ms（此前约 40–50ms）。
+- **视频**：`windows-capture` 捕获显示器或窗口 → WGC 回调只从持久复用的 D3D11 staging 纹理回读帧（`CopyResource` + `Map`，避免每帧重建纹理），把 owned 像素缓冲交给独立的 `luma-frame-worker` 编码线程（只保留最新待编码帧，旧缓冲回收复用）→ 持久 Rayon 线程池（最多 12 线程）并行双线性缩放（RGBA→RGB，缓存采样表）与按 16 像素对齐的横向分片并行 `jpeg-encoder` 编码 → 仅保留最新帧并通过 WebSocket 广播给所有客户端。服务端监听连接启用 `TCP_NODELAY` 关闭 Nagle 算法。二进制帧格式：24 字节基础头（魔数 `LMF2`、序号、宽高、时间戳、分片数、保留字段）+ 每片 8 字节描述（起始 y、高度、JPEG 长度）+ 各分片完整 JPEG 数据；浏览器并行解码所有分片后按 y 偏移一次性绘制到 canvas。默认 1920px / 画质 85 / 60 FPS：本机实测 1920×1246 高动态动画窗口（RTX 3060 Laptop / Ryzen 9 5900HX）主机端 WebSocket 输出约 50–59 FPS、35–43 Mbps（随系统后台负载波动，负载较低时约 58–59 FPS / 41–43 Mbps），`encode_ms` 约 12–20 ms、`readback_ms` 约 4–5 ms（旧版单线程整帧路径约 30 FPS / 18–24 Mbps）。帧率仍受源窗口合成帧率、CPU 负载、浏览器端逐分片解码速度限制；分片数可通过 `LUMAPLAY_TILES` 调整。
 - **控制消息（WebSocket 文本 JSON）**：`hello` / `status` / `capture_state` / `config` / `stats` / `pong` / `notice` / `error`；客户端发送 `input`（`keyboard` / `mouse` / `gamepad` / `focus`）、`ping`、`set_config` 等。
 - **REST API**（均需 `?key=<配对码>` 或 `X-Luma-Key` 请求头）：
   - `GET /api/connect`、`GET /api/status`
@@ -192,10 +193,10 @@ node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --s
 
 - **Mac 浏览器打不开页面**：确认 Mac 与 Windows 在同一局域网；Windows 防火墙允许 `LumaPlay.exe` 或放行 TCP 端口（默认 8765）。可在管理员 PowerShell 中执行：
   `New-NetFirewallRule -DisplayName "LumaPlay" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow -Profile Private`
-- **画面卡顿**：在浏览器「画质」或启动器设置中降低分辨率（如 1280 或 720p）、帧率（30）或 JPEG 质量；优先使用有线网络或 5GHz Wi-Fi。
+- **画面卡顿 / 帧率低**：先在浏览器「画质」或启动器设置中切换预设（流畅 720p / 均衡 1080p / 清晰 1080p），降低 JPEG 画质或分辨率；优先使用有线网络或 5GHz Wi-Fi。主机端已默认开启 1920px / 60 FPS / 画质 85 与 TCP_NODELAY；若主机 CPU 强但浏览器设备较旧，可设置环境变量 `LUMAPLAY_TILES=8`（或 6）减少分片解码开销；反之可保持默认 12 分片以吃满主机编码吞吐。
 - **某些游戏黑屏或无法输入**：请把游戏设为「无边框窗口」或「窗口化全屏」；独占全屏（Exclusive Fullscreen）模式可能绕过桌面合成导致捕获黑屏。部分以管理员权限运行的游戏需要在管理员权限下运行 LumaPlay 才能注入输入。
 - **手柄没有反应**：确认浏览器检测到手柄（页面底部手柄状态），并检查主机的「手柄后端」；安装 ViGEmBus 可获得原生 XInput 手柄，否则使用键鼠映射。远程桌面 / 虚拟机 / 部分浏览器后台标签页可能暂停 Gamepad API 轮询。
-- **帧率上限**：4K 源默认缩放到 1600px 宽再编码；主机已使用多线程缩放与分片并行 JPEG 编码，实际帧率仍受 CPU 核心数、Wi-Fi 带宽与浏览器解码能力限制，可在设置中调整分辨率 / 帧率 / 画质。
+- **帧率上限**：默认 1920px 宽 / 60 FPS / 画质 85；主机端 WGC 回读与编码解耦、最多 12 线程并行缩放与 12 分片 JPEG 编码，1920px 输出实测约 50–59 FPS / 35–43 Mbps（随系统负载波动）。实际帧率还受源窗口合成帧率、Wi-Fi 带宽与浏览器端 JPEG 解码能力限制（可在设置中调整分辨率 / 帧率 / 画质，或用 `LUMAPLAY_TILES` 调整分片数）。
 - **已知限制**：
   - 仅支持 **Windows 主机**；目前**不支持音频串流**。
   - 仅支持单一运行中游戏与单一采集目标（不支持多手柄 / 多路同时采集）。

@@ -154,7 +154,7 @@ async function main() {
         const tileCount = buf.length >= 24 ? buf.readUInt16LE(20) : 0;
         const tableEnd = 24 + tileCount * 8;
         const tileHeights = [];
-        let tilesComplete = tileCount >= 1 && tileCount <= 8 && buf.length >= tableEnd;
+        let tilesComplete = tileCount >= 1 && tileCount <= 64 && buf.length >= tableEnd;
         let cursor = tableEnd, expectY = 0, sumLen = 0;
         for (let i = 0; tilesComplete && i < tileCount; i++) {
           const base = 24 + i * 8;
@@ -180,7 +180,7 @@ async function main() {
     ws.send(JSON.stringify({ type: 'ping', t: roundTripMarker() }));
     await waitUntil(() => pong, 3000, 'pong').catch(() => {});
     check('WS hello received', !!hello && hello.type === 'hello' && !!hello.config, `host=${hello?.host}`);
-    check('WS sends binary LMF2 tiled JPEG frame', frame && frame.magic === 'LMF2' && frame.w === 1600 && frame.h === 900 && frame.tilesComplete && frame.bytesMatch, JSON.stringify(frame));
+    check('WS sends binary LMF2 tiled JPEG frame', frame && frame.magic === 'LMF2' && frame.w === 1920 && frame.h === 1080 && frame.tilesComplete && frame.bytesMatch, JSON.stringify(frame));
     check('WS answers ping with pong', !!pong, JSON.stringify(pong));
 
     // Kick all clients: expect notice + close 4001.

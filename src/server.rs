@@ -11,6 +11,7 @@ use axum::extract::{ConnectInfo, Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -586,6 +587,13 @@ pub fn spawn_backend(state: Arc<AppState>, requested_port: u16, ready_tx: std::s
                 });
 
                 let app = router(state.clone());
+                // Disable Nagle so WebSocket frame bursts go out immediately (lower latency and
+                // higher sustained throughput on LAN).
+                let listener = listener.tap_io(|stream| {
+                    if let Err(e) = stream.set_nodelay(true) {
+                        tracing::debug!("failed to set TCP_NODELAY: {e}");
+                    }
+                });
                 let serve = axum::serve(
                     listener,
                     app.into_make_service_with_connect_info::<SocketAddr>(),

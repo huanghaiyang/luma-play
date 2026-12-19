@@ -1372,6 +1372,7 @@ dependencies = [
  "open",
  "parking_lot",
  "qrcode",
+ "rayon",
  "rfd",
  "serde",
  "serde_json",
