@@ -385,6 +385,9 @@ kbd {
   cursor: pointer; opacity: 0; touch-action: none;
 }
 body.has-frame .stream-frame { display: block; }
+/* WebCodecs path paints decoded frames into #stream-canvas directly and hides <video>. */
+body.wc-mode #stream-video { display: none; }
+body.wc-mode #stream-canvas { opacity: 1; background: #000; }
 body.control-active #stream-canvas { cursor: none; }
 body.is-fullscreen .stage { background: #000; }
 body.is-fullscreen .stream-frame { border-radius: 0; box-shadow: none; }

@@ -414,6 +414,7 @@ async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: &mpsc::
                 }
             }
         }
+        "keyframe" => state.capture.request_keyframe(),
         "release_all" => state.input.release_all(),
         _ => {}
     }

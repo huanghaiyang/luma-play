@@ -148,6 +148,7 @@ pub struct CaptureShared {
     stream_cache: Mutex<StreamCache>,
     next_stream_id: AtomicU32,
     restart_encoder: AtomicBool,
+    force_keyframe: AtomicBool,
     frame_seq: AtomicU64,
     snapshot: RwLock<CaptureSnapshot>,
     geometry: RwLock<Option<TargetGeometry>>,
@@ -214,6 +215,11 @@ impl CaptureShared {
             init: cache.init.clone(),
             frames: cache.gop.clone(),
         }
+    }
+
+    /// Ask the encode worker to emit an IDR on its next encoded frame.
+    fn request_keyframe(&self) {
+        self.force_keyframe.store(true, Ordering::Relaxed);
     }
 }
 
@@ -381,6 +387,8 @@ struct VideoFrameEncoder {
     next_seq: u32,
     next_decode_ticks: u64,
     init_published: bool,
+    /// Consumed on the next encoded frame so a client can request a fresh IDR.
+    force_keyframe_pending: bool,
 }
 
 impl VideoFrameEncoder {
@@ -410,6 +418,7 @@ impl VideoFrameEncoder {
             next_seq: 1,
             next_decode_ticks: 0,
             init_published: false,
+            force_keyframe_pending: false,
         }
     }
 
@@ -461,6 +470,12 @@ impl VideoFrameEncoder {
         fps: u32,
         bitrate: u32,
     ) -> Result<EncodedChunk, String> {
+        if self.force_keyframe_pending {
+            self.force_keyframe_pending = false;
+            if let Some(enc) = self.h264.as_mut() {
+                enc.force_keyframe();
+            }
+        }
         let res = self.h264.as_mut().expect("encoder exists").encode(nv12);
         let packets = match res {
             Ok(p) => p,
@@ -683,6 +698,8 @@ impl EncodeWorker {
             if self.encoder.h264.is_some() {
                 self.encoder.reset();
             }
+            self.encoder.force_keyframe_pending = false;
+            self.shared.force_keyframe.store(false, Ordering::Relaxed);
             self.last_encode = None;
             let mut changed = false;
             {
@@ -710,6 +727,9 @@ impl EncodeWorker {
         }
 
         let restart = self.shared.restart_encoder.swap(false, Ordering::Relaxed);
+        if self.shared.force_keyframe.swap(false, Ordering::Relaxed) {
+            self.encoder.force_keyframe_pending = true;
+        }
         let started = Instant::now();
         let result = match nv12_dims {
             Some((nw, nh)) => self
@@ -1103,6 +1123,7 @@ impl CaptureManager {
             stream_cache: Mutex::new(StreamCache { init: None, gop: Vec::new() }),
             next_stream_id: AtomicU32::new(0),
             restart_encoder: AtomicBool::new(false),
+            force_keyframe: AtomicBool::new(false),
             frame_seq: AtomicU64::new(0),
             snapshot: RwLock::new(CaptureSnapshot::default()),
             geometry: RwLock::new(None),
@@ -1171,6 +1192,11 @@ impl CaptureManager {
             self.shared.clear_stream();
         }
         self.shared.client_backlog()
+    }
+
+    /// Ask the host encoder for an immediate IDR frame (low-latency client recovery).
+    pub fn request_keyframe(&self) {
+        self.shared.request_keyframe();
     }
 
     pub fn on_client_disconnected(&self) {

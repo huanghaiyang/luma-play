@@ -22,6 +22,14 @@
   const WIDTH_OPTIONS = [0, 960, 1280, 1600, 1920, 2560, 3840];
   const MAGIC_INIT = 0x31494d4c; // "LMI1" little-endian: stream init segment
   const MAGIC_FRAME = 0x31464d4c; // "LMF1" little-endian: one fMP4 moof+mdat fragment
+  const webCodecsSupported = typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
+  const forceMseDecode = (() => {
+    try {
+      const p = new URLSearchParams(location.search);
+      return p.get('mse') === '1' || p.get('wc') === '0';
+    } catch (_) { return false; }
+  })();
+  let webCodecsDisabled = forceMseDecode || !webCodecsSupported;
 
   const $ = (id) => document.getElementById(id);
   const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -101,6 +109,8 @@
     mediaError: '',
     settings: { fps: 60, max_width: 1920, quality: 85 },
     latencyMs: null,
+    clockOffsetMs: null,
+    mediaLatencyMs: null,
     panels: { settings: false, help: false },
     input: {
       enabled: false,
@@ -120,6 +130,7 @@
   };
 
   const perf = {
+    epochBase: Date.now() - (typeof performance !== 'undefined' ? performance.now() : 0),
     windowStart: 0,
     framesInWindow: 0,
     presentedInWindow: 0,
@@ -471,8 +482,15 @@
       case 'pong': {
         const sent = Number(msg.t);
         if (Number.isFinite(sent)) {
-          const rtt = Math.max(0, nowMs() - sent);
+          const receivedAt = nowMs();
+          const rtt = Math.max(0, receivedAt - sent);
           state.latencyMs = state.latencyMs == null ? rtt : state.latencyMs * 0.72 + rtt * 0.28;
+          // Estimate client-clock minus host-clock from the echoed server timestamp.
+          if (typeof msg.server_time === 'number' && Number.isFinite(msg.server_time)) {
+            const midClientEpoch = perf.epochBase + (sent + receivedAt) / 2;
+            const offset = midClientEpoch - msg.server_time;
+            state.clockOffsetMs = state.clockOffsetMs == null ? offset : state.clockOffsetMs * 0.8 + offset * 0.2;
+          }
           updateStatsUi();
         }
         break;
@@ -546,7 +564,7 @@
   }
 
 // ------------------------------------------------------------
-  // H.264 MSE frame pipeline
+  // H.264 frame pipeline: WebCodecs (lowest latency) + MSE fallback
   // ------------------------------------------------------------
   function findAvcCodec(bytes) {
     for (let i = 0; i + 8 < bytes.length; i++) {
@@ -558,6 +576,191 @@
       }
     }
     return 'avc1.42C020';
+  }
+
+  // Extract the AVCDecoderConfigurationRecord payload from the fMP4 `avcC` box.
+  // WebCodecs expects the raw record (version + profile + SPS/PPS), not the full init segment.
+  function extractAvcConfig(bytes) {
+    if (!bytes || bytes.length < 16) return null;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const isType = (i, a, b, c, d) => bytes[i] === a && bytes[i + 1] === b && bytes[i + 2] === c && bytes[i + 3] === d;
+    for (let i = 4; i + 8 <= bytes.length; i++) {
+      if (isType(i, 0x61, 0x76, 0x63, 0x43)) { // 'avcC'
+        const boxStart = i - 4;
+        const boxSize = dv.getUint32(boxStart, false);
+        const start = i + 4;
+        const end = boxSize >= 8 && boxStart + boxSize <= bytes.length ? boxStart + boxSize : bytes.length;
+        if (end - start >= 7) return bytes.subarray(start, end);
+      }
+    }
+    return null;
+  }
+
+  // Parse the single-sample moof+mdat fragment produced by the host and pull out the
+  // AVCC access unit, its decode time (ticks at fps*1000) and byte range.
+  function parseFragmentSample(payload) {
+    const len = payload.byteLength;
+    if (len < 24) return null;
+    const dv = new DataView(payload.buffer, payload.byteOffset, len);
+    const moofSize = dv.getUint32(0, false);
+    if (moofSize < 16 || moofSize > len) return null;
+    let decodeTicks = 0;
+    let dataOffset = 0;
+    let sampleSize = 0;
+    let hasTfdt = false;
+    let hasTrun = false;
+    let off = 8;
+    while (off + 8 <= moofSize) {
+      const size = dv.getUint32(off, false);
+      if (size < 8 || off + size > moofSize) break;
+      if (payload[off + 4] === 0x74 && payload[off + 5] === 0x72 && payload[off + 6] === 0x61 && payload[off + 7] === 0x66) { // 'traf'
+        let p = off + 8;
+        const end = off + size;
+        while (p + 8 <= end) {
+          const cs = dv.getUint32(p, false);
+          if (cs < 8 || p + cs > end) break;
+          const t0 = payload[p + 4];
+          const t1 = payload[p + 5];
+          const t2 = payload[p + 6];
+          const t3 = payload[p + 7];
+          if (t0 === 0x74 && t1 === 0x66 && t2 === 0x64 && t3 === 0x74) { // 'tfdt'
+            const ver = payload[p + 8];
+            decodeTicks = ver === 1
+              ? Number(dv.getBigUint64(p + 12, false))
+              : dv.getUint32(p + 12, false);
+            hasTfdt = true;
+          } else if (t0 === 0x74 && t1 === 0x72 && t2 === 0x75 && t3 === 0x6e) { // 'trun'
+            const ver = payload[p + 8];
+            const flags = (payload[p + 9] << 16) | (payload[p + 10] << 8) | payload[p + 11];
+            let q = p + 12;
+            const count = dv.getUint32(q, false);
+            q += 4;
+            if (flags & 0x1) { dataOffset = dv.getInt32(q, false); q += 4; }
+            if (flags & 0x4) { q += 4; } // first-sample-flags
+            if (count >= 1) {
+              if (flags & 0x100) { q += 4; } // sample duration
+              if (flags & 0x200) { sampleSize = dv.getUint32(q, false); }
+              hasTrun = true;
+            }
+            void ver;
+          }
+          p += cs;
+        }
+      }
+      off += size;
+    }
+    if (!hasTfdt || !hasTrun || sampleSize <= 0 || dataOffset <= 0 || dataOffset + sampleSize > len) return null;
+    return { sample: payload.subarray(dataOffset, dataOffset + sampleSize), decodeTicks };
+  }
+
+  function startWebCodecsDecoder(m) {
+    try {
+      const dec = new VideoDecoder({
+        output: (frame) => onWebCodecsFrame(m, frame),
+        error: (err) => onWebCodecsError(m, err),
+      });
+      const base = { codec: m.codec, description: m.avcc, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' };
+      let configured = false;
+      for (const cfg of [base, { codec: m.codec, description: m.avcc, optimizeForLatency: true }, { codec: m.codec, description: m.avcc }]) {
+        try { dec.configure(cfg); configured = true; break; } catch (_) { /* try next */ }
+      }
+      if (!configured) {
+        try { dec.close(); } catch (_) { /* ignore */ }
+        return false;
+      }
+      m.decoder = dec;
+      m.awaitingKey = true;
+      m.tsByTicks = new Map();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function recordMediaLatency(hostTsMs) {
+    if (state.clockOffsetMs == null || typeof hostTsMs !== 'number') return;
+    const raw = Date.now() - hostTsMs - state.clockOffsetMs;
+    if (!Number.isFinite(raw) || raw < -50 || raw > 3000) return;
+    const v = Math.max(0, raw);
+    state.mediaLatencyMs = state.mediaLatencyMs == null ? v : state.mediaLatencyMs * 0.8 + v * 0.2;
+  }
+
+  function onWebCodecsFrame(m, frame) {
+    if (media !== m) {
+      try { frame.close(); } catch (_) { /* ignore */ }
+      return;
+    }
+    try {
+      if (m.tsByTicks && typeof frame.timestamp === 'number') {
+        const ticks = Math.round((frame.timestamp * Math.max(1, m.fps)) / 1000);
+        const srcTs = m.tsByTicks.get(ticks);
+        if (srcTs != null) {
+          m.tsByTicks.delete(ticks);
+          recordMediaLatency(srcTs);
+        }
+      }
+      const fw = frame.displayWidth || m.width;
+      const fh = frame.displayHeight || m.height;
+      const canvas = els.canvas;
+      if (canvas) {
+        if (canvas.width !== fw || canvas.height !== fh) {
+          canvas.width = fw;
+          canvas.height = fh;
+        }
+        const ctx = m.ctx || (m.ctx = canvas.getContext('2d', { alpha: false, desynchronized: true }));
+        if (ctx) ctx.drawImage(frame, 0, 0, fw, fh);
+      }
+      if (m.width !== fw || m.height !== fh) {
+        m.width = fw;
+        m.height = fh;
+        syncVideoGeometry(m);
+      }
+      if (!m.firstFrame || !state.streamReady) {
+        m.firstFrame = true;
+        state.streamReady = true;
+        document.body.classList.add('has-frame');
+        syncVideoGeometry(m);
+        perf.windowStart = 0;
+        updateStatusOverlay();
+        refreshUi();
+      }
+      perf.presentedInWindow++;
+      perf.totalFrames++;
+      perf.lastFrameAt = nowMs();
+    } finally {
+      try { frame.close(); } catch (_) { /* ignore */ }
+    }
+  }
+
+  function onWebCodecsError(m, err) {
+    if (media !== m) return;
+    const msg = err && err.message ? err.message : String(err);
+    console.warn('[LumaPlay] WebCodecs decoder error:', msg);
+    if (!m.firstFrame) {
+      fallbackToMse(m, msg);
+      return;
+    }
+    resetWebCodecsDecoder(m, `decoder error: ${msg}`);
+  }
+
+  function fallbackToMse(m, reason) {
+    webCodecsDisabled = true;
+    document.body.classList.remove('wc-mode');
+    try { if (m.decoder && m.decoder.state !== 'closed') m.decoder.close(); } catch (_) { /* ignore */ }
+    m.decoder = null;
+    scheduleMediaResync(m, `WebCodecs 不可用，回退 MSE：${reason}`);
+  }
+
+  function resetWebCodecsDecoder(m, reason) {
+    if (media !== m) return;
+    try { if (m.decoder && m.decoder.state !== 'closed') m.decoder.close(); } catch (_) { /* ignore */ }
+    m.decoder = null;
+    if (!startWebCodecsDecoder(m)) {
+      fallbackToMse(m, 'decoder recreate failed');
+      return;
+    }
+    sendJson({ type: 'keyframe' });
+    console.warn('[LumaPlay] WebCodecs resync:', reason);
   }
 
   function syncVideoGeometry(m) {
@@ -592,11 +795,16 @@
       clearTimeout(resyncTimer);
       resyncTimer = 0;
     }
+    document.body.classList.remove('wc-mode');
     const m = media;
     media = null;
     if (m) {
       m.generation++;
       m.queue.length = 0;
+      if (m.decoder) {
+        try { if (m.decoder.state !== 'closed') m.decoder.close(); } catch (_) { /* ignore */ }
+        m.decoder = null;
+      }
       if (m.sb) {
         try { m.sb.removeEventListener('updateend', m.onUpdateEnd); } catch (_) { /* ignore */ }
         try { m.sb.removeEventListener('error', m.onSbError); } catch (_) { /* ignore */ }
@@ -657,13 +865,51 @@
   }
 
   function handleStreamInit(streamId, width, height, fps, bitrate, initBytes) {
+    const codec = findAvcCodec(initBytes);
+    state.mediaError = '';
+    state.streamReady = false;
+    document.body.classList.remove('has-frame', 'wc-mode');
+    stopMediaSession();
+    const gen = ++mediaGeneration;
+
+    // Preferred path: WebCodecs VideoDecoder bypasses the MSE buffering pipeline, so a
+    // decoded frame is painted on the canvas as soon as it leaves the decoder.
+    if (!webCodecsDisabled) {
+      const avcc = extractAvcConfig(initBytes);
+      if (avcc) {
+        const m = {
+          mode: 'webcodecs',
+          generation: gen,
+          streamId, width, height, fps, bitrate, codec,
+          initBytes, avcc, decoder: null, ctx: null,
+          ms: null, sb: null, queue: [], op: null, appending: false,
+          lastSeq: 0, firstFrame: false, ended: false, awaitingKey: true,
+          onUpdateEnd: null, onSbError: null, onSourceOpen: null,
+        };
+        if (startWebCodecsDecoder(m)) {
+          media = m;
+          document.body.classList.add('wc-mode');
+          const v = els.video;
+          if (v) {
+            try { v.pause(); v.removeAttribute('src'); v.load(); } catch (_) { /* ignore */ }
+          }
+          syncVideoGeometry(m);
+          refreshUi();
+          return;
+        }
+        webCodecsDisabled = true;
+      }
+    }
+    startMseSession(gen, streamId, width, height, fps, bitrate, codec, initBytes);
+  }
+
+  function startMseSession(gen, streamId, width, height, fps, bitrate, codec, initBytes) {
     const MS = window.MediaSource || window.ManagedMediaSource;
     if (!MS) {
       state.mediaError = '当前浏览器不支持 Media Source Extensions，无法播放 H.264 串流。请使用最新版 Chrome / Edge / Safari。';
       updateStatusOverlay();
       return;
     }
-    const codec = findAvcCodec(initBytes);
     const mime = `video/mp4; codecs="${codec}"`;
     if (typeof MS.isTypeSupported === 'function' && !MS.isTypeSupported(mime)) {
       state.mediaError = `当前浏览器不支持 H.264 MSE 解码（${codec}）。请更新 Chrome / Edge，或改用 Safari / Chrome。`;
@@ -674,9 +920,9 @@
     state.streamReady = false;
     document.body.classList.remove('has-frame');
     stopMediaSession();
-    const gen = ++mediaGeneration;
     const ms = new MS();
     const m = {
+      mode: 'mse',
       generation: gen,
       streamId, width, height, fps, bitrate, codec, mime, ms,
       url: URL.createObjectURL(ms),
@@ -716,10 +962,43 @@
     if (!m || m.streamId !== streamId) return;
     if (seq <= m.lastSeq) return;
     m.lastSeq = seq;
+    if (m.mode === 'webcodecs') {
+      if (!m.decoder) return;
+      const bytes = payload.byteLength + 24;
+      perf.bytesInWindow += bytes;
+      // After a reset we wait for a fresh IDR; deltas would reference a cleared DPB.
+      if (m.awaitingKey && !keyframe) return;
+      const frag = parseFragmentSample(payload);
+      if (!frag) return;
+      if (m.decoder.decodeQueueSize >= 6) {
+        resetWebCodecsDecoder(m, `decode queue backlog (${m.decoder.decodeQueueSize})`);
+        if (!keyframe) return;
+      }
+      if (keyframe) m.awaitingKey = false;
+      if (m.tsByTicks) {
+        m.tsByTicks.set(frag.decodeTicks, tsMs);
+        if (m.tsByTicks.size > 240) m.tsByTicks.delete(m.tsByTicks.keys().next().value);
+      }
+      try {
+        const chunk = new EncodedVideoChunk({
+          type: keyframe ? 'key' : 'delta',
+          timestamp: Math.round((frag.decodeTicks * 1000) / Math.max(1, m.fps)),
+          duration: Math.round(1e6 / Math.max(1, m.fps)),
+          data: frag.sample,
+        });
+        m.decoder.decode(chunk);
+        perf.framesInWindow++;
+      } catch (err) {
+        resetWebCodecsDecoder(m, `decode failed: ${err && err.message}`);
+      }
+      return;
+    }
     if (m.queue.length > 480) {
       scheduleMediaResync(m, 'append queue backlog');
       return;
     }
+    if (!m.frameTsList) m.frameTsList = [];
+    m.frameTsList.push(tsMs);
     m.queue.push({ type: 'frame', seq, tsMs, keyframe, data: payload, size: payload.byteLength });
     pumpMedia(m);
   }
@@ -795,7 +1074,7 @@
   function chaseLiveEdge() {
     const v = els.video;
     const m = media;
-    if (!v || !m || !state.streamReady) return;
+    if (!v || !m || m.mode === 'webcodecs' || !state.streamReady) return;
     if (v.readyState < 2) return;
     const b = v.buffered;
     if (!b.length) return;
@@ -814,7 +1093,7 @@
   }
 
   function trimBuffer(m, aggressive = false) {
-    if (!m || media !== m || !m.sb || m.appending || m.ended) return;
+    if (!m || media !== m || m.mode === 'webcodecs' || !m.sb || m.appending || m.ended) return;
     if (m.queue.length > 0 && !aggressive) return;
     if (m.ms.readyState !== 'open') return;
     const v = els.video;
@@ -844,8 +1123,16 @@
     const v = els.video;
     if (!v || !hasVideoFrameCallback || videoFrameHookBound) return;
     videoFrameHookBound = true;
-    const onFrame = () => {
-      if (state.screen === 'stream' && state.streamReady) perf.presentedInWindow++;
+    const onFrame = (_now, metadata) => {
+      if (state.screen === 'stream' && state.streamReady) {
+        perf.presentedInWindow++;
+        const m = media;
+        if (m && m.mode === 'mse' && m.frameTsList && metadata && Number.isFinite(metadata.mediaTime)) {
+          const idx = Math.round(metadata.mediaTime * m.fps);
+          const srcTs = m.frameTsList[idx];
+          if (srcTs != null) recordMediaLatency(srcTs);
+        }
+      }
       try { v.requestVideoFrameCallback(onFrame); } catch (_) { /* ignore */ }
     };
     try { v.requestVideoFrameCallback(onFrame); } catch (_) { videoFrameHookBound = false; }
@@ -862,6 +1149,7 @@
     perf.decodeDisplay = 0;
     perf.lastFrameAt = 0;
     state.latencyMs = null;
+    state.mediaLatencyMs = null;
   }
 
   function tickStats() {
@@ -869,17 +1157,20 @@
       const t = nowMs();
       chaseLiveEdge();
       const v = els.video;
-      if (state.streamReady && v && v.paused && media && media.ms && media.ms.readyState === 'open') {
+      const usingWebCodecs = !!(media && media.mode === 'webcodecs');
+      if (!usingWebCodecs && state.streamReady && v && v.paused && media && media.ms && media.ms.readyState === 'open') {
         try {
           const p = v.play();
           if (p && typeof p.catch === 'function') p.catch(() => {});
         } catch (_) { /* ignore */ }
       }
-      if (media) trimBuffer(media);
+      if (media && !usingWebCodecs) trimBuffer(media);
       if (!perf.windowStart) perf.windowStart = t;
       const dt = (t - perf.windowStart) / 1000;
       if (dt >= 0.45) {
-        perf.fpsDisplay = hasVideoFrameCallback ? perf.presentedInWindow / dt : perf.framesInWindow / dt;
+        perf.fpsDisplay = usingWebCodecs
+          ? perf.presentedInWindow / dt
+          : (hasVideoFrameCallback ? perf.presentedInWindow / dt : perf.framesInWindow / dt);
         perf.mbpsDisplay = (perf.bytesInWindow * 8) / dt / 1e6;
         perf.decodeDisplay = 0;
         perf.framesInWindow = 0;
@@ -1357,7 +1648,15 @@
 
   function updateStatsUi() {
     if (!els.statLatency) return;
-    els.statLatency.textContent = state.latencyMs != null ? `${Math.max(0, Math.round(state.latencyMs))} ms` : '—';
+    const hostProcMs = (Number(state.capture.readback_ms) || 0) + (Number(state.capture.encode_ms) || 0);
+    const e2eLatency = state.mediaLatencyMs != null ? state.mediaLatencyMs + hostProcMs : null;
+    if (e2eLatency != null) {
+      els.statLatency.textContent = `${Math.max(0, Math.round(e2eLatency))} ms`;
+      els.statLatency.title = `端到端串流延迟：采集回读+编码约 ${hostProcMs.toFixed(1)} ms，网络+浏览器解码显示约 ${state.mediaLatencyMs.toFixed(1)} ms`;
+    } else {
+      els.statLatency.textContent = state.latencyMs != null ? `${Math.max(0, Math.round(state.latencyMs))} ms` : '—';
+      els.statLatency.title = '局域网往返延迟（RTT）';
+    }
     const running = state.capture.state === 'running';
     const streaming = state.connected && state.streamReady && running;
     if (streaming) {
@@ -1373,7 +1672,8 @@
     if (c.width && c.height) {
       const kbps = Number(c.bitrate_kbps) || 0;
       const conv = c.convert === 'gpu' ? ' · GPU 缩放/NV12' : '';
-      els.setNote.textContent = `H.264 低延迟串流 · 主机编码约 ${enc.toFixed(1)} ms${conv}${kbps ? ` · 码率上限 ${kbps} kbps` : ''} · 输出 ${c.width}×${c.height}（源 ${c.source_width}×${c.source_height}）`;
+      const dec = state.streamReady && media && media.mode === 'webcodecs' ? ' · WebCodecs 直解' : '';
+      els.setNote.textContent = `H.264 低延迟串流${dec} · 主机编码约 ${enc.toFixed(1)} ms${conv}${kbps ? ` · 码率上限 ${kbps} kbps` : ''} · 输出 ${c.width}×${c.height}（源 ${c.source_width}×${c.source_height}）`;
     } else {
       const w = state.config.max_width === 0 ? '原始分辨率' : `${state.config.max_width} px`;
       els.setNote.textContent = `调整会立即应用到正在运行的串流。主机当前 ${w} · ${state.config.fps} FPS · 画质 ${state.config.quality}。`;
@@ -1698,6 +1998,24 @@
     requestAnimationFrame(frameLoop);
     statsTimer = setInterval(tickStats, 350);
     pingTimer = setInterval(() => { if (state.connected && ws && ws.readyState === WebSocket.OPEN) sendPing(); }, 2000);
+    window.__lumaMetrics = () => {
+      const hostProcMs = (Number(state.capture.readback_ms) || 0) + (Number(state.capture.encode_ms) || 0);
+      return {
+        mode: media ? media.mode : (webCodecsDisabled ? 'mse' : 'none'),
+        streamReady: state.streamReady,
+        fps: perf.fpsDisplay,
+        mbps: perf.mbpsDisplay,
+        mediaLatencyMs: state.mediaLatencyMs,
+        e2eLatencyMs: state.mediaLatencyMs != null ? state.mediaLatencyMs + hostProcMs : null,
+        rttMs: state.latencyMs,
+        clockOffsetMs: state.clockOffsetMs,
+        decoderQueue: media && media.decoder ? media.decoder.decodeQueueSize : null,
+        hungGop: media && media.mode === 'webcodecs' ? !!media.awaitingKey : false,
+        encodeMs: Number(state.capture.encode_ms) || 0,
+        readbackMs: Number(state.capture.readback_ms) || 0,
+        frames: perf.totalFrames,
+      };
+    };
   }
 
   if (document.readyState === 'loading') {
