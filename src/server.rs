@@ -13,13 +13,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::serve::ListenerExt;
 use axum::{Json, Router};
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 
 use crate::app::{AppState, AuthError};
-use crate::capture::{EncodedFrame, StreamEvent, StreamInit};
+use crate::capture::{ClientBacklog, EncodedFrame, StreamEvent, StreamInit};
 use crate::models::{CaptureTarget, EncoderConfig};
 use crate::protocol;
 use crate::winutil;
@@ -385,8 +386,47 @@ enum NextOut {
     Init(Arc<StreamInit>),
     Frame(Arc<EncodedFrame>),
     Audio(Arc<Vec<u8>>),
-    Resync,
     Kick,
+}
+
+/// Send the cached init (if not already current) and a decodable keyframe-led GOP.
+/// Returns Ok(true) when at least one keyframe-led chain was written.
+async fn replay_backlog(
+    sender: &mut SplitSink<WebSocket, Message>,
+    backlog: ClientBacklog,
+    last_stream_id: &mut u32,
+    last_seq: &mut u32,
+) -> Result<bool, ()> {
+    let mut sent_key = false;
+    if let Some(init) = backlog.init {
+        let sid = init.stream_id;
+        if *last_stream_id != sid {
+            if sender.send(init_message(&init)).await.is_err() {
+                return Err(());
+            }
+            *last_stream_id = sid;
+            *last_seq = 0;
+        }
+        let mut started = false;
+        for frame in backlog.frames {
+            if frame.stream_id != *last_stream_id || frame.seq <= *last_seq {
+                continue;
+            }
+            if !started {
+                // A live decoder can only enter the GOP at its leading IDR.
+                if !frame.keyframe {
+                    continue;
+                }
+                started = true;
+                sent_key = true;
+            }
+            *last_seq = frame.seq;
+            if sender.send(binary_message(&frame)).await.is_err() {
+                return Err(());
+            }
+        }
+    }
+    Ok(sent_key)
 }
 
 async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: &mpsc::Sender<String>) {
@@ -416,6 +456,17 @@ async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: &mpsc::
             }
         }
         "keyframe" => state.capture.request_keyframe(),
+        "feedback" => {
+            // Client-side congestion telemetry (WebCodecs decoder backlog, stale
+            // frames, resync bursts). React before kernel TCP buffers overflow.
+            let queue = v.get("queue").and_then(Value::as_u64).unwrap_or(0);
+            let age_ms = v.get("ageMs").and_then(Value::as_f64).unwrap_or(-1.0);
+            let mode = v.get("mode").and_then(Value::as_str).unwrap_or("");
+            let resync = v.get("resync").and_then(Value::as_bool).unwrap_or(false);
+            if resync || queue >= 8 || (mode == "webcodecs" && age_ms >= 150.0) {
+                state.capture.note_congestion();
+            }
+        }
         "release_all" => state.input.release_all(),
         _ => {}
     }
@@ -449,20 +500,81 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     }
     let mut last_stream_id: u32 = 0;
     let mut last_seq: u32 = 0;
-    if let Some(init) = backlog.init {
+    // A decoder may only start at an IDR. Live joiners ask the encoder for a fresh IDR
+    // and skip stale frames; if no frame arrives promptly (static screen) the cached
+    // keyframe-led GOP is replayed so the current screen still renders immediately.
+    let mut awaiting_key = true;
+    let mut join_wait = false;
+    if let Some(init) = backlog.init.as_ref() {
         last_stream_id = init.stream_id;
-        if sender.send(init_message(&init)).await.is_err() {
+        if sender.send(init_message(init)).await.is_err() {
             cleanup_client(&state).await;
             return;
         }
-        for frame in backlog.frames {
-            if frame.stream_id != last_stream_id || frame.seq <= last_seq {
-                continue;
+        if state.capture.recently_active(Duration::from_millis(250)) {
+            state.capture.request_keyframe();
+            join_wait = true;
+        } else {
+            match replay_backlog(&mut sender, backlog, &mut last_stream_id, &mut last_seq).await {
+                Ok(sent_key) => awaiting_key = !sent_key,
+                Err(()) => {
+                    cleanup_client(&state).await;
+                    return;
+                }
             }
-            last_seq = frame.seq;
-            if sender.send(binary_message(&frame)).await.is_err() {
-                cleanup_client(&state).await;
-                return;
+        }
+    }
+    if join_wait {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            match tokio::time::timeout(deadline - now, stream_rx.recv()).await {
+                Ok(Ok(StreamEvent::Init(init))) => {
+                    if init.stream_id == last_stream_id && last_stream_id != 0 {
+                        continue;
+                    }
+                    last_stream_id = init.stream_id;
+                    last_seq = 0;
+                    awaiting_key = true;
+                    if sender.send(init_message(&init)).await.is_err() {
+                        cleanup_client(&state).await;
+                        return;
+                    }
+                }
+                Ok(Ok(StreamEvent::Frame(frame))) => {
+                    if last_stream_id == 0 || frame.stream_id != last_stream_id || frame.seq <= last_seq {
+                        continue;
+                    }
+                    if awaiting_key && !frame.keyframe {
+                        continue;
+                    }
+                    awaiting_key = false;
+                    last_seq = frame.seq;
+                    if sender.send(binary_message(&frame)).await.is_err() {
+                        cleanup_client(&state).await;
+                        return;
+                    }
+                    break;
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    state.capture.note_congestion();
+                    state.capture.request_keyframe();
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                Err(_) => break,
+            }
+        }
+        if awaiting_key {
+            let fresh = state.capture.client_backlog();
+            match replay_backlog(&mut sender, fresh, &mut last_stream_id, &mut last_seq).await {
+                Ok(sent_key) => awaiting_key = !sent_key,
+                Err(()) => {
+                    cleanup_client(&state).await;
+                    return;
+                }
             }
         }
     }
@@ -482,6 +594,15 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     Err(broadcast::error::RecvError::Lagged(_)) => NextOut::Text(protocol::status_json(&state).to_string()),
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
+                // Audio is tiny and latency-critical: service it before video even when
+                // both are queued, so sound never waits behind a large frame write.
+                r = audio_rx.recv() => match r {
+                    Ok(crate::audio::AudioEvent::Config(cfg)) => NextOut::Text(cfg.to_json().to_string()),
+                    Ok(crate::audio::AudioEvent::Frame(pcm)) => NextOut::Audio(pcm),
+                    // Dropping stale audio is preferable to stalling the connection.
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
                 r = stream_rx.recv() => match r {
                     Ok(StreamEvent::Init(init)) => {
                         if init.stream_id == last_stream_id && last_stream_id != 0 {
@@ -489,27 +610,35 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         }
                         last_stream_id = init.stream_id;
                         last_seq = 0;
+                        awaiting_key = true;
                         NextOut::Init(init)
                     }
                     Ok(StreamEvent::Frame(frame)) => {
-                        if last_stream_id != 0 && frame.stream_id != last_stream_id {
+                        if last_stream_id == 0 || frame.stream_id != last_stream_id {
                             continue;
                         }
-                        if frame.stream_id == last_stream_id && frame.seq <= last_seq {
+                        if frame.seq <= last_seq {
                             continue;
+                        }
+                        if awaiting_key {
+                            if !frame.keyframe {
+                                // Skip stale deltas; a fresh IDR has been requested.
+                                continue;
+                            }
+                            awaiting_key = false;
                         }
                         last_seq = frame.seq;
                         NextOut::Frame(frame)
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => NextOut::Resync,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                },
-                // Audio is small and latency-critical: prioritize it ahead of video frames.
-                r = audio_rx.recv() => match r {
-                    Ok(crate::audio::AudioEvent::Config(cfg)) => NextOut::Text(cfg.to_json().to_string()),
-                    Ok(crate::audio::AudioEvent::Frame(pcm)) => NextOut::Audio(pcm),
-                    // Dropping stale audio is preferable to stalling the connection.
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // The TCP link could not drain the live ring: jump straight to a
+                        // fresh IDR at the live edge instead of replaying a stale GOP,
+                        // and step the adaptive encoder bitrate down.
+                        awaiting_key = true;
+                        state.capture.note_congestion();
+                        state.capture.request_keyframe();
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 r = kick_rx.changed() => {
@@ -518,6 +647,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 },
                 _ = stats_tick.tick() => NextOut::Text(protocol::stats_json(&state).to_string()),
             };
+            let is_frame = matches!(&next, NextOut::Frame(_));
+            let send_started = tokio::time::Instant::now();
             let ok = match next {
                 NextOut::Text(t) => sender.send(Message::Text(t.into())).await.is_ok(),
                 NextOut::Init(init) => sender.send(init_message(&init)).await.is_ok(),
@@ -527,31 +658,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     buf.extend_from_slice(b"LMA1");
                     buf.extend_from_slice(&pcm);
                     sender.send(Message::Binary(buf.into())).await.is_ok()
-                }
-                NextOut::Resync => {
-                    // The client fell behind the broadcast queue: restart from the cached
-                    // init segment and the most recent keyframe so MSE can resynchronise.
-                    let mut ok = true;
-                    let fresh = state.capture.client_backlog();
-                    if let Some(init) = fresh.init {
-                        last_stream_id = init.stream_id;
-                        last_seq = 0;
-                        if sender.send(init_message(&init)).await.is_err() {
-                            ok = false;
-                        } else {
-                            for frame in fresh.frames {
-                                if frame.stream_id != last_stream_id || frame.seq <= last_seq {
-                                    continue;
-                                }
-                                last_seq = frame.seq;
-                                if sender.send(binary_message(&frame)).await.is_err() {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    ok
                 }
                 NextOut::Kick => {
                     let msg = json!({"type": "notice", "message": "主机已断开连接", "fatal": true}).to_string();
@@ -565,6 +671,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     false
                 }
             };
+            // A video write that stalls against TCP backpressure is the early warning of
+            // bufferbloat: step the target bitrate down before the ring overflows.
+            if ok && is_frame && send_started.elapsed() > Duration::from_millis(30) {
+                tracing::info!("video write stalled {} ms: stepping adaptive bitrate down", send_started.elapsed().as_millis());
+                state.capture.note_congestion();
+            }
             if !ok {
                 break;
             }

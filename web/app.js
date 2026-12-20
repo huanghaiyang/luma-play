@@ -25,6 +25,9 @@
   const MAGIC_FRAME = 0x31464d4c; // "LMF1" little-endian: one fMP4 moof+mdat fragment
   const MAGIC_AUDIO = 0x31414d4c; // "LMA1" little-endian: raw interleaved stereo i16le PCM
   const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+  // Coalesce mouse motion into at most one packet per 4 ms instead of waiting for the
+  // next animation frame (cuts up to one 60 Hz frame of input queueing latency).
+  const INPUT_FLUSH_INTERVAL_MS = 4;
   // AudioWorklet PCM player: adaptive jitter buffer for raw host PCM chunks.
   // - Waits until targetMs (default 30 ms) is buffered before starting, so the first
   //   audible sample never begins on a half-full queue.
@@ -245,6 +248,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     capture: {
       state: 'idle', message: '', target_label: '', width: 0, height: 0,
       source_width: 0, source_height: 0, encode_ms: 0, frame_seq: 0, fps_limit: 60, encoder: '', convert: '',
+      bitrate_kbps: 0, adaptive_scale: 1, congestion_events: 0,
     },
     config: { fps: 60, max_width: 1920, quality: 85 },
     gamepadInfo: { backend: 'off', label: '', reason: '', vigem_available: false },
@@ -272,6 +276,12 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       absDirty: false,
       lastAbsX: -1,
       lastAbsY: -1,
+      flushTimer: 0,
+      pendingSince: 0,
+      lastFlushAt: 0,
+      queueMs: 0,
+      lastQueueMs: 0,
+      mousePackets: 0,
     },
     pad: { connected: false, id: '', axes: [0, 0, 0, 0], buttons: new Array(17).fill(0), triggers: [0, 0] },
     padLastSent: 0,
@@ -307,6 +317,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     decodeDisplay: 0,
     lastFrameAt: 0,
     totalFrames: 0,
+    resyncCount: 0,
+    feedbackAt: 0,
   };
   const hasVideoFrameCallback = typeof HTMLVideoElement !== 'undefined' && 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
   let videoFrameHookBound = false;
@@ -453,6 +465,29 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   function sendPing() {
     if (!state.connected) return;
     sendJson({ type: 'ping', t: nowMs() });
+  }
+
+  // Telemetry back to the host's adaptive bitrate controller: decoder backlog,
+  // frame age and resync events reveal congestion before TCP buffers overflow.
+  function sendFeedback(urgent) {
+    if (!state.connected || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const now = nowMs();
+    const since = now - (perf.feedbackAt || 0);
+    if (since < (urgent ? 250 : 500)) return;
+    perf.feedbackAt = now;
+    const m = media;
+    // A freshly created VideoDecoder needs a short warm-up (GPU process start, first
+    // IDR). Do not report congestion from that transient burst.
+    const warm = !!(m && m.mode === 'webcodecs' && m.decoderStartedAt && now - m.decoderStartedAt < 1500);
+    const queue = !warm && m && m.decoder ? m.decoder.decodeQueueSize : 0;
+    const ageMs = !warm && state.mediaLatencyMs != null ? Math.round(state.mediaLatencyMs) : -1;
+    sendJson({
+      type: 'feedback',
+      mode: m ? m.mode : 'none',
+      queue,
+      ageMs,
+      resync: !!urgent,
+    });
   }
 
   function openSocket(isReconnect) {
@@ -658,13 +693,24 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         if (Number.isFinite(sent)) {
           const receivedAt = nowMs();
           const rtt = Math.max(0, receivedAt - sent);
-          state.latencyMs = state.latencyMs == null ? rtt : state.latencyMs * 0.72 + rtt * 0.28;
+          const samples = state.rttSamples || (state.rttSamples = []);
+          let offset = null;
           // Estimate client-clock minus host-clock from the echoed server timestamp.
           if (typeof msg.server_time === 'number' && Number.isFinite(msg.server_time)) {
             const midClientEpoch = perf.epochBase + (sent + receivedAt) / 2;
-            const offset = midClientEpoch - msg.server_time;
-            state.clockOffsetMs = state.clockOffsetMs == null ? offset : state.clockOffsetMs * 0.8 + offset * 0.2;
+            offset = midClientEpoch - msg.server_time;
           }
+          samples.push({ rtt, offset });
+          if (samples.length > 5) samples.shift();
+          const sortedRtt = samples.map((s) => s.rtt).sort((a, b) => a - b);
+          state.latencyMs = sortedRtt[Math.floor(sortedRtt.length / 2)];
+          // Use the least-delayed round trip so a one-off main-thread stall does not
+          // poison the clock offset and hide the real end-to-end latency.
+          let best = null;
+          for (const s of samples) {
+            if (s.offset != null && (!best || s.rtt < best.rtt)) best = s;
+          }
+          if (best) state.clockOffsetMs = best.offset;
           updateStatsUi();
         }
         break;
@@ -827,24 +873,35 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     return { sample: payload.subarray(dataOffset, dataOffset + sampleSize), decodeTicks };
   }
 
+  function configureVideoDecoder(dec, m) {
+    const base = { codec: m.codec, description: m.avcc, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' };
+    for (const cfg of [base, { codec: m.codec, description: m.avcc, optimizeForLatency: true }, { codec: m.codec, description: m.avcc }]) {
+      try { dec.configure(cfg); return true; } catch (_) { /* try next */ }
+    }
+    return false;
+  }
+
+  function resetDecoderState(m) {
+    m.awaitingKey = true;
+    m.queueHighSince = 0;
+    m.decoderStartedAt = nowMs();
+    m.lastHandleAt = 0;
+    m.rapidCount = 0;
+    m.tsByTicks = new Map();
+  }
+
   function startWebCodecsDecoder(m) {
     try {
       const dec = new VideoDecoder({
         output: (frame) => onWebCodecsFrame(m, frame),
         error: (err) => onWebCodecsError(m, err),
       });
-      const base = { codec: m.codec, description: m.avcc, optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' };
-      let configured = false;
-      for (const cfg of [base, { codec: m.codec, description: m.avcc, optimizeForLatency: true }, { codec: m.codec, description: m.avcc }]) {
-        try { dec.configure(cfg); configured = true; break; } catch (_) { /* try next */ }
-      }
-      if (!configured) {
+      if (!configureVideoDecoder(dec, m)) {
         try { dec.close(); } catch (_) { /* ignore */ }
         return false;
       }
       m.decoder = dec;
-      m.awaitingKey = true;
-      m.tsByTicks = new Map();
+      resetDecoderState(m);
       return true;
     } catch (_) {
       return false;
@@ -925,15 +982,33 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     scheduleMediaResync(m, `WebCodecs 不可用，回退 MSE：${reason}`);
   }
 
-  function resetWebCodecsDecoder(m, reason) {
+  function resetWebCodecsDecoder(m, reason, report = true) {
     if (media !== m) return;
-    try { if (m.decoder && m.decoder.state !== 'closed') m.decoder.close(); } catch (_) { /* ignore */ }
-    m.decoder = null;
-    if (!startWebCodecsDecoder(m)) {
-      fallbackToMse(m, 'decoder recreate failed');
-      return;
+    // Prefer reset() + configure() on the existing VideoDecoder: it drops the stale
+    // decode queue immediately while keeping GPU decoder resources warm.
+    let reused = false;
+    const dec = m.decoder;
+    if (dec && dec.state === 'configured') {
+      try {
+        dec.reset();
+        reused = configureVideoDecoder(dec, m);
+      } catch (_) {
+        reused = false;
+      }
     }
+    if (!reused) {
+      try { if (dec && dec.state !== 'closed') dec.close(); } catch (_) { /* ignore */ }
+      m.decoder = null;
+      if (!startWebCodecsDecoder(m)) {
+        fallbackToMse(m, 'decoder recreate failed');
+        return;
+      }
+    } else {
+      resetDecoderState(m);
+    }
+    perf.resyncCount = (perf.resyncCount || 0) + 1;
     sendJson({ type: 'keyframe' });
+    if (report) sendFeedback(true);
     console.warn('[LumaPlay] WebCodecs resync:', reason);
   }
 
@@ -1148,13 +1223,51 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       perf.bytesInWindow += bytes;
       // After a reset we wait for a fresh IDR; deltas would reference a cleared DPB.
       if (m.awaitingKey && !keyframe) return;
+      // A stalled main thread (page load, GC, tab switch) delivers its buffered
+      // WebSocket frames in one tight burst. Jump to the live edge with a fresh IDR
+      // instead of feeding dozens of stale frames to the decoder.
+      const handleNow = nowMs();
+      if (handleNow - (m.lastHandleAt || 0) < 3) {
+        m.rapidCount = (m.rapidCount || 0) + 1;
+      } else {
+        m.rapidCount = 0;
+      }
+      m.lastHandleAt = handleNow;
+      if (m.rapidCount >= 8 && !m.awaitingKey) {
+        m.rapidCount = 0;
+        resetWebCodecsDecoder(m, `live-edge jump after burst (queue ${m.decoder ? m.decoder.decodeQueueSize : 0})`, false);
+        return;
+      }
       const frag = parseFragmentSample(payload);
       if (!frag) return;
-      if (m.decoder.decodeQueueSize >= 6) {
-        resetWebCodecsDecoder(m, `decode queue backlog (${m.decoder.decodeQueueSize})`);
-        if (!keyframe) return;
-      }
       if (keyframe) m.awaitingKey = false;
+      // A TCP burst (e.g. right after joining) can briefly queue several frames in the
+      // decoder even though it drains faster than real time. Only resync when the queue
+      // stays deep for a sustained period or grows far past a frame of slack.
+      const q = m.decoder.decodeQueueSize;
+      const warm = m.decoderStartedAt && nowMs() - m.decoderStartedAt < 1500;
+      if (warm) {
+        // Let a freshly created decoder drain the join burst instead of resetting it:
+        // resetting restarts GPU warm-up and would feed back into more backlog.
+        m.queueHighSince = 0;
+      } else if (q >= 36) {
+        resetWebCodecsDecoder(m, `decode queue backlog (${q})`);
+        m.queueHighSince = 0;
+        if (!keyframe) return;
+        m.awaitingKey = false;
+      } else if (q >= 8) {
+        const tNow = nowMs();
+        if (!m.queueHighSince) {
+          m.queueHighSince = tNow;
+        } else if (tNow - m.queueHighSince >= 200) {
+          resetWebCodecsDecoder(m, `decode queue backlog (${q})`);
+          m.queueHighSince = 0;
+          if (!keyframe) return;
+          m.awaitingKey = false;
+        }
+      } else {
+        m.queueHighSince = 0;
+      }
       if (m.tsByTicks) {
         m.tsByTicks.set(frag.decodeTicks, tsMs);
         if (m.tsByTicks.size > 240) m.tsByTicks.delete(m.tsByTicks.keys().next().value);
@@ -1225,6 +1338,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       refreshUi();
       startVideoPlayback(m);
     }
+    // Keep MSE pinned to the live edge even after frames were skipped during a resync.
+    chaseLiveEdge();
     perf.framesInWindow++;
     perf.bytesInWindow += (item.size || 0) + 24;
     perf.decodeMsInWindow += 0;
@@ -1329,13 +1444,16 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     perf.decodeDisplay = 0;
     perf.lastFrameAt = 0;
     state.latencyMs = null;
+    state.rttSamples = [];
     state.mediaLatencyMs = null;
+    perf.feedbackAt = 0;
   }
 
   function tickStats() {
     if (state.screen === 'stream' && state.connected) {
       const t = nowMs();
       chaseLiveEdge();
+      if (state.streamReady) sendFeedback(false);
       const v = els.video;
       const usingWebCodecs = !!(media && media.mode === 'webcodecs');
       if (!usingWebCodecs && state.streamReady && v && v.paused && media && media.ms && media.ms.readyState === 'open') {
@@ -1583,6 +1701,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.input.absDirty = false;
     state.input.lastAbsX = -1;
     state.input.lastAbsY = -1;
+    state.input.pendingSince = 0;
+    if (state.input.flushTimer) {
+      clearTimeout(state.input.flushTimer);
+      state.input.flushTimer = 0;
+    }
   }
 
   function releaseInputLocal() {
@@ -1591,6 +1714,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.input.relX = 0;
     state.input.relY = 0;
     state.input.absDirty = false;
+    state.input.pendingSince = 0;
+    if (state.input.flushTimer) {
+      clearTimeout(state.input.flushTimer);
+      state.input.flushTimer = 0;
+    }
   }
 
   function releaseInputs() {
@@ -1758,36 +1886,84 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   function flushAbsMouse(force = false) {
     if (!state.connected || !state.input.enabled || state.mouseMode !== 'desktop') {
       state.input.absDirty = false;
-      return;
+      return false;
     }
-    if (!state.input.absDirty && !force) return;
+    if (!state.input.absDirty && !force) return false;
     const x = state.input.absX;
     const y = state.input.absY;
     state.input.absDirty = false;
-    if (!force && Math.abs(x - state.input.lastAbsX) < 0.0004 && Math.abs(y - state.input.lastAbsY) < 0.0004) return;
+    if (!force && Math.abs(x - state.input.lastAbsX) < 0.0004 && Math.abs(y - state.input.lastAbsY) < 0.0004) return false;
     state.input.lastAbsX = x;
     state.input.lastAbsY = y;
-    sendInput({ kind: 'mouse_move', x: Math.round(x * 10000) / 10000, y: Math.round(y * 10000) / 10000 });
+    return sendInput({ kind: 'mouse_move', x: Math.round(x * 10000) / 10000, y: Math.round(y * 10000) / 10000 });
+  }
+
+  function mousePending() {
+    const inp = state.input;
+    if (!state.connected || !inp.enabled) return false;
+    if (inp.pointerLocked) return Math.abs(inp.relX) > 0.01 || Math.abs(inp.relY) > 0.01;
+    if (state.mouseMode === 'desktop') return inp.absDirty;
+    return false;
+  }
+
+  function noteMouseFlush(sent) {
+    if (!sent) return;
+    const inp = state.input;
+    const now = nowMs();
+    const delay = inp.pendingSince ? Math.max(0, now - inp.pendingSince) : 0;
+    inp.lastQueueMs = delay;
+    inp.queueMs = inp.queueMs ? inp.queueMs * 0.8 + delay * 0.2 : delay;
+    inp.pendingSince = 0;
+    inp.lastFlushAt = now;
+    inp.mousePackets++;
   }
 
   function flushMouse() {
-    if (!state.connected || !state.input.enabled) {
-      state.input.relX = 0;
-      state.input.relY = 0;
-      state.input.absDirty = false;
+    const inp = state.input;
+    if (inp.flushTimer) {
+      clearTimeout(inp.flushTimer);
+      inp.flushTimer = 0;
+    }
+    if (!state.connected || !inp.enabled) {
+      inp.relX = 0;
+      inp.relY = 0;
+      inp.absDirty = false;
+      inp.pendingSince = 0;
       return;
     }
-    if (state.input.pointerLocked) {
-      const dx = state.input.relX;
-      const dy = state.input.relY;
-      state.input.relX = 0;
-      state.input.relY = 0;
+    let sent = false;
+    if (inp.pointerLocked) {
+      const dx = inp.relX;
+      const dy = inp.relY;
+      inp.relX = 0;
+      inp.relY = 0;
       if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
-        sendInput({ kind: 'mouse_rel', dx: Math.round(dx * 100) / 100, dy: Math.round(dy * 100) / 100 });
+        sent = sendInput({ kind: 'mouse_rel', dx: Math.round(dx * 100) / 100, dy: Math.round(dy * 100) / 100 });
       }
     } else if (state.mouseMode === 'desktop') {
-      flushAbsMouse(false);
+      sent = flushAbsMouse(false);
     }
+    if (sent) noteMouseFlush(true);
+    else if (!mousePending()) inp.pendingSince = 0;
+  }
+
+  // Send mouse motion after at most 4 ms (immediately when the previous flush is older),
+  // instead of holding it until the next requestAnimationFrame.
+  function scheduleMouseFlush() {
+    const inp = state.input;
+    if (!mousePending()) return;
+    const now = nowMs();
+    if (!inp.pendingSince) inp.pendingSince = now;
+    if (inp.flushTimer) return;
+    const since = now - (inp.lastFlushAt || 0);
+    if (since >= INPUT_FLUSH_INTERVAL_MS) {
+      flushMouse();
+      return;
+    }
+    inp.flushTimer = setTimeout(() => {
+      inp.flushTimer = 0;
+      if (state.screen === 'stream') flushMouse();
+    }, Math.max(1, Math.ceil(INPUT_FLUSH_INTERVAL_MS - since)));
   }
 
   function onCanvasMouseDown(ev) {
@@ -1808,7 +1984,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         state.input.absX = p.x;
         state.input.absY = p.y;
         state.input.absDirty = true;
-        flushAbsMouse(true);
+        state.input.pendingSince = nowMs();
+        flushMouse();
       }
     } else if (!state.input.pointerLocked) {
       return;
@@ -1833,8 +2010,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (state.input.pointerLocked) {
       const mx = Number(ev.movementX) || 0;
       const my = Number(ev.movementY) || 0;
-      state.input.relX += mx * state.sensitivity;
-      state.input.relY += my * state.sensitivity;
+      if (mx || my) {
+        state.input.relX += mx * state.sensitivity;
+        state.input.relY += my * state.sensitivity;
+        scheduleMouseFlush();
+      }
       return;
     }
     if (state.mouseMode === 'desktop' && ev.target === els.canvas) {
@@ -1843,6 +2023,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         state.input.absX = p.x;
         state.input.absY = p.y;
         state.input.absDirty = true;
+        scheduleMouseFlush();
       }
     }
   }
@@ -2058,10 +2239,18 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     els.statRes.textContent = c.width && c.height ? `${c.width}×${c.height}` : '—';
     const enc = Number(c.encode_ms) || 0;
     if (c.width && c.height) {
+      const adaptiveScale = Number(c.adaptive_scale);
+      const congestionEvents = Number(c.congestion_events) || 0;
       const kbps = Number(c.bitrate_kbps) || 0;
       const conv = c.convert === 'gpu' ? ' · GPU 缩放/NV12' : '';
       const dec = state.streamReady && media && media.mode === 'webcodecs' ? ' · WebCodecs 直解' : '';
-      els.setNote.textContent = `H.264 低延迟串流${dec} · 主机编码约 ${enc.toFixed(1)} ms${conv}${kbps ? ` · 码率上限 ${kbps} kbps` : ''} · 输出 ${c.width}×${c.height}（源 ${c.source_width}×${c.source_height}）`;
+      const adaptiveNote = Number.isFinite(adaptiveScale) && adaptiveScale > 0 && adaptiveScale < 0.995
+        ? ` · 自适应拥塞降码率 ${Math.round(adaptiveScale * 100)}%`
+        : '';
+      els.setNote.textContent = `H.264 低延迟串流${dec} · 主机编码约 ${enc.toFixed(1)} ms${conv}${kbps ? ` · 码率目标 ${kbps} kbps${adaptiveNote}` : ''} · 输出 ${c.width}×${c.height}（源 ${c.source_width}×${c.source_height}）`;
+      if (streaming) {
+        els.statBitrate.title = `视频码率${kbps ? ` · 主机目标 ${kbps} kbps` : ''}${adaptiveNote ? ` · 拥塞自适应 ${Math.round(adaptiveScale * 100)}%（累计 ${congestionEvents} 次）` : ''}`;
+      }
     } else {
       const w = state.config.max_width === 0 ? '原始分辨率' : `${state.config.max_width} px`;
       els.setNote.textContent = `调整会立即应用到正在运行的串流。主机当前 ${w} · ${state.config.fps} FPS · 画质 ${state.config.quality}。`;
@@ -2408,6 +2597,15 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         hungGop: media && media.mode === 'webcodecs' ? !!media.awaitingKey : false,
         encodeMs: Number(state.capture.encode_ms) || 0,
         readbackMs: Number(state.capture.readback_ms) || 0,
+        targetKbps: Number(state.capture.bitrate_kbps) || 0,
+        adaptiveScale: Number(state.capture.adaptive_scale) || 1,
+        congestionEvents: Number(state.capture.congestion_events) || 0,
+        resyncs: perf.resyncCount || 0,
+        input: {
+          queueMs: Math.round((Number(state.input.queueMs) || 0) * 100) / 100,
+          lastMs: Math.round((Number(state.input.lastQueueMs) || 0) * 100) / 100,
+          packets: state.input.mousePackets || 0,
+        },
         frames: perf.totalFrames,
         audio: {
           available: state.audio.available,

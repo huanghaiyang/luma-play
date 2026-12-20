@@ -95,6 +95,10 @@ pub struct CaptureSnapshot {
     pub encoder: String,
     /// "gpu" when the D3D11 shader performs scaling + NV12 conversion, "cpu" otherwise.
     pub convert_path: String,
+    /// Live adaptive bitrate multiplier (1.0 = configured target, drops under congestion).
+    pub adaptive_scale: f32,
+    /// Number of times a slow client triggered an adaptive bitrate reduction.
+    pub congestion_events: u64,
 }
 
 impl Default for CaptureSnapshot {
@@ -113,6 +117,8 @@ impl Default for CaptureSnapshot {
             bitrate_kbps: 0,
             encoder: String::new(),
             convert_path: String::new(),
+            adaptive_scale: 1.0,
+            congestion_events: 0,
         }
     }
 }
@@ -137,7 +143,64 @@ impl CaptureSnapshot {
             "fps_limit": cfg.fps,
             "max_width": cfg.max_width,
             "quality": cfg.quality,
+            "adaptive_scale": (self.adaptive_scale * 100.0).round() / 100.0,
+            "congestion_events": self.congestion_events,
         })
+    }
+}
+
+/// Host-side adaptive bitrate state. When a client falls behind the live broadcast queue
+/// (slow Wi-Fi / congested link), the target bitrate steps down; after a quiet period it
+/// recovers gradually to the configured quality target.
+struct AdaptiveRate {
+    scale: f32,
+    congestion_events: u64,
+    last_congestion: Option<Instant>,
+    last_step: Instant,
+}
+
+impl AdaptiveRate {
+    fn new() -> Self {
+        Self {
+            scale: 1.0,
+            congestion_events: 0,
+            last_congestion: None,
+            last_step: Instant::now(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.scale = 1.0;
+        self.congestion_events = 0;
+        self.last_congestion = None;
+        self.last_step = Instant::now();
+    }
+
+    fn note_congestion(&mut self, now: Instant) -> bool {
+        // Collapse bursts of Lagged events from one backlog stall into one reduction step.
+        if self.last_congestion.map(|t| now.duration_since(t) < Duration::from_millis(500)).unwrap_or(false) {
+            return false;
+        }
+        self.last_congestion = Some(now);
+        let next = (self.scale * 0.78).max(0.35);
+        let changed = next < self.scale - 0.001;
+        self.scale = next;
+        self.last_step = now;
+        if changed {
+            self.congestion_events += 1;
+        }
+        changed
+    }
+
+    fn tick(&mut self, now: Instant) -> f32 {
+        if self.scale < 1.0 {
+            let quiet = self.last_congestion.map(|t| now.duration_since(t) >= Duration::from_secs(6)).unwrap_or(true);
+            if quiet && now.duration_since(self.last_step) >= Duration::from_millis(500) {
+                self.scale = (self.scale + 0.04).min(1.0);
+                self.last_step = now;
+            }
+        }
+        self.scale
     }
 }
 
@@ -153,6 +216,8 @@ pub struct CaptureShared {
     snapshot: RwLock<CaptureSnapshot>,
     geometry: RwLock<Option<TargetGeometry>>,
     events: broadcast::Sender<String>,
+    adaptive: Mutex<AdaptiveRate>,
+    last_frame_at: Mutex<Option<Instant>>,
 }
 
 impl CaptureShared {
@@ -189,11 +254,12 @@ impl CaptureShared {
                 cache.gop.clear();
             }
             // Bound the cache so a stalled keyframe interval cannot grow memory without limit.
-            if cache.gop.len() >= 600 {
+            if cache.gop.len() >= 240 {
                 cache.gop.remove(0);
             }
             cache.gop.push(frame.clone());
         }
+        *self.last_frame_at.lock() = Some(Instant::now());
         {
             let mut snap = self.snapshot.write();
             snap.frame_seq = seq;
@@ -206,7 +272,51 @@ impl CaptureShared {
         cache.init = None;
         cache.gop.clear();
         drop(cache);
+        self.reset_adaptive();
         self.restart_encoder.store(true, Ordering::Relaxed);
+    }
+
+    fn reset_adaptive(&self) {
+        self.adaptive.lock().reset();
+    }
+
+    fn adaptive_tick(&self) -> (f32, u64) {
+        let now = Instant::now();
+        let mut state = self.adaptive.lock();
+        let before = state.scale;
+        let scale = state.tick(now);
+        if scale != before {
+            if scale >= 1.0 {
+                tracing::info!("adaptive bitrate recovered to 100%");
+            } else {
+                tracing::debug!("adaptive bitrate recover -> {:.0}%", scale * 100.0);
+            }
+        }
+        (scale, state.congestion_events)
+    }
+
+    /// A client's broadcast receiver lagged behind: the link cannot keep up with the
+    /// configured bitrate. Step the encoder target down for all clients.
+    fn note_congestion(&self) -> f32 {
+        let now = Instant::now();
+        let mut state = self.adaptive.lock();
+        let changed = state.note_congestion(now);
+        let scale = state.scale;
+        if changed {
+            tracing::info!(
+                "adaptive bitrate: congestion #{} -> target {:.0}%",
+                state.congestion_events,
+                scale * 100.0
+            );
+        }
+        scale
+    }
+
+    fn recently_active(&self, window: Duration) -> bool {
+        self.last_frame_at
+            .lock()
+            .map(|t| t.elapsed() < window)
+            .unwrap_or(false)
     }
 
     fn client_backlog(&self) -> ClientBacklog {
@@ -362,7 +472,6 @@ struct EncoderKey {
     dw: u32,
     dh: u32,
     fps: u32,
-    bitrate: u32,
 }
 
 struct EncodedChunk {
@@ -437,18 +546,17 @@ impl VideoFrameEncoder {
         next_stream_id: &AtomicU32,
         force_reset: bool,
     ) -> Result<(), String> {
-        let key = EncoderKey { dw, dh, fps, bitrate };
+        let key = EncoderKey { dw, dh, fps };
         if force_reset || self.key != Some(key) || self.h264.is_none() {
             self.reset();
             let sid = next_stream_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
             let enc = H264Encoder::new(dw, dh, fps, bitrate)?;
             tracing::info!(
-                "H.264 encoder ready: stream={sid} {}x{}@{fps} {} kbps encoder=\"{}\" codec={:?}",
+                "H.264 encoder ready: stream={sid} {}x{}@{fps} {} kbps encoder=\"{}\"",
                 dw,
                 dh,
                 bitrate / 1000,
                 enc.encoder_name(),
-                enc.codec_string()
             );
             self.h264 = Some(enc);
             self.key = Some(key);
@@ -456,6 +564,12 @@ impl VideoFrameEncoder {
             self.next_seq = 1;
             self.next_decode_ticks = 0;
             self.init_published = false;
+        } else if let Some(enc) = self.h264.as_mut() {
+            // Adaptive bitrate / quality changes adjust CBR in place so the stream does
+            // not need a new init segment or decoder reset.
+            if enc.bitrate() != bitrate && !enc.set_bitrate(bitrate) {
+                tracing::warn!("H.264 MFT rejected live bitrate update to {} kbps", bitrate / 1000);
+            }
         }
         Ok(())
     }
@@ -497,6 +611,16 @@ impl VideoFrameEncoder {
                     bitrate,
                     init: init.to_vec(),
                 });
+                if let Some(codec) = enc.codec_string() {
+                    tracing::info!(
+                        "H.264 stream {} ready: codec={} {}x{}@{fps} target={} kbps",
+                        self.stream_id,
+                        codec,
+                        dw,
+                        dh,
+                        bitrate / 1000
+                    );
+                }
                 self.init_published = true;
             }
         }
@@ -534,6 +658,7 @@ impl VideoFrameEncoder {
         sw: u32,
         sh: u32,
         cfg: &EncoderConfig,
+        bitrate_scale: f32,
         next_stream_id: &AtomicU32,
         force_reset: bool,
     ) -> Result<EncodedChunk, String> {
@@ -542,7 +667,8 @@ impl VideoFrameEncoder {
             return Err(format!("不支持的画面尺寸 {}×{}", sw, sh));
         }
         let fps = cfg.fps.clamp(15, 60);
-        let bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
+        let base_bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
+        let bitrate = ((base_bitrate as f64 * bitrate_scale as f64).round() as u32).max(300_000);
         self.ensure_encoder(dw, dh, fps, bitrate, next_stream_id, force_reset)?;
 
         let scaled = dw != sw || dh != sh;
@@ -587,6 +713,7 @@ impl VideoFrameEncoder {
         dw: u32,
         dh: u32,
         cfg: &EncoderConfig,
+        bitrate_scale: f32,
         next_stream_id: &AtomicU32,
         force_reset: bool,
     ) -> Result<EncodedChunk, String> {
@@ -595,7 +722,8 @@ impl VideoFrameEncoder {
             return Err(format!("NV12 画面尺寸无效：{dw}×{dh}, {} bytes", nv12.len()));
         }
         let fps = cfg.fps.clamp(15, 60);
-        let bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
+        let base_bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
+        let bitrate = ((base_bitrate as f64 * bitrate_scale as f64).round() as u32).max(300_000);
         self.ensure_encoder(dw, dh, fps, bitrate, next_stream_id, force_reset)?;
         self.encode_prepared(&nv12[..expected], dw, dh, fps, bitrate)
     }
@@ -730,14 +858,15 @@ impl EncodeWorker {
         if self.shared.force_keyframe.swap(false, Ordering::Relaxed) {
             self.encoder.force_keyframe_pending = true;
         }
+        let (bitrate_scale, congestion_events) = self.shared.adaptive_tick();
         let started = Instant::now();
         let result = match nv12_dims {
             Some((nw, nh)) => self
                 .encoder
-                .encode_nv12(&data, nw, nh, &cfg, &self.shared.next_stream_id, restart),
+                .encode_nv12(&data, nw, nh, &cfg, bitrate_scale, &self.shared.next_stream_id, restart),
             None => self
                 .encoder
-                .encode(&data, fw, fh, &cfg, &self.shared.next_stream_id, restart),
+                .encode(&data, fw, fh, &cfg, bitrate_scale, &self.shared.next_stream_id, restart),
         };
         match result {
             Ok(chunk) => {
@@ -759,6 +888,8 @@ impl EncodeWorker {
                     snap.bitrate_kbps = chunk.bitrate / 1000;
                     snap.encoder = chunk.encoder_name;
                     snap.convert_path = if nv12_dims.is_some() { "gpu".to_string() } else { "cpu".to_string() };
+                    snap.adaptive_scale = bitrate_scale;
+                    snap.congestion_events = congestion_events;
                     snap.encode_ms = if snap.encode_ms <= 0.0 {
                         encode_ms
                     } else {
@@ -1115,7 +1246,10 @@ impl CaptureManager {
         target: Option<CaptureTarget>,
         enabled: bool,
     ) -> Self {
-        let (stream_tx, _) = broadcast::channel::<StreamEvent>(512);
+        // Small live-video ring: a client that falls more than ~250 ms behind (slow link)
+        // triggers a Lagged resync immediately and drops stale frames instead of queueing
+        // seconds of stale video ahead of the live edge.
+        let (stream_tx, _) = broadcast::channel::<StreamEvent>(16);
         let shared = Arc::new(CaptureShared {
             config: RwLock::new(config.sanitize()),
             active_clients: AtomicUsize::new(0),
@@ -1128,6 +1262,8 @@ impl CaptureManager {
             snapshot: RwLock::new(CaptureSnapshot::default()),
             geometry: RwLock::new(None),
             events,
+            adaptive: Mutex::new(AdaptiveRate::new()),
+            last_frame_at: Mutex::new(None),
         });
         let mgr = Self {
             shared,
@@ -1153,7 +1289,11 @@ impl CaptureManager {
 
     pub fn set_config(&self, cfg: EncoderConfig) -> EncoderConfig {
         let cfg = cfg.sanitize();
+        let changed = *self.shared.config.read() != cfg;
         *self.shared.config.write() = cfg;
+        if changed {
+            self.shared.reset_adaptive();
+        }
         cfg
     }
 
@@ -1197,6 +1337,16 @@ impl CaptureManager {
     /// Ask the host encoder for an immediate IDR frame (low-latency client recovery).
     pub fn request_keyframe(&self) {
         self.shared.request_keyframe();
+    }
+
+    /// Signal that a client link fell behind; steps the adaptive CBR target down.
+    pub fn note_congestion(&self) -> f32 {
+        self.shared.note_congestion()
+    }
+
+    /// True when an encoded frame was published within the last `window`.
+    pub fn recently_active(&self, window: Duration) -> bool {
+        self.shared.recently_active(window)
     }
 
     pub fn on_client_disconnected(&self) {
@@ -1461,7 +1611,7 @@ mod tests {
         let mut init = None;
         let mut frames = Vec::new();
         for _ in 0..4 {
-            let chunk = enc.encode(&src, sw, sh, &cfg, &next_id, false).unwrap();
+            let chunk = enc.encode(&src, sw, sh, &cfg, 1.0, &next_id, false).unwrap();
             assert_eq!((chunk.width, chunk.height), (640, 360));
             if let Some(i) = chunk.init {
                 init = Some(i);
@@ -1485,7 +1635,7 @@ mod tests {
         }
         // A config change (lower FPS) must restart the encoder with a new stream id.
         let cfg2 = EncoderConfig { fps: 30, ..cfg };
-        let chunk = enc.encode(&src, sw, sh, &cfg2, &next_id, false).unwrap();
+        let chunk = enc.encode(&src, sw, sh, &cfg2, 1.0, &next_id, false).unwrap();
         assert_eq!(chunk.init.expect("new init").stream_id, 2);
     }
 }

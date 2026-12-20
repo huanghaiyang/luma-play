@@ -21,9 +21,11 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING,
     MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
     MF_MT_YUV_MATRIX, MFSampleExtension_CleanPoint, MFSTARTUP_FULL,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
-    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Main, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
 };
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::{VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_I4, VT_UI4};
@@ -113,6 +115,29 @@ fn bool_variant(value: bool) -> VARIANT {
     )
 }
 
+fn apply_codec_controls(transform: &IMFTransform, bitrate: u32, gop_frames: u32) {
+    if let Ok(codec) = transform.cast::<ICodecAPI>() {
+        unsafe {
+            let _ = codec.SetValue(
+                &CODECAPI_AVEncCommonRateControlMode,
+                &ui4_variant(eAVEncCommonRateControlMode_CBR.0 as u32),
+            );
+            let _ = codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &ui4_variant(bitrate));
+            let _ = codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &ui4_variant(bitrate));
+            // CBR uses a leaky-bucket model; without an explicit buffer size the inbox
+            // MFT stays effectively unconstrained. One second of data is the standard
+            // low-latency VBV size.
+            let _ = codec.SetValue(&CODECAPI_AVEncCommonBufferSize, &ui4_variant((bitrate / 8).max(64 * 1024)));
+            // CABAC is off by default in the inbox MFT even on Main/High profiles.
+            let _ = codec.SetValue(&CODECAPI_AVEncH264CABACEnable, &bool_variant(true));
+            let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &ui4_variant(gop_frames));
+            let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &ui4_variant(0));
+            // Slice-parallel encoding instead of the multi-frame lookahead pipeline.
+            let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &bool_variant(true));
+        }
+    }
+}
+
 /// Configure one H.264 encoder MFT with H.264 output and NV12 input.
 fn configure_transform(
     transform: &IMFTransform,
@@ -120,6 +145,8 @@ fn configure_transform(
     height: u32,
     fps: u32,
     bitrate: u32,
+    profile: Option<eAVEncH264VProfile>,
+    gop_frames: u32,
 ) -> Result<IMFMediaType, String> {
     let build_out = |with_profile: bool| -> Result<IMFMediaType, String> {
         let out_type: IMFMediaType = unsafe { MFCreateMediaType().map_err(|e| e.to_string())? };
@@ -134,39 +161,30 @@ fn configure_transform(
                 .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                 .map_err(|e| e.to_string())?;
             if with_profile {
-                out_type
-                    .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)
-                    .map_err(|e| e.to_string())?;
+                if let Some(p) = profile {
+                    out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, p.0 as u32).map_err(|e| e.to_string())?;
+                }
             }
-            // A one second GOP bounds join latency even when no cached GOP is available.
-            out_type.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, fps).map_err(|e| e.to_string())?;
+            // A 2 second GOP saves IDR bitrate overhead: joins and congestion recovery
+            // request an on-demand IDR instead of waiting for the periodic refresh.
+            out_type.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, gop_frames).map_err(|e| e.to_string())?;
             out_type.SetUINT32(&MF_LOW_LATENCY, 1).ok();
         }
         Ok(out_type)
     };
 
     // Encoder controls must be applied before SetOutputType: the Microsoft H.264
-    // encoder MFT snapshots B-frame / rate-control settings when the output type is
+    // encoder MFT snapshots B-frame / low-latency settings when the output type is
     // negotiated. Setting them afterwards is silently ignored, which leaves the
-    // encoder in its multi-frame pipeline and adds ~18 frames of latency.
-    if let Ok(codec) = transform.cast::<ICodecAPI>() {
-        unsafe {
-            let _ = codec.SetValue(
-                &CODECAPI_AVEncCommonRateControlMode,
-                &ui4_variant(eAVEncCommonRateControlMode_CBR.0 as u32),
-            );
-            let _ = codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &ui4_variant(bitrate));
-            let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &ui4_variant(fps));
-            let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &ui4_variant(0));
-            // Slice-parallel encoding instead of the multi-frame lookahead pipeline.
-            let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &bool_variant(true));
-        }
-    }
+    // encoder in its multi-frame pipeline and adds ~18 frames of latency. Rate
+    // control values are also re-applied after negotiation because some inbox
+    // builds only initialise their CBR controller once an output type exists.
+    apply_codec_controls(transform, bitrate, gop_frames);
 
     let (out_type, set_res) = {
-        let main = build_out(true)?;
-        match unsafe { transform.SetOutputType(0, &main, 0) } {
-            Ok(()) => (main, Ok(())),
+        let preferred = build_out(true)?;
+        match unsafe { transform.SetOutputType(0, &preferred, 0) } {
+            Ok(()) => (preferred, Ok(())),
             Err(first_err) => {
                 let minimal = build_out(false)?;
                 match unsafe { transform.SetOutputType(0, &minimal, 0) } {
@@ -177,6 +195,7 @@ fn configure_transform(
         }
     };
     set_res?;
+    apply_codec_controls(transform, bitrate, gop_frames);
 
     // Input type: NV12 system-memory frames.
     let in_type: IMFMediaType = unsafe { MFCreateMediaType().map_err(|e| e.to_string())? };
@@ -202,6 +221,7 @@ fn configure_transform(
         transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).ok();
         transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).ok();
     }
+    apply_codec_controls(transform, bitrate, gop_frames);
     Ok(out_type)
 }
 
@@ -282,16 +302,22 @@ impl H264Encoder {
         let bitrate = bitrate.max(300_000);
 
         let transforms = find_h264_transforms(width, height, fps)?;
+        let gop_frames = (fps * 2).clamp(30, 240);
         let mut last_err = String::new();
         let mut chosen: Option<(IMFTransform, IMFMediaType)> = None;
-        for t in transforms {
-            match configure_transform(&t, width, height, fps, bitrate) {
-                Ok(out_type) => {
-                    chosen = Some((t, out_type));
-                    break;
-                }
-                Err(e) => {
-                    last_err = e;
+        'candidates: for t in transforms {
+            // High profile adds 8x8 transforms and a wider transform set (~10% better
+            // compression at the same quality); fall back to Main / auto for encoders
+            // that reject the profile attribute.
+            for profile in [Some(eAVEncH264VProfile_High), Some(eAVEncH264VProfile_Main), None] {
+                match configure_transform(&t, width, height, fps, bitrate, profile, gop_frames) {
+                    Ok(out_type) => {
+                        chosen = Some((t, out_type));
+                        break 'candidates;
+                    }
+                    Err(e) => {
+                        last_err = e;
+                    }
                 }
             }
         }
@@ -399,6 +425,31 @@ impl H264Encoder {
     }
     pub fn encoder_name(&self) -> &str {
         &self.encoder_name
+    }
+
+    /// Update the CBR target bitrate without recreating the encoder / stream.
+    /// Returns false when the MFT rejects the dynamic rate-control update.
+    pub fn set_bitrate(&mut self, bitrate: u32) -> bool {
+        let bitrate = bitrate.clamp(300_000, 60_000_000);
+        if bitrate == self.bitrate {
+            return true;
+        }
+        if let Ok(codec) = self.transform.cast::<ICodecAPI>() {
+            unsafe {
+                if codec.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &ui4_variant(bitrate)).is_ok() {
+                    let _ = codec.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &ui4_variant(bitrate));
+                    // Keep the CBR leaky bucket at one second of the new target so a
+                    // reduced rate cannot burst above it for a full second.
+                    let _ = codec.SetValue(
+                        &CODECAPI_AVEncCommonBufferSize,
+                        &ui4_variant((bitrate / 8).max(64 * 1024)),
+                    );
+                    self.bitrate = bitrate;
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Ask the encoder to produce an IDR picture on the next frame when supported.
@@ -1168,6 +1219,55 @@ mod tests {
             cursor += 4 + nal_len;
         }
         assert_eq!(cursor - data_offset, pkt.avcc.len(), "mdat sample must mirror AVCC payload");
+    }
+
+    #[test]
+    fn high_profile_cabac_and_live_bitrate_updates() {
+        let (w, h) = (320u32, 180u32);
+        let wu = w as usize;
+        let hu = h as usize;
+        fn fill_frame(frame: &mut [u8], wu: usize, hu: usize, i: u32) {
+            for y in 0..hu {
+                for x in 0..wu {
+                    let block = (((x / 8) as u32 + i) ^ ((y / 8) as u32)) & 1;
+                    frame[y * wu + x] = ((x * 3 + y * 5) as u32 + i * 7) as u8
+                        ^ ((block * 90) as u8)
+                        ^ ((x.wrapping_mul(31) ^ y.wrapping_mul(17) ^ i as usize) & 0x0f) as u8;
+                }
+            }
+            for (ci, b) in frame[(wu * hu)..].iter_mut().enumerate() {
+                let x = ci / 2;
+                *b = (100 + ((x + i as usize * 3) % 56)) as u8;
+            }
+        }
+        fn encode_phase(enc: &mut H264Encoder, frame: &mut [u8], wu: usize, hu: usize, start: u32, count: u32) -> (usize, usize) {
+            let mut sum = 0usize;
+            let mut n = 0usize;
+            for i in start..start + count {
+                fill_frame(frame, wu, hu, i);
+                let bytes: usize = enc.encode(frame).expect("encode").iter().map(|p| p.avcc.len()).sum();
+                if i >= start + count / 2 {
+                    sum += bytes;
+                    n += 1;
+                }
+            }
+            (sum / n.max(1), n)
+        }
+
+        let mut enc = H264Encoder::new(w, h, 60, 800_000).expect("encoder init");
+        let mut frame = vec![0u8; (wu * hu * 3 / 2)];
+        fill_frame(&mut frame, wu, hu, 0);
+        let first: Vec<_> = enc.encode(&frame).expect("first encode");
+        assert!(!first.is_empty() && first[0].keyframe, "first frame must be an immediate IDR (low-latency mode)");
+        let codec = enc.codec_string().unwrap_or_default();
+        let (low, _) = encode_phase(&mut enc, &mut frame, wu, hu, 1, 60);
+        assert!(enc.set_bitrate(6_000_000), "MFT must accept live MeanBitRate update");
+        let (late, _) = encode_phase(&mut enc, &mut frame, wu, hu, 61, 60);
+        eprintln!("codec={codec} 800k_avg={low}B/frame 6M_live_avg={late}B/frame");
+        // High profile (0x64) + CABAC enabled by default in H264Encoder::new.
+        assert!(codec.starts_with("avc1.64"), "expected High profile, got {codec:#x?} {codec}");
+        assert!(late > low * 2, "live bitrate update had no effect: low={low} late={late}");
+        assert_eq!(enc.bitrate(), 6_000_000);
     }
 
     #[test]
