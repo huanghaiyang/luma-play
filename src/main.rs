@@ -1,4 +1,5 @@
 mod app;
+mod audio;
 mod capture;
 mod gpu_convert;
 mod gui;

@@ -46,6 +46,7 @@ pub struct AppState {
     pub pairing_code: RwLock<String>,
     pub server: RwLock<ServerInfo>,
     pub capture: Arc<CaptureManager>,
+    pub audio: Arc<crate::audio::AudioStream>,
     pub input: Arc<InputController>,
     pub clients: AtomicUsize,
     pub events: broadcast::Sender<String>,
@@ -88,6 +89,7 @@ impl AppState {
             capture_enabled,
         ));
         let input = Arc::new(InputController::new(settings.gamepad_mode));
+        let audio = crate::audio::AudioStream::start();
 
         Arc::new(Self {
             data_dir,
@@ -100,6 +102,7 @@ impl AppState {
                 hostname: winutil::hostname(),
             }),
             capture,
+            audio,
             input,
             clients: AtomicUsize::new(0),
             events,

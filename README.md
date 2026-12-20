@@ -21,7 +21,8 @@
   - 浏览器打开 `http://<Windows 局域网 IP>:<端口>/?key=<配对码>`，或输入 6 位配对码即可连接。
   - 采用 **H.264 视频编码 + fMP4 + 浏览器 WebCodecs（MSE 自动回退）** 的低延迟串流：主机端直接驱动 Media Foundation H.264 编码器 MFT（NV12 输入、CBR、低延迟 slice 编码、无 B 帧、1 秒 GOP），自建 fMP4 封装器把每个访问单元打成独立的 `moof` + `mdat`，通过 WebSocket 以 `LMI1`（初始化段 `ftyp` + `moov`）和 `LMF1`（单帧视频分片）二进制消息推送；Windows Graphics Capture 回调线程只做帧回读，专用高优先级编码线程完成缩放、NV12 转换与 H.264 编码并广播给所有客户端。新加入的客户端会立即收到初始化段和当前 GOP 缓存以快速出画；客户端按 `stream_id` / 序号去重，网络拥塞丢帧后自动从 GOP 缓存重新同步。浏览器优先用 `WebCodecs VideoDecoder`（`optimizeForLatency` + 硬件解码优先）直接解析单帧分片并把 `VideoFrame` 画到 canvas，跳过 MSE 缓冲管线；解码队列积压时消耗 `avcC` 重新配置解码器并向主机发送 `keyframe` 请求立即插入 IDR（实测约 20 ms）。浏览器不支持 WebCodecs 或配置失败时自动回退 MSE `MediaSource` + `SourceBuffer` 追直播边缘。默认配置为 1920px 宽 / H.264 画质 85 / 60 FPS（码率目标约 14 Mbps）。
   - 支持画面缩放适配、全屏、鼠标锁定 / 桌面鼠标两种模式、画质面板实时调整（帧率 / 分辨率 / H.264 画质 / 鼠标灵敏度）。
-  - HUD 显示端到端延迟（主机采集回读 + 编码 + 网络 + 浏览器解码上屏，使用 `ping/pong` 服务端时间戳做时钟对齐）、真实上屏 FPS 与实时码率。
+  - **主机系统声音回传（WASAPI Loopback → 浏览器 AudioWorklet）**：主机用 WASAPI 共享模式回环捕获默认播放设备的混音（事件驱动，每音频周期约 512 帧 / 10.7 ms 回调一次），直接转换为 48 kHz 立体声 16-bit PCM（`s16le`），通过 WebSocket `LMA1` 二进制消息实时推送，不做音频压缩以换取最低延迟（实测约 1.55 Mbps，占 1080p60 视频码率约一成）。浏览器用 WebAudio `AudioWorklet` 自适应抖动缓冲播放：初始预缓冲 30 ms，超出目标 +20 ms 时丢弃最旧分块以压低延迟，网络抖动造成饥饿时目标 +10 ms（上限 90 ms），连续 15 秒稳定后每次回落 5 ms；底部控制栏提供「音频开 / 已静音」开关，首次点击画面或按钮即可按浏览器自动播放策略恢复声音；主机无可用音频端点或浏览器不支持 AudioWorklet 时静默降级，不影响画面与控制。
+  - HUD 显示端到端延迟（主机采集回读 + 编码 + 网络 + 浏览器解码上屏，使用 `ping/pong` 服务端时间戳做时钟对齐）、真实上屏 FPS 与实时码率；`window.__lumaMetrics().audio` 提供音频缓冲深度（`bufferMs`）、目标缓冲（`targetMs`）、欠载次数与已播放帧数等诊断数据。
   - 断线自动重连；WebCodecs 不可用时自动回退 MSE；浏览器完全不支持 H.264 解码时给出明确提示。
 - **输入注入**
   - 键盘：浏览器 `KeyboardEvent.code` 映射为 Windows PS/2 Set 1 扫描码，经 Win32 `SendInput` 注入（`KEYEVENTF_SCANCODE`），兼容 RawInput 游戏。
@@ -64,7 +65,7 @@
 7. 连接成功后即可看到 Windows 桌面画面：
    - 在 Windows 启动器的「串流与连接」页选择要串流的显示器或窗口（或调用 `POST /api/target`）。
    - 在启动器「游戏库」点击 **启动**（或调用 `POST /api/games/{id}/launch`）；LumaPlay 会自动把采集目标切到游戏窗口，退出后切回主显示器。
-   - 点击画面开始控制（鼠标锁定模式），或切到「桌面鼠标」像远程桌面一样操作；按 `Esc` 释放鼠标。
+   - 点击画面开始控制（鼠标锁定模式），或切到「桌面鼠标」像远程桌面一样操作；按 `Esc` 释放鼠标。首次点击同时会解锁浏览器音频，底部显示「音频开」（也可点音频按钮切换静音）。
    - 接上手柄后按任意键，页面底部会显示「手柄 · Xbox 虚拟手柄」或「手柄 · 键鼠映射」。
 
 ### 命令行参数
@@ -139,7 +140,8 @@ src/
   main.rs      入口、命令行参数、日志、启动 HTTP 服务 / 原生 GUI
   gui.rs       egui/eframe 原生启动器（游戏库、串流与连接、设置、模态框、拖放、toast）
   app.rs       AppState：配对码与鉴权限流、游戏库状态、串流设置、启动/停止游戏与窗口跟踪
-  server.rs    Axum HTTP + WebSocket 服务（内嵌前端资源、REST API、LMI1/LMF1 推流、GOP 重同步、断开客户端）
+  server.rs    Axum HTTP + WebSocket 服务（内嵌前端资源、REST API、LMI1/LMF1 视频推流、LMA1 音频推流、GOP 重同步、断开客户端）
+  audio.rs     WASAPI 共享模式回环音频采集（事件驱动）、混音格式解析、PCM s16le 转换与广播
   capture.rs   Windows Graphics Capture 采集、WGC 回调与编码解耦、GPU NV12 转换调度、CPU 回退路径、H.264 视频帧编码与 GOP 缓存
   gpu_convert.rs D3D11 全屏三角形 pixel shader 缩放 + BGRA/RGBA→NV12（BT.601 limited range），仅回读 1080p NV12（约 3 MB）
   h264.rs      Media Foundation H.264 编码器封装（IMFTransform / ICodecAPI、输入/输出 sample 复用）、NV12 CPU 转换回退、fMP4（ftyp/moov/moof/mdat）封装与码率模型
@@ -151,7 +153,7 @@ src/
   protocol.rs  主机 ↔ 浏览器 JSON 消息（hello/status/config/stats 等）
 web/
   index.html   浏览器端页面（连接页 + 串流页）
-  app.js       浏览器端逻辑（WS、WebCodecs 低延迟播放 + MSE 回退、端到端延迟统计、键鼠/手柄采集、HUD、面板）
+  app.js       浏览器端逻辑（WS、WebCodecs 低延迟播放 + MSE 回退、AudioWorklet PCM 自适应抖动缓冲、端到端延迟统计、键鼠/手柄采集、HUD、面板）
   style.css    浏览器端样式
   favicon.svg  站点图标
 scripts/
@@ -170,7 +172,12 @@ scripts/
   - **浏览器端（低延迟双路径）**：优先启用 **WebCodecs**：从初始化段取出 `avcC` 记录，`new VideoDecoder({ optimizeForLatency: true, hardwareAcceleration: 'prefer-hardware' })` 配置 `avc1.PPCCLL`；每个 `LMF1` 分片在浏览器内解析 `moof/traf/tfdt/trun` 得到 AVCC 样本与解码时间，用 `EncodedVideoChunk` 直接送解码器，输出 `VideoFrame` 立即 `drawImage` 到 2D canvas（`alpha:false, desynchronized:true`，隐藏 `<video>`），完全绕开 MSE 的追加缓冲与播放器管线。解码队列达到阈值时关闭并重建解码器、发送 `{type:"keyframe"}` 请求主机立刻产生 IDR，丢弃旧参考帧并在关键帧到达后无花屏恢复。若 WebCodecs 不可用、`avcC` 缺失或首次配置失败则自动回退 MSE（也可用 `?mse=1` 强制 MSE 对比测试）：用 `MediaSource` + `SourceBuffer` 追加初始化段和逐帧分片，持续追到直播边缘并回收旧缓冲。HUD 的“延迟”用 `LMF1` 的 `ts_ms`、浏览器上屏时间与 `pong.server_time` 估算的主机-浏览器时钟偏移计算端到端延迟（含采集回读与编码耗时），FPS 在 WebCodecs 下统计实际绘制帧数、MSE 下使用 `requestVideoFrameCallback`。
   - **主机按需关键帧**：WebSocket 文本消息 `{type:"keyframe"}` 触发 `CaptureShared::request_keyframe()`，编码 worker 在下一帧调用 `ICodecAPI::CODECAPI_AVEncVideoForceKeyFrame` 立即输出 IDR（实测请求到收到 IDR 约 22 ms），供浏览器解码器重建、窗口切回或网络抖动后快速恢复而无需等待 1 秒 GOP。
   - **实测（Release，RTX 3060 Laptop / Ryzen 9 5900HX，3840×2160 → 1920×1080@60，默认画质 85/14.25 Mbps，动态画面）**：输出约 59.9 FPS、约 5.4 Mbps（简单动画）到更高（复杂游戏随画面变化逼近码率上限）；主机 `readback_ms`（GPU 缩放+Nv12 回读）约 2 ms、`encode_ms` 约 5 ms，相比优化前的 `readback_ms≈17 ms`、`encode_ms≈12 ms` 下降约 65%；`/api/status` 的 `capture` 新增 `encoder`（MFT 名称）与 `convert`（`gpu`/`cpu`）。**WebCodecs 对比 MSE（同机 localhost + Edge 132 headless `--use-angle=d3d11`，7 秒动态动画，时钟同源）**：WebCodecs 路径“主机发布→浏览器上屏”中位约 0.7 ms，端到端（含回读 + 编码）中位约 7.9 ms、稳态 57–60 FPS；MSE 回退路径上屏中位约 107 ms、端到端中位约 113 ms，**浏览器端延迟降低约一个数量级**；按需 `keyframe` 请求到收到 IDR 实测约 22 ms；动态画面 HUD 实测 `encode_ms≈5 ms`、`readback_ms≈1.8 ms`。WGC 回调线程与编码线程设置为高优先级（`THREAD_PRIORITY_HIGHEST`）；实际帧率与带宽随画面动态程度、源窗口合成帧率、网络与浏览器解码能力变化。
-- **控制消息（WebSocket 文本 JSON）**：`hello` / `status` / `capture_state` / `config` / `stats` / `pong`（含 `server_time` 用于客户端时钟对齐）/ `notice` / `error`；客户端发送 `input`（`keyboard` / `mouse` / `gamepad` / `focus`）、`ping`、`config`、`keyframe`（按需 IDR）、`release_all` 等。
+- **音频**：
+  - **主机采集（WASAPI 回环）**：`src/audio.rs` 在独立 `luma-audio` 线程中初始化 COM，枚举默认渲染端点（`eRender` / `eConsole`），以共享模式 + `AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK` 打开 `IAudioClient`（100 ms 共享缓冲，事件回调由音频引擎每个周期约 10.7 ms 触发一次），读取 `GetMixFormat`（常见为 48 kHz 立体声 float32，也支持 PCM16/PCM32/单声道），把每个捕获包直接转换为立体声 `i16` 小端 PCM，不压缩、不做重采样。音频通过独立 `tokio::sync::broadcast` 通道广播（容量 256 包），服务端 WebSocket writer 以最高优先级发送（在视频帧之前），客户端落后（`Lagged`）时直接丢弃过期音频而不阻塞视频。无客户端连接时只排空缓冲区不转换；无音频端点或格式不支持时记录一次警告并每 1.5 秒重试，设备切换/失效时自动重建采集会话，绝不影响主程序。
+  - **音频协议**：连接建立后服务端立即发送 `{"type":"audio_config","sample_rate":48000,"channels":2,"format":"s16le"}`（采集运行中格式变化也会再发），随后每个音频包是一条二进制消息：4 字节魔数 `LMA1`（小端 `0x31414d4c`）+ 交错的立体声 `i16le` PCM（默认每包 512 帧 / 1024 采样 / 2048 字节，约 93.8 包/秒）。`hello` / `status` / `stats` JSON 也带 `audio: {available, sample_rate, channels, format, packets, bytes}` 便于诊断。
+  - **浏览器播放（AudioWorklet 自适应抖动缓冲）**：`web/app.js` 收到 `audio_config` 后创建与主机同采样率的 `AudioContext({latencyHint:"interactive"})`，把内联 `AudioWorkletProcessor` 通过 Blob URL 加载为 `luma-pcm-player` 节点；每条 `LMA1` 包转成 `Float32Array` 并 transfer 给音频线程。Worklet 先等缓冲达到 `targetMs`（默认 30 ms）才开始出声，播放中若积压超过「目标 + 20 ms」则丢弃最旧分块；中途饥饿时暂停并等待重新预缓冲，若下一个包在 120 ms 内到达判定为网络抖动，将目标缓冲 +10 ms（上限 90 ms），连续 15 秒稳定后每次 -5 ms 回落到 25 ms 下限；长时间静音后恢复不算欠载、不抬高延迟。底部控制栏「音频」按钮显示当前状态（音频开 / 点按启用音频 / 已静音 / 无音频），静音状态保存在 `localStorage`；浏览器自动播放策略要求用户手势，首次点击画面或按钮时自动 `AudioContext.resume()`，挂起期间丢弃音频并在恢复时清空队列。
+  - **实测（同机 localhost，host 循环播放 440 Hz 测试音，Edge 132 headless）**：WASAPI 事件驱动每包 512 帧 / 2048 字节，平均到达间隔 10.6 ms、最大 12 ms，PCM 带宽约 1.55 Mbps；浏览器 `contextState=running`、`sampleRate=48000`，稳态 `bufferMs≈32–43 ms`、`underruns=0`（启动首次预缓冲有 1 次后自适应到 40 ms 目标并保持稳定）、`playedFrames` 每秒增长约 4.8 万（严格实时播放）；按「WASAPI 周期 10.7 ms + 局域网 ~1 ms + 抖动缓冲 30–40 ms」估算，端到端音频延迟约 45–55 ms，且暂停/恢复声音不会累积缓冲。
+- **控制消息（WebSocket 文本 JSON）**：`hello` / `status` / `capture_state` / `config` / `audio_config` / `stats` / `pong`（含 `server_time` 用于客户端时钟对齐）/ `notice` / `error`；客户端发送 `input`（`keyboard` / `mouse` / `gamepad` / `focus`）、`ping`、`config`、`keyframe`（按需 IDR）、`release_all` 等。
 - **REST API**（均需 `?key=<配对码>` 或 `X-Luma-Key` 请求头）：
   - `GET /api/connect`、`GET /api/status`
   - `GET/POST /api/games`、`PATCH/DELETE /api/games/{id}`、`POST /api/games/{id}/launch`、`POST /api/games/{id}/stop`
@@ -183,7 +190,7 @@ scripts/
 ## 测试
 
 ```powershell
-# 单元测试（Media Foundation H.264 编码与 fMP4 封装、NV12 转换、视频帧编码链路、图标提取、采集缩放、键码映射、封面裁切等）
+# 单元测试（Media Foundation H.264 编码与 fMP4 封装、NV12 转换、视频帧编码链路、WASAPI PCM 格式转换、图标提取、采集缩放、键码映射、封面裁切等）
 cargo test
 
 # REST + WS + 启动游戏 / 自动切换窗口 E2E（需要先启动一个 headless 主机）
@@ -192,11 +199,13 @@ $env:LUMAPLAY_DRY_RUN_INPUT = "1"
 # 从控制台输出获取配对码，另开终端：
 node scripts/e2e-api.mjs --url http://127.0.0.1:18765 --key <配对码> --data-dir target\e2e-data --fixture-dir target\e2e-fixtures
 
-# 浏览器 E2E（自动启动本机 Edge headless，通过 CDP 注入真实键鼠事件与虚拟手柄；默认验证 WebCodecs 路径）
+# 浏览器 E2E（自动启动本机 Edge headless，通过 CDP 注入真实键鼠事件与虚拟手柄；默认验证 WebCodecs 路径、AudioWorklet 音频初始化与静音开关；当前 15 项）
 node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --shot target\web-stream.png --panel-shot target\web-panel.png
 # 强制 MSE 回退路径回归（在 URL 后附加 &mse=1）
 node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>&mse=1" --shot target\web-stream-mse.png --panel-shot target\web-panel-mse.png
 ```
+
+- 当前测试基线：`cargo test` 13 项单元测试全部通过（含 2 项 PCM 转换）；`scripts/e2e-api.mjs` **43 项**（新增 `status.audio` 与 WS `audio_config` 检查；若主机无音频端点则检查 `audio.available=false`）；`scripts/e2e-browser.mjs` **15 项**（新增音频管线初始化与静音按钮切换，主机有音频输出端点时验证 `contextState=running` 与 48000 Hz）。
 
 - `scripts/e2e-api.mjs` 会用系统自带的 `csc.exe` 编译一个 900×620 的 WinForms 测试窗口（`LumaPlayTestGame.exe`）用于验证启动、运行状态与自动切换采集窗口；若 `csc.exe` 不存在会自动跳过启动相关用例。
 - `scripts/e2e-browser.mjs` 仅依赖 Node 22 原生 WebSocket（无 npm 依赖），使用 Edge（或 `--browser` 指定 Chrome）无头模式；在无桌面会话 / 远程会话中桌面画面可能为黑屏，此时 canvas 与统计仍应正常工作。
@@ -208,11 +217,15 @@ node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>&mse=
 - **Mac 浏览器打不开页面**：确认 Mac 与 Windows 在同一局域网；Windows 防火墙允许 `LumaPlay.exe` 或放行 TCP 端口（默认 8765）。可在管理员 PowerShell 中执行：
   `New-NetFirewallRule -DisplayName "LumaPlay" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow -Profile Private`
 - **画面卡顿 / 帧率低**：先在浏览器「画质」或启动器设置中降低分辨率、帧率或 H.264 画质（码率目标）；优先使用有线网络或 5GHz Wi-Fi。主机端已默认开启 1920px / 60 FPS / H.264 画质 85、TCP_NODELAY 与高优先级采集/编码线程；H.264 使用 1 秒 GOP，断流后会自动从最近关键帧重同步。若画面动态很大导致带宽占满，可降低 H.264 画质档位（40–95 对应约 0.045–0.130 bit/pixel/frame，1080p60 约 1.5–60 Mbps）。
+- **没有声音 / 声音断续**：
+  - 浏览器要求一次用户手势才能播放声音——点击画面或底部「音频」按钮，待状态变为「音频开」；若显示「已静音」再点一下即可恢复（静音状态会记住在浏览器 `localStorage`）。
+  - 确认 Windows 当前默认播放设备是正在使用的那一个（WASAPI 回环捕获的是默认渲染端点的系统混音，包含游戏和桌面所有声音）；启动器日志出现「WASAPI 音频回环已启用」即正常，若显示「无音频」则主机未检测到可用输出设备。
+  - 声音卡顿一般来自 Wi-Fi 抖动：Worklet 会自适应把缓冲从 30 ms 提升到最多 90 ms；频繁断续时优先使用 5 GHz Wi-Fi 或有线网络。主机全程采集的是系统混音，暂不支持按游戏单独静音或调节音量。
 - **某些游戏黑屏或无法输入**：请把游戏设为「无边框窗口」或「窗口化全屏」；独占全屏（Exclusive Fullscreen）模式可能绕过桌面合成导致捕获黑屏。部分以管理员权限运行的游戏需要在管理员权限下运行 LumaPlay 才能注入输入。
 - **手柄没有反应**：确认浏览器检测到手柄（页面底部手柄状态），并检查主机的「手柄后端」；安装 ViGEmBus 可获得原生 XInput 手柄，否则使用键鼠映射。远程桌面 / 虚拟机 / 部分浏览器后台标签页可能暂停 Gamepad API 轮询。
 - **帧率上限**：默认 1920px 宽 / 60 FPS / H.264 画质 85；主机端 GPU shader 完成缩放与 NV12 转换（1080p 回读约 3 MB）、H.264 编码解耦并复用 sample 缓冲、使用 Media Foundation 低延迟 slice 编码与 1 秒 GOP，默认 1080p60 码率目标约 14.25 Mbps。实际帧率还受源窗口合成帧率、画面变化频率、Wi-Fi 带宽与浏览器端 H.264 硬件/软件解码能力限制（可在设置中调整分辨率 / 帧率 / H.264 画质）。
 - **已知限制**：
-  - 仅支持 **Windows 主机**；目前**不支持音频串流**。
+  - 仅支持 **Windows 主机**；音频通过 WASAPI 共享模式回环采集默认播放端点的系统混音（Windows 10 1703+ 事件驱动回环，Windows 11 已验证），不压缩为立体声 16-bit/48 kHz PCM（约 1.55 Mbps）；若主机没有默认播放设备或混音格式不是 float32/PCM16/PCM32，音频会标记为不可用但不影响串流画面与输入。浏览器端需要支持 `AudioWorklet`（Chrome / Edge / Safari 14.1+ / Firefox 76+）且需一次点击解锁自动播放。
   - 硬件 H.264 MFT（NVENC/AMF）：已实测枚举并激活 `NVIDIA H.264 Encoder MFT`，解锁异步属性后可完成类型协商，但在本机 RTX 3060 Laptop 驱动上即使绑定 `IMFDXGIDeviceManager` 并输入 D3D11 NV12 纹理，`ProcessOutput` 仍返回 `0x8000FFFF`；AMD MFT 激活失败。当前版本继续使用 GPU 缩放/转色（D3D11 pixel shader）+ 同步 inbox H.264 Encoder MFT，硬件编码可改为直接调用 NVENC/AMF SDK 的原生 API 实现零拷贝。
   - 仅支持单一运行中游戏与单一采集目标（不支持多手柄 / 多路同时采集）。
   - 无 TLS 加密，仅面向可信局域网使用，请勿把端口暴露到公网。

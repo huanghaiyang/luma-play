@@ -50,6 +50,7 @@ pub fn status_json(state: &AppState) -> Value {
         "target": target_json(state),
         "config": config_json(&cfg),
         "gamepad": gamepad_json(state),
+        "audio": state.audio.status_json(),
         "running": running,
         "server_time": timestamp_ms(),
     })
@@ -74,6 +75,7 @@ pub fn stats_json(state: &AppState) -> Value {
         "clients": state.clients.load(std::sync::atomic::Ordering::Relaxed),
         "capture": value_or_null(state.capture.snapshot_json()),
         "config": config_json(&cfg),
+        "audio": state.audio.status_json(),
         "server_time": timestamp_ms(),
     })
 }

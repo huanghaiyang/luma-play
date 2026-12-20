@@ -41,6 +41,8 @@
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.2 4.2L19 6.8"/></symbol>
     <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.7h.01"/></symbol>
     <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2.5 9a14 14 0 0 1 19 0M5.8 12.5a9.4 9.4 0 0 1 12.4 0M9 15.8a4.6 4.6 0 0 1 6 0"/><circle cx="12" cy="19" r="1" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.7 7.7 0 0 1 0 11"/></symbol>
+    <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="m16 9.5 5 5M21 9.5l-5 5"/></symbol>
   </defs>
 </svg>
 
@@ -246,6 +248,9 @@
           <span class="pad-chip" id="gamepad-chip" title="手柄状态">
             <i></i><svg><use href="#i-gamepad"/></svg><span id="gamepad-label">未检测到手柄</span>
           </span>
+          <button id="btn-audio" class="dock-btn" type="button" title="主机系统声音回传">
+            <svg><use href="#i-volume"/></svg><span id="audio-label">音频</span>
+          </button>
           <button id="btn-settings" class="dock-btn" type="button" title="画质与鼠标灵敏度">
             <svg><use href="#i-sliders"/></svg><span>画质</span>
           </button>

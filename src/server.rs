@@ -384,6 +384,7 @@ enum NextOut {
     Text(String),
     Init(Arc<StreamInit>),
     Frame(Arc<EncodedFrame>),
+    Audio(Arc<Vec<u8>>),
     Resync,
     Kick,
 }
@@ -428,6 +429,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let mut events_rx = state.events.subscribe();
     // Subscribe before registering the client so no init/frame published concurrently is missed.
     let mut stream_rx = state.capture.subscribe_stream();
+    let mut audio_rx = state.audio.subscribe();
     let backlog = state.capture.on_client_connected();
     let mut kick_rx = state.kick_tx.subscribe();
     let (reply_tx, mut reply_rx) = mpsc::channel::<String>(64);
@@ -437,6 +439,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     if sender.send(Message::Text(hello.into())).await.is_err() {
         cleanup_client(&state).await;
         return;
+    }
+    // Late joiners need the current audio format before the first LMA1 packet.
+    if let Some(cfg) = state.audio.config() {
+        if sender.send(Message::Text(cfg.to_json().to_string().into())).await.is_err() {
+            cleanup_client(&state).await;
+            return;
+        }
     }
     let mut last_stream_id: u32 = 0;
     let mut last_seq: u32 = 0;
@@ -495,6 +504,14 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     Err(broadcast::error::RecvError::Lagged(_)) => NextOut::Resync,
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
+                // Audio is small and latency-critical: prioritize it ahead of video frames.
+                r = audio_rx.recv() => match r {
+                    Ok(crate::audio::AudioEvent::Config(cfg)) => NextOut::Text(cfg.to_json().to_string()),
+                    Ok(crate::audio::AudioEvent::Frame(pcm)) => NextOut::Audio(pcm),
+                    // Dropping stale audio is preferable to stalling the connection.
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
                 r = kick_rx.changed() => {
                     if r.is_err() { break; }
                     NextOut::Kick
@@ -505,6 +522,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 NextOut::Text(t) => sender.send(Message::Text(t.into())).await.is_ok(),
                 NextOut::Init(init) => sender.send(init_message(&init)).await.is_ok(),
                 NextOut::Frame(frame) => sender.send(binary_message(&frame)).await.is_ok(),
+                NextOut::Audio(pcm) => {
+                    let mut buf = Vec::with_capacity(4 + pcm.len());
+                    buf.extend_from_slice(b"LMA1");
+                    buf.extend_from_slice(&pcm);
+                    sender.send(Message::Binary(buf.into())).await.is_ok()
+                }
                 NextOut::Resync => {
                     // The client fell behind the broadcast queue: restart from the cached
                     // init segment and the most recent keyframe so MSE can resynchronise.

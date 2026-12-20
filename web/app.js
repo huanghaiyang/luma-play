@@ -13,6 +13,7 @@
     mouseMode: 'lumaplay.mouseMode.v1',
     sensitivity: 'lumaplay.sensitivity.v1',
     lastKey: 'lumaplay.lastKey.v1',
+    audioMuted: 'lumaplay.audioMuted.v1',
   };
   const PRESETS = {
     smooth: { fps: 60, max_width: 1280, quality: 72 },
@@ -22,6 +23,153 @@
   const WIDTH_OPTIONS = [0, 960, 1280, 1600, 1920, 2560, 3840];
   const MAGIC_INIT = 0x31494d4c; // "LMI1" little-endian: stream init segment
   const MAGIC_FRAME = 0x31464d4c; // "LMF1" little-endian: one fMP4 moof+mdat fragment
+  const MAGIC_AUDIO = 0x31414d4c; // "LMA1" little-endian: raw interleaved stereo i16le PCM
+  const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
+  // AudioWorklet PCM player: adaptive jitter buffer for raw host PCM chunks.
+  // - Waits until targetMs (default 30 ms) is buffered before starting, so the first
+  //   audible sample never begins on a half-full queue.
+  // - Caps backlog at target + pad (20 ms) by dropping oldest chunks, keeping
+  //   capture-to-speaker latency bounded instead of growing after tab stalls.
+  // - A starvation grows the target by 10 ms (up to 90 ms) to absorb Wi-Fi jitter;
+  //   after 15 s of clean playback it decays 5 ms at a time back toward 30 ms.
+  const AUDIO_TARGET_MS = 30;
+  const AUDIO_PAD_MS = 20;
+  const AUDIO_MIN_TARGET_MS = 25;
+  const AUDIO_MAX_TARGET_MS = 90;
+  const AUDIO_WORKLET_SRC = `
+class LumaPcmPlayer extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.channels = 2;
+    this.chunks = [];
+    this.offset = 0;
+    this.bufferedFrames = 0;
+    this.sampleRate = 48000;
+    this.targetFrames = 1440;
+    this.padFrames = 960;
+    this.minTargetFrames = 1200;
+    this.maxTargetFrames = 4320;
+    this.maxFrames = 2400;
+    this.started = false;
+    this.starvedAt = 0;
+    this.pendingUnderrun = false;
+    this.underruns = 0;
+    this.droppedFrames = 0;
+    this.samplesPlayed = 0;
+    this.reportFrames = 0;
+    this.stableFrames = 0;
+    this.port.onmessage = (e) => {
+      const d = e.data;
+      if (!d) return;
+      if (d.type === 'config') {
+        this.channels = d.channels || 2;
+        this.sampleRate = d.sampleRate || 48000;
+        const perMs = this.sampleRate / 1000;
+        this.targetFrames = Math.round((d.targetMs || 30) * perMs);
+        this.padFrames = Math.round((d.padMs || 20) * perMs);
+        this.minTargetFrames = Math.round((d.minTargetMs || 25) * perMs);
+        this.maxTargetFrames = Math.round((d.maxTargetMs || 90) * perMs);
+        this.maxFrames = this.targetFrames + this.padFrames;
+      } else if (d.type === 'pcm') {
+        const samples = d.samples;
+        if (samples && samples.length) {
+          const ch = this.channels || 2;
+          if (this.pendingUnderrun) {
+            // A packet arriving soon after starvation means the stream was active and
+            // late (jitter): count it and widen the target by 10 ms. If it arrives
+            // after a long gap it was just silence, so keep the current target.
+            this.pendingUnderrun = false;
+            if (currentTime - this.starvedAt <= 0.12) {
+              this.underruns++;
+              this.targetFrames = Math.min(this.maxTargetFrames, this.targetFrames + Math.round(this.sampleRate * 0.01));
+              this.maxFrames = this.targetFrames + this.padFrames;
+            }
+          }
+          this.chunks.push(samples);
+          this.bufferedFrames += samples.length / ch;
+          // Trim oldest audio only when buffered beyond target + pad.
+          while (this.bufferedFrames > this.maxFrames && this.chunks.length > 1) {
+            const old = this.chunks.shift();
+            const oldFrames = old.length / ch;
+            this.bufferedFrames -= oldFrames;
+            this.droppedFrames += oldFrames;
+          }
+        }
+      } else if (d.type === 'clear') {
+        this.chunks.length = 0;
+        this.offset = 0;
+        this.bufferedFrames = 0;
+        this.started = false;
+        this.starvedAt = 0;
+        this.pendingUnderrun = false;
+        this.stableFrames = 0;
+      }
+    };
+  }
+  process(inputs, outputs) {
+    const out = outputs[0];
+    const ch = this.channels || 2;
+    const frames = out[0].length;
+    const outCh = out.length;
+    if (!this.started && this.bufferedFrames >= this.targetFrames) this.started = true;
+    if (!this.started) {
+      for (let c = 0; c < outCh; c++) out[c].fill(0);
+    } else {
+      let written = 0;
+      while (written < frames) {
+        if (!this.chunks.length) break;
+        const cur = this.chunks[0];
+        const total = cur.length / ch;
+        const avail = total - this.offset;
+        const take = Math.min(avail, frames - written);
+        for (let i = 0; i < take; i++) {
+          const base = (this.offset + i) * ch;
+          const l = cur[base] || 0;
+          const r = ch > 1 ? (cur[base + 1] || 0) : l;
+          for (let c = 0; c < outCh; c++) out[c][written + i] = c === 0 ? l : (c === 1 ? r : 0);
+        }
+        written += take;
+        this.offset += take;
+        this.bufferedFrames = Math.max(0, this.bufferedFrames - take);
+        if (this.offset >= total) { this.chunks.shift(); this.offset = 0; }
+      }
+      if (written < frames) {
+        // Starvation mid-quantum: pause until enough audio is buffered again.
+        this.started = false;
+        this.starvedAt = currentTime;
+        this.pendingUnderrun = true;
+        this.stableFrames = 0;
+        for (let c = 0; c < outCh; c++) out[c].fill(0, written);
+      } else {
+        this.stableFrames += frames;
+        if (this.stableFrames >= this.sampleRate * 15) {
+          this.stableFrames = 0;
+          if (this.targetFrames > this.minTargetFrames) {
+            this.targetFrames = Math.max(this.minTargetFrames, this.targetFrames - Math.round(this.sampleRate * 0.005));
+            this.maxFrames = this.targetFrames + this.padFrames;
+          }
+        }
+      }
+    }
+    this.samplesPlayed += frames;
+    this.reportFrames += frames;
+    if (this.reportFrames >= 4800) {
+      this.reportFrames = 0;
+      this.port.postMessage({
+        type: 'stats',
+        bufferedFrames: this.bufferedFrames,
+        targetFrames: this.targetFrames,
+        started: this.started,
+        underruns: this.underruns,
+        droppedFrames: this.droppedFrames,
+        playedFrames: this.samplesPlayed,
+      });
+    }
+    return true;
+  }
+}
+registerProcessor('luma-pcm-player', LumaPcmPlayer);
+`;
   const webCodecsSupported = typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
   const forceMseDecode = (() => {
     try {
@@ -127,6 +275,24 @@
     },
     pad: { connected: false, id: '', axes: [0, 0, 0, 0], buttons: new Array(17).fill(0), triggers: [0, 0] },
     padLastSent: 0,
+    audio: {
+      muted: false,
+      available: false,
+      sampleRate: 0,
+      channels: 2,
+      ctx: null,
+      node: null,
+      frames: 0,
+      packets: 0,
+      bytes: 0,
+      initFailed: false,
+      bufferMs: 0,
+      targetMs: AUDIO_TARGET_MS,
+      started: false,
+      underruns: 0,
+      droppedFrames: 0,
+      playedFrames: 0,
+    },
   };
 
   const perf = {
@@ -157,6 +323,7 @@
   let pingTimer = 0;
   let statsTimer = 0;
   let lockHintShown = false;
+  let audioGeneration = 0;
 
   // DOM cache
   const els = {};
@@ -168,7 +335,7 @@
       'overlay-play', 'overlay-mini', 'overlay-target', 'overlay-mode', 'hud-top', 'conn-pill', 'conn-label',
       'target-chip', 'target-name', 'running-chip', 'running-name', 'stat-latency', 'stat-fps',
       'stat-bitrate', 'stat-res', 'btn-fullscreen', 'btn-disconnect', 'dock-wrap', 'btn-control',
-      'control-label', 'mouse-mode', 'gamepad-chip', 'gamepad-label', 'btn-settings', 'btn-help',
+      'control-label', 'mouse-mode', 'gamepad-chip', 'gamepad-label', 'btn-audio', 'audio-label', 'btn-settings', 'btn-help',
       'panel-settings', 'panel-help', 'help-pad-status', 'help-pad-title', 'help-pad-sub', 'help-backend',
       'help-backend-label', 'help-backend-reason', 'mapping-grid', 'mapping-note', 'reconnect-overlay',
       'reconnect-sub', 'toast', 'connect-form', 'code-input', 'connect-btn', 'connect-error',
@@ -188,6 +355,7 @@
     els.closePanelButtons = Array.from(document.querySelectorAll('[data-close-panel]'));
     els.btnFullscreenUse = els.btnFullscreen.querySelector('use');
     els.statusIconUse = els.statusIcon.querySelector('use');
+    els.btnAudioUse = els.btnAudio ? els.btnAudio.querySelector('use') : null;
   }
 
   // ------------------------------------------------------------
@@ -328,6 +496,7 @@
     state.streamReady = false;
     state.mediaError = '';
     document.body.classList.remove('has-frame', 'pointer-locked', 'control-active');
+    closeAudio();
     stopMediaSession();
     clearCanvas();
     resetPerf();
@@ -358,6 +527,7 @@
     releaseInputLocal();
     releasePointerLock();
     clearPendingFrames();
+    closeAudio();
 
     const kicked = ev && ev.code === 4001;
     if (state.fatalClose || kicked) {
@@ -378,6 +548,7 @@
     releasePointerLock();
     exitFullscreenSafe();
     clearPendingFrames();
+    closeAudio();
     resetInputLocal();
     closePanels(true);
     state.connected = false;
@@ -473,6 +644,9 @@
         break;
       case 'config':
         onServerConfig(msg.config);
+        break;
+      case 'audio_config':
+        setupAudio(msg);
         break;
       case 'stats':
         if (msg.capture) applyCapture(msg.capture);
@@ -843,9 +1017,15 @@
   }
 
   function parseBinaryMessage(buf) {
-    if (!(buf instanceof ArrayBuffer) || buf.byteLength < 16) return;
+    if (!(buf instanceof ArrayBuffer) || buf.byteLength < 4) return;
     const dv = new DataView(buf);
     const magic = dv.getUint32(0, true);
+    if (magic === MAGIC_AUDIO) {
+      const count = (buf.byteLength - 4) >> 1;
+      if (count > 0) handleAudioFrame(new Int16Array(buf, 4, count));
+      return;
+    }
+    if (buf.byteLength < 16) return;
     if (magic === MAGIC_INIT) {
       if (buf.byteLength <= 16) return;
       const streamId = dv.getUint32(4, true);
@@ -1184,6 +1364,213 @@
   }
 
   // ------------------------------------------------------------
+  // Audio playback (WebAudio AudioWorklet, raw PCM from host WASAPI loopback)
+  // ------------------------------------------------------------
+  function syncAudioUi() {
+    if (!els.btnAudio) return;
+    const a = state.audio;
+    const running = !!(a.ctx && a.ctx.state === 'running');
+    const on = a.available && !a.muted;
+    els.btnAudio.classList.toggle('on', on && running);
+    els.btnAudio.classList.toggle('muted', !!a.muted || !a.available);
+    if (els.audioLabel) {
+      let text = '音频';
+      if (!a.available) text = a.initFailed ? '音频不可用' : '无音频';
+      else if (a.muted) text = '已静音';
+      else if (running) text = '音频开';
+      else text = '点按启用音频';
+      els.audioLabel.textContent = text;
+    }
+    let title;
+    if (!a.available) {
+      title = a.initFailed ? '当前浏览器不支持音频播放（AudioWorklet 不可用）' : '主机未检测到可用的音频输出设备';
+    } else if (a.muted) {
+      title = '点击开启主机系统声音';
+    } else if (running) {
+      title = `点击静音 · 主机系统声音 ${a.sampleRate || 48000} Hz PCM 直传`;
+    } else {
+      title = '浏览器需要一次点击才能播放声音，点击画面或此按钮启用';
+    }
+    els.btnAudio.title = title;
+    if (els.btnAudioUse) els.btnAudioUse.setAttribute('href', a.muted || !a.available ? '#i-volume-off' : '#i-volume');
+  }
+
+  function resumeAudio() {
+    const a = state.audio;
+    if (a.ctx && a.ctx.state === 'suspended') {
+      try {
+        const p = a.ctx.resume();
+        if (p && typeof p.then === 'function') p.then(syncAudioUi).catch(() => {});
+      } catch (_) { /* ignore */ }
+    }
+  }
+
+  function closeAudio() {
+    audioGeneration++;
+    const a = state.audio;
+    const node = a.node;
+    const ctx = a.ctx;
+    a.node = null;
+    a.ctx = null;
+    a.available = false;
+    a.sampleRate = 0;
+    a.initFailed = false;
+    a.frames = 0;
+    a.packets = 0;
+    a.bytes = 0;
+    a.bufferMs = 0;
+    a.started = false;
+    a.underruns = 0;
+    a.droppedFrames = 0;
+    a.playedFrames = 0;
+    if (node) {
+      try { node.port.postMessage({ type: 'clear' }); } catch (_) { /* ignore */ }
+      try { node.port.onmessage = null; node.disconnect(); } catch (_) { /* ignore */ }
+    }
+    if (ctx) {
+      try {
+        const p = ctx.close();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (_) { /* ignore */ }
+    }
+    syncAudioUi();
+  }
+
+  async function setupAudio(cfg) {
+    if (!cfg || !state.connected) return;
+    const sampleRate = Number(cfg.sample_rate) || 48000;
+    const channels = Number(cfg.channels) || 2;
+    const a = state.audio;
+    if (a.ctx && a.node && a.sampleRate === sampleRate) {
+      a.available = true;
+      a.initFailed = false;
+      syncAudioUi();
+      return;
+    }
+    const AudioCtor = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtor || !window.AudioWorkletNode) {
+      a.available = false;
+      a.initFailed = true;
+      syncAudioUi();
+      return;
+    }
+    const gen = ++audioGeneration;
+    if (a.node) { try { a.node.disconnect(); } catch (_) { /* ignore */ } a.node = null; }
+    if (a.ctx) { try { a.ctx.close(); } catch (_) { /* ignore */ } a.ctx = null; }
+    let ctx = null;
+    try {
+      try {
+        ctx = new AudioCtor({ sampleRate, latencyHint: 'interactive' });
+      } catch (_) {
+        ctx = new AudioCtor({ latencyHint: 'interactive' });
+      }
+      const blob = new Blob([AUDIO_WORKLET_SRC], { type: 'application/javascript' });
+      const url = URL.createObjectURL(blob);
+      try {
+        await ctx.audioWorklet.addModule(url);
+      } finally {
+        try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
+      }
+      if (gen !== audioGeneration || !state.connected) {
+        try { const p = ctx.close(); if (p && p.catch) p.catch(() => {}); } catch (_) { /* ignore */ }
+        return;
+      }
+      const node = new AudioWorkletNode(ctx, 'luma-pcm-player', {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+      });
+      node.port.postMessage({
+        type: 'config',
+        channels: 2,
+        sampleRate: ctx.sampleRate,
+        targetMs: AUDIO_TARGET_MS,
+        padMs: AUDIO_PAD_MS,
+        minTargetMs: AUDIO_MIN_TARGET_MS,
+        maxTargetMs: AUDIO_MAX_TARGET_MS,
+      });
+      node.connect(ctx.destination);
+      node.port.onmessage = (ev) => {
+        const d = ev.data;
+        if (!d || d.type !== 'stats' || state.audio.node !== node) return;
+        const rate = state.audio.sampleRate || 48000;
+        state.audio.bufferMs = +((d.bufferedFrames || 0) / rate * 1000).toFixed(1);
+        state.audio.targetMs = +(((d.targetFrames || 0) / rate) * 1000).toFixed(1);
+        state.audio.started = !!d.started;
+        state.audio.underruns = d.underruns || 0;
+        state.audio.droppedFrames = d.droppedFrames || 0;
+        state.audio.playedFrames = d.playedFrames || 0;
+      };
+      a.ctx = ctx;
+      a.node = node;
+      a.sampleRate = sampleRate;
+      a.channels = channels;
+      a.available = true;
+      a.initFailed = false;
+      a.frames = 0;
+      a.packets = 0;
+      a.bytes = 0;
+      a.bufferMs = 0;
+      a.started = false;
+      a.underruns = 0;
+      a.droppedFrames = 0;
+      a.playedFrames = 0;
+      ctx.onstatechange = () => {
+        if (state.audio.ctx !== ctx) return;
+        // Suspended contexts drop incoming packets; flush the queue so resume starts clean.
+        if (ctx.state !== 'running') { try { node.port.postMessage({ type: 'clear' }); } catch (_) { /* ignore */ } }
+        syncAudioUi();
+      };
+      if (ctx.state === 'suspended') {
+        try { const p = ctx.resume(); if (p && typeof p.then === 'function') p.catch(() => {}); } catch (_) { /* ignore */ }
+      }
+      syncAudioUi();
+    } catch (e) {
+      if (ctx) { try { const p = ctx.close(); if (p && p.catch) p.catch(() => {}); } catch (_) { /* ignore */ } }
+      if (gen === audioGeneration) {
+        a.available = false;
+        a.initFailed = true;
+        syncAudioUi();
+      }
+      console.warn('[LumaPlay] 音频初始化失败:', e && e.message ? e.message : e);
+    }
+  }
+
+  function handleAudioFrame(samples) {
+    const a = state.audio;
+    a.packets++;
+    a.bytes += samples.length * 2;
+    a.frames += samples.length / 2;
+    if (!a.ctx || !a.node || a.muted) return;
+    if (a.ctx.state !== 'running') return;
+    const n = samples.length;
+    const floats = new Float32Array(n);
+    if (IS_LITTLE_ENDIAN) {
+      for (let i = 0; i < n; i++) floats[i] = samples[i] / 32768;
+    } else {
+      const dv = new DataView(samples.buffer, samples.byteOffset, samples.byteLength);
+      for (let i = 0; i < n; i++) floats[i] = dv.getInt16(i * 2, true) / 32768;
+    }
+    try {
+      a.node.port.postMessage({ type: 'pcm', samples: floats }, [floats.buffer]);
+    } catch (_) { /* ignore */ }
+  }
+
+  function toggleAudioMute() {
+    const a = state.audio;
+    if (!a.ctx) {
+      toast(a.initFailed ? '当前浏览器不支持低延迟音频播放。' : '主机未提供音频流（未检测到音频输出设备）。', 2200);
+      return;
+    }
+    a.muted = !a.muted;
+    try { localStorage.setItem(STORAGE.audioMuted, a.muted ? '1' : '0'); } catch (_) { /* ignore */ }
+    if (a.node) { try { a.node.port.postMessage({ type: 'clear' }); } catch (_) { /* ignore */ } }
+    if (!a.muted) resumeAudio();
+    syncAudioUi();
+    toast(a.muted ? '音频已静音' : '音频已开启', 1400);
+  }
+
+  // ------------------------------------------------------------
   // Input: keyboard / mouse / pointer lock
   // ------------------------------------------------------------
   function resetInputLocal() {
@@ -1290,6 +1677,7 @@
 
   function activateControl(useFullscreen) {
     if (state.screen !== 'stream' || !state.connected || state.reconnecting || !state.streamReady) return;
+    resumeAudio();
     if (state.capture.state !== 'running') return;
     closePanels(true);
     if (state.mouseMode === 'locked') {
@@ -1819,6 +2207,7 @@
     updateStatusOverlay();
     updateBackendUi();
     updateStatsUi();
+    syncAudioUi();
     syncPanelButtons();
   }
 
@@ -1865,6 +2254,7 @@
     els.btnDisconnect.addEventListener('click', disconnectManual);
     els.btnFullscreen.addEventListener('click', toggleFullscreen);
     els.btnControl.addEventListener('click', toggleControl);
+    if (els.btnAudio) els.btnAudio.addEventListener('click', toggleAudioMute);
     els.overlayPlay.addEventListener('click', () => activateControl(true));
     els.overlayMini.addEventListener('click', () => activateControl(false));
     els.modeButtons.forEach((b) => b.addEventListener('click', () => setMouseMode(b.dataset.mode)));
@@ -1909,6 +2299,10 @@
         scheduleMediaResync(media, `video error ${err ? `${err.code}:${err.message || ''}` : ''}`);
       });
     }
+
+    // Browsers require a user gesture before an AudioContext may start; resume on any
+    // pointer press (capture phase so it fires even when overlays are clicked).
+    window.addEventListener('pointerdown', () => { if (state.screen === 'stream') resumeAudio(); }, { capture: true, passive: true });
 
     // Keyboard
     window.addEventListener('keydown', onKeyDown, true);
@@ -1971,6 +2365,7 @@
 
     const savedMode = localStorage.getItem(STORAGE.mouseMode);
     state.mouseMode = savedMode === 'desktop' ? 'desktop' : 'locked';
+    state.audio.muted = localStorage.getItem(STORAGE.audioMuted) === '1';
     state.sensitivity = loadSensitivity();
     els.setSens.value = String(state.sensitivity);
     els.valSens.textContent = `${state.sensitivity.toFixed(2)}×`;
@@ -2014,6 +2409,22 @@
         encodeMs: Number(state.capture.encode_ms) || 0,
         readbackMs: Number(state.capture.readback_ms) || 0,
         frames: perf.totalFrames,
+        audio: {
+          available: state.audio.available,
+          muted: state.audio.muted,
+          contextState: state.audio.ctx ? state.audio.ctx.state : 'none',
+          sampleRate: state.audio.sampleRate || 0,
+          packets: state.audio.packets,
+          frames: state.audio.frames,
+          bytes: state.audio.bytes,
+          bufferMs: state.audio.bufferMs,
+          targetMs: state.audio.targetMs,
+          started: state.audio.started,
+          underruns: state.audio.underruns,
+          droppedFrames: state.audio.droppedFrames,
+          playedFrames: state.audio.playedFrames,
+          initFailed: state.audio.initFailed,
+        },
       };
     };
   }

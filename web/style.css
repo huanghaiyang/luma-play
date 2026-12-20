@@ -492,6 +492,8 @@ body.is-fullscreen .stream-frame { border-radius: 0; box-shadow: none; }
 }
 .dock-btn svg { width: 16px; height: 16px; }
 .dock-btn:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
+.dock-btn.on { background: rgba(62, 230, 168, 0.11); color: #a9f6db; }
+.dock-btn.muted { opacity: 0.62; }
 .dock-btn.active { background: rgba(124, 92, 255, 0.2); border-color: rgba(124, 92, 255, 0.35); color: #efeaff; }
 .dock-btn.accent {
   background: linear-gradient(135deg, rgba(124, 92, 255, 0.95), rgba(79, 104, 246, 0.95));

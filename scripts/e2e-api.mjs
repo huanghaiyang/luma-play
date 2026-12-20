@@ -123,6 +123,7 @@ async function main() {
 
   const status0 = (await api('GET', '/api/status')).json;
   check('status includes input_metrics', status0?.input_metrics && typeof status0.input_metrics.keys_injected === 'number', JSON.stringify(status0?.input_metrics));
+  check('status includes audio info', !!status0?.audio && typeof status0.audio.available === 'boolean' && status0.audio.format === 's16le', JSON.stringify(status0?.audio));
   let captureReady = status0;
   try {
     captureReady = await waitUntil(async () => {
@@ -140,15 +141,20 @@ async function main() {
     const ws = new WebSocket(wsurl);
     ws.binaryType = 'arraybuffer';
     const seen = new Set();
-    let hello = null, init = null, frame = null, pong = null, closeInfo = null;
+    let hello = null, init = null, frame = null, pong = null, closeInfo = null, audioCfg = null, audioPackets = 0;
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
         const m = JSON.parse(ev.data);
         seen.add(m.type);
         if (m.type === 'hello') hello = m;
         if (m.type === 'pong') pong = m;
+        if (m.type === 'audio_config') audioCfg = m;
       } else {
         const buf = Buffer.from(ev.data);
+        if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'LMA1') {
+          audioPackets++;
+          return;
+        }
         if (buf.length < 16) return;
         const magic = buf.subarray(0, 4).toString('ascii');
         if (magic === 'LMI1' && !init) {
@@ -191,6 +197,11 @@ async function main() {
     check('WS sends LMI1 H.264 init segment', !!init && init.w === 1920 && init.h === 1080 && init.fps >= 15 && init.bitrateKbps > 0 && init.hasFtyp && init.hasMoov && init.hasAvcC && init.total === 16 + init.payloadBytes, JSON.stringify(init));
     check('WS sends LMF1 H.264 keyframe fragment', !!frame && frame.streamId === (init && init.streamId) && frame.seq >= 1 && frame.keyframe && frame.hasMoof && frame.hasMdat && frame.total === 24 + frame.payloadBytes, JSON.stringify(frame));
     check('WS answers ping with pong', !!pong, JSON.stringify(pong));
+    if (hello?.audio?.available) {
+      check('WS sends audio_config before LMA1 PCM', !!audioCfg && audioCfg.sample_rate > 8000 && audioCfg.channels === 2 && audioCfg.format === 's16le', JSON.stringify(audioCfg));
+    } else {
+      check('WS audio marked unavailable without endpoint', hello?.audio && hello.audio.available === false, JSON.stringify(hello?.audio));
+    }
 
     // Kick all clients: expect notice + close 4001.
     const kick = await api('POST', '/api/clients/disconnect');

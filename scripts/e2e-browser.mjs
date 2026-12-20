@@ -219,6 +219,31 @@ async function main() {
   check('HUD shows target and connected', !!ui.target && ui.target !== '—' && !!ui.conn, `target=${ui.target} conn=${ui.conn}`);
   check('fake gamepad detected in browser UI', /手柄|Xbox|Fake/i.test(ui.gamepad || '') && !/未检测到/.test(ui.gamepad || ''), ui.gamepad);
 
+  // Audio pipeline: when the host reports a WASAPI loopback endpoint, the browser must
+  // initialize the AudioWorklet player and show the audio control in the dock.
+  await sleep(350);
+  const audioUi = await evaluate(`(() => {
+    const m = window.__lumaMetrics ? window.__lumaMetrics() : null;
+    return {
+      audio: m ? m.audio : null,
+      label: document.querySelector('#audio-label')?.textContent?.trim() || '',
+      dockVisible: !!document.querySelector('#btn-audio') && document.querySelector('#btn-audio').getBoundingClientRect().width > 0,
+    };
+  })()`);
+  console.log('audio state:', JSON.stringify(audioUi));
+  if (audioUi.audio && audioUi.audio.available) {
+    check('audio pipeline initialized (AudioWorklet)', audioUi.dockVisible && audioUi.audio.contextState === 'running' && audioUi.audio.sampleRate > 0 && !audioUi.audio.initFailed, `${audioUi.label} ${audioUi.audio.sampleRate}Hz ${audioUi.audio.contextState}`);
+    await clickSelector('#btn-audio');
+    await sleep(160);
+    const muted = await evaluate(`({ label: document.querySelector('#audio-label')?.textContent?.trim(), muted: window.__lumaMetrics().audio.muted })`);
+    await clickSelector('#btn-audio');
+    await sleep(160);
+    const unmuted = await evaluate(`({ label: document.querySelector('#audio-label')?.textContent?.trim(), muted: window.__lumaMetrics().audio.muted })`);
+    check('audio mute button toggles', muted.muted === true && unmuted.muted === false && /静音/.test(muted.label) && !/静音/.test(unmuted.label), `${muted.label} → ${unmuted.label}`);
+  } else {
+    check('audio control shown when host audio unavailable', audioUi.dockVisible && !audioUi.audio.initFailed && /无音频|音频不可用/.test(audioUi.label), audioUi.label);
+  }
+
   await captureShot(shotPath);
   console.log('saved screenshot:', shotPath);
 
