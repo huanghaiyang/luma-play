@@ -144,6 +144,7 @@ pub struct LauncherApp {
     windows: Vec<WindowInfo>,
     windows_refreshed: Instant,
     textures: HashMap<String, Option<TextureHandle>>,
+    logo: Option<TextureHandle>,
     qr: Option<(String, TextureHandle)>,
     toast: Option<Toast>,
     last_running_id: Option<String>,
@@ -185,6 +186,7 @@ impl LauncherApp {
             windows: winutil::list_windows(),
             windows_refreshed: Instant::now() - Duration::from_secs(10),
             textures: HashMap::new(),
+            logo: load_logo_texture(&cc.egui_ctx),
             qr: None,
             toast: None,
             last_running_id: None,
@@ -544,7 +546,16 @@ impl LauncherApp {
     fn sidebar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(egui::vec2(38.0, 38.0), Sense::hover());
-            draw_logo(ui.painter(), rect);
+            if let Some(logo) = &self.logo {
+                ui.painter().image(
+                    logo.id(),
+                    rect,
+                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                draw_logo(ui.painter(), rect);
+            }
             ui.add_space(2.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
@@ -742,10 +753,19 @@ impl LauncherApp {
                 ui.vertical_centered(|ui| {
                     ui.add_space(18.0);
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(84.0, 84.0), Sense::hover());
-                    let p = ui.painter();
-                    p.rect_filled(rect, rounded(24), rgba(124, 92, 255, 28));
-                    p.rect_stroke(rect, rounded(24), Stroke::new(1.0, rgba(164, 140, 255, 110)), StrokeKind::Inside);
-                    draw_play_triangle(p, rect.center(), 30.0, C_ACCENT_LIGHT);
+                    if let Some(logo) = &self.logo {
+                        ui.painter().image(
+                            logo.id(),
+                            rect,
+                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        let p = ui.painter();
+                        p.rect_filled(rect, rounded(24), rgba(124, 92, 255, 28));
+                        p.rect_stroke(rect, rounded(24), Stroke::new(1.0, rgba(164, 140, 255, 110)), StrokeKind::Inside);
+                        draw_play_triangle(p, rect.center(), 30.0, C_ACCENT_LIGHT);
+                    }
                     ui.add_space(16.0);
                     ui.label(RichText::new("游戏库还是空的").size(22.0).strong().color(C_TEXT));
                     ui.add_space(4.0);
@@ -2082,55 +2102,28 @@ pub fn run(state: Arc<AppState>, port: u16) -> Result<(), String> {
     .map_err(|e| format!("{e}"))
 }
 
-/// Render a small 64×64 app icon in code (rounded purple tile with a play glyph).
-fn load_app_icon() -> Option<egui::IconData> {
-    let size = 64usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    let radius = 15.0f32;
-    let tri = [(24.0f32, 17.0f32), (24.0, 47.0), (48.0, 32.0)];
-    for y in 0..size {
-        for x in 0..size {
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-            // rounded-rect signed distance
-            let qx = (fx - 32.0).abs() - (32.0 - radius);
-            let qy = (fy - 32.0).abs() - (32.0 - radius);
-            let dist = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius;
-            if dist > 0.75 {
-                continue;
-            }
-            let edge = (0.75 - dist).clamp(0.0, 1.0);
-            let t = ((fx + fy) / 128.0).clamp(0.0, 1.0);
-            let mut r = 18.0 + (14.0 * t);
-            let mut g = 14.0 + (9.0 * t);
-            let mut b = 48.0 + (60.0 * t);
-            if point_in_triangle(fx, fy, &tri) {
-                r = 172.0;
-                g = 160.0;
-                b = 255.0;
-            }
-            let idx = (y * size + x) * 4;
-            rgba[idx] = r as u8;
-            rgba[idx + 1] = g as u8;
-            rgba[idx + 2] = b as u8;
-            rgba[idx + 3] = (edge * 255.0) as u8;
-        }
-    }
-    Some(egui::IconData {
-        rgba,
-        width: size as u32,
-        height: size as u32,
-    })
+/// Embedded 256×256 app icon shared by the taskbar / window icon and sidebar brand mark.
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
+
+fn decode_app_icon() -> Option<image::RgbaImage> {
+    Some(image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8())
 }
 
-fn point_in_triangle(px: f32, py: f32, t: &[(f32, f32); 3]) -> bool {
-    let sign = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| (a.0 - c.0) * (b.1 - c.1) - (b.0 - c.0) * (a.1 - c.1);
-    let d1 = sign((px, py), t[0], t[1]);
-    let d2 = sign((px, py), t[1], t[2]);
-    let d3 = sign((px, py), t[2], t[0]);
-    let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
-    let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
-    !(has_neg && has_pos)
+fn load_logo_texture(ctx: &egui::Context) -> Option<TextureHandle> {
+    let img = decode_app_icon()?;
+    let (width, height) = img.dimensions();
+    let image = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], img.as_raw());
+    Some(ctx.load_texture("luma-logo", image, TextureOptions::LINEAR))
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let img = decode_app_icon()?;
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }
 
 // ============================================================================
