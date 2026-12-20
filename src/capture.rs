@@ -16,6 +16,7 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
+use crate::gpu_convert::GpuNv12Converter;
 use crate::h264::{self, H264Encoder};
 use crate::models::{CaptureTarget, EncoderConfig};
 use crate::winutil::{self, TargetGeometry};
@@ -91,6 +92,9 @@ pub struct CaptureSnapshot {
     pub readback_ms: f32,
     pub frame_seq: u64,
     pub bitrate_kbps: u32,
+    pub encoder: String,
+    /// "gpu" when the D3D11 shader performs scaling + NV12 conversion, "cpu" otherwise.
+    pub convert_path: String,
 }
 
 impl Default for CaptureSnapshot {
@@ -107,6 +111,8 @@ impl Default for CaptureSnapshot {
             readback_ms: 0.0,
             frame_seq: 0,
             bitrate_kbps: 0,
+            encoder: String::new(),
+            convert_path: String::new(),
         }
     }
 }
@@ -126,6 +132,8 @@ impl CaptureSnapshot {
             "frame_seq": self.frame_seq,
             "codec": "h264",
             "bitrate_kbps": self.bitrate_kbps,
+            "encoder": self.encoder,
+            "convert": self.convert_path,
             "fps_limit": cfg.fps,
             "max_width": cfg.max_width,
             "quality": cfg.quality,
@@ -357,6 +365,7 @@ struct EncodedChunk {
     width: u16,
     height: u16,
     bitrate: u32,
+    encoder_name: String,
 }
 
 /// Scaling + NV12 conversion + H.264 encoding. Owned exclusively by the encode worker thread.
@@ -410,32 +419,26 @@ impl VideoFrameEncoder {
         self.init_published = false;
     }
 
-    fn encode(
+    fn ensure_encoder(
         &mut self,
-        src: &[u8],
-        sw: u32,
-        sh: u32,
-        cfg: &EncoderConfig,
+        dw: u32,
+        dh: u32,
+        fps: u32,
+        bitrate: u32,
         next_stream_id: &AtomicU32,
         force_reset: bool,
-    ) -> Result<EncodedChunk, String> {
-        let (dw, dh) = output_dimensions(sw, sh, cfg.max_width);
-        if dw == 0 || dh == 0 || dw > u16::MAX as u32 || dh > u16::MAX as u32 {
-            return Err(format!("不支持的画面尺寸 {}×{}", sw, sh));
-        }
-        let fps = cfg.fps.clamp(15, 60);
-        let bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
+    ) -> Result<(), String> {
         let key = EncoderKey { dw, dh, fps, bitrate };
-
         if force_reset || self.key != Some(key) || self.h264.is_none() {
             self.reset();
             let sid = next_stream_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
             let enc = H264Encoder::new(dw, dh, fps, bitrate)?;
             tracing::info!(
-                "H.264 encoder ready: stream={sid} {}x{}@{fps} {} kbps codec={:?}",
+                "H.264 encoder ready: stream={sid} {}x{}@{fps} {} kbps encoder=\"{}\" codec={:?}",
                 dw,
                 dh,
                 bitrate / 1000,
+                enc.encoder_name(),
                 enc.codec_string()
             );
             self.h264 = Some(enc);
@@ -445,37 +448,20 @@ impl VideoFrameEncoder {
             self.next_decode_ticks = 0;
             self.init_published = false;
         }
+        Ok(())
+    }
 
-        let scaled = dw != sw || dh != sh;
-        let (pixels, bpp) = if scaled {
-            let (sw_u, sh_u, dw_u, dh_u) = (sw as usize, sh as usize, dw as usize, dh as usize);
-            let needs_plan = !matches!(
-                &self.plan,
-                Some(p) if p.sw == sw_u && p.sh == sh_u && p.dw == dw_u && p.dh == dh_u
-            );
-            if needs_plan {
-                self.plan = Some(ResizePlan::new(sw_u, sh_u, dw_u, dh_u));
-            }
-            let plan = self.plan.as_ref().expect("resize plan initialized");
-            resize_rgb(self.pool.as_ref(), src, plan, &mut self.resized, self.threads);
-            (&self.resized[..], 3usize)
-        } else {
-            (src, 4usize)
-        };
-        let nv12_len = (dw * dh * 3 / 2) as usize;
-        if self.nv12.len() != nv12_len {
-            self.nv12.resize(nv12_len, 128);
-        }
-        h264::convert_to_nv12(
-            self.pool.as_ref(),
-            pixels,
-            bpp,
-            dw as usize,
-            dh as usize,
-            &mut self.nv12,
-        );
-
-        let res = self.h264.as_mut().expect("encoder exists").encode(&self.nv12);
+    /// Feed a prepared, tightly packed NV12 frame to the encoder and wrap the access
+    /// units into self-contained fMP4 fragments.
+    fn encode_prepared(
+        &mut self,
+        nv12: &[u8],
+        dw: u32,
+        dh: u32,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<EncodedChunk, String> {
+        let res = self.h264.as_mut().expect("encoder exists").encode(nv12);
         let packets = match res {
             Ok(p) => p,
             Err(e) => {
@@ -484,6 +470,7 @@ impl VideoFrameEncoder {
             }
         };
         let enc = self.h264.as_ref().expect("encoder exists");
+        let encoder_name = enc.encoder_name().to_string();
         let mut init_out = None;
         if !self.init_published {
             if let Some(init) = enc.init_segment() {
@@ -521,7 +508,81 @@ impl VideoFrameEncoder {
             width: dw as u16,
             height: dh as u16,
             bitrate,
+            encoder_name,
         })
+    }
+
+    /// CPU fallback path: resize RGBA -> RGB and convert to NV12 before encoding.
+    fn encode(
+        &mut self,
+        src: &[u8],
+        sw: u32,
+        sh: u32,
+        cfg: &EncoderConfig,
+        next_stream_id: &AtomicU32,
+        force_reset: bool,
+    ) -> Result<EncodedChunk, String> {
+        let (dw, dh) = output_dimensions(sw, sh, cfg.max_width);
+        if dw == 0 || dh == 0 || dw > u16::MAX as u32 || dh > u16::MAX as u32 {
+            return Err(format!("不支持的画面尺寸 {}×{}", sw, sh));
+        }
+        let fps = cfg.fps.clamp(15, 60);
+        let bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
+        self.ensure_encoder(dw, dh, fps, bitrate, next_stream_id, force_reset)?;
+
+        let scaled = dw != sw || dh != sh;
+        let (pixels, bpp) = if scaled {
+            let (sw_u, sh_u, dw_u, dh_u) = (sw as usize, sh as usize, dw as usize, dh as usize);
+            let needs_plan = !matches!(
+                &self.plan,
+                Some(p) if p.sw == sw_u && p.sh == sh_u && p.dw == dw_u && p.dh == dh_u
+            );
+            if needs_plan {
+                self.plan = Some(ResizePlan::new(sw_u, sh_u, dw_u, dh_u));
+            }
+            let plan = self.plan.as_ref().expect("resize plan initialized");
+            resize_rgb(self.pool.as_ref(), src, plan, &mut self.resized, self.threads);
+            (&self.resized[..], 3usize)
+        } else {
+            (src, 4usize)
+        };
+        let nv12_len = (dw * dh * 3 / 2) as usize;
+        if self.nv12.len() != nv12_len {
+            self.nv12.resize(nv12_len, 128);
+        }
+        h264::convert_to_nv12(
+            self.pool.as_ref(),
+            pixels,
+            bpp,
+            dw as usize,
+            dh as usize,
+            &mut self.nv12,
+        );
+        let nv12_buf = std::mem::take(&mut self.nv12);
+        let result = self.encode_prepared(&nv12_buf, dw, dh, fps, bitrate);
+        self.nv12 = nv12_buf;
+        result
+    }
+
+    /// GPU path: the capture callback already produced a scaled NV12 frame with the
+    /// D3D11 pixel shader, so the worker only performs the H.264 encode itself.
+    fn encode_nv12(
+        &mut self,
+        nv12: &[u8],
+        dw: u32,
+        dh: u32,
+        cfg: &EncoderConfig,
+        next_stream_id: &AtomicU32,
+        force_reset: bool,
+    ) -> Result<EncodedChunk, String> {
+        let expected = (dw as usize) * (dh as usize) * 3 / 2;
+        if dw == 0 || dh == 0 || dw > u16::MAX as u32 || dh > u16::MAX as u32 || nv12.len() < expected {
+            return Err(format!("NV12 画面尺寸无效：{dw}×{dh}, {} bytes", nv12.len()));
+        }
+        let fps = cfg.fps.clamp(15, 60);
+        let bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
+        self.ensure_encoder(dw, dh, fps, bitrate, next_stream_id, force_reset)?;
+        self.encode_prepared(&nv12[..expected], dw, dh, fps, bitrate)
     }
 }
 
@@ -538,6 +599,9 @@ struct PendingFrame {
     height: u32,
     data: Vec<u8>,
     readback_ms: f32,
+    /// When set, `data` already holds tightly packed NV12 at these target dimensions
+    /// (produced by the GPU converter); otherwise it is RGBA at `width`×`height`.
+    nv12_dims: Option<(u32, u32)>,
 }
 
 struct WorkerState {
@@ -593,6 +657,7 @@ impl EncodeWorker {
             height: fh,
             data,
             readback_ms,
+            nv12_dims,
         } = job;
         let active = self.shared.active_clients.load(Ordering::Relaxed) > 0;
         let cfg = self.shared.config_snapshot();
@@ -646,10 +711,15 @@ impl EncodeWorker {
 
         let restart = self.shared.restart_encoder.swap(false, Ordering::Relaxed);
         let started = Instant::now();
-        match self
-            .encoder
-            .encode(&data, fw, fh, &cfg, &self.shared.next_stream_id, restart)
-        {
+        let result = match nv12_dims {
+            Some((nw, nh)) => self
+                .encoder
+                .encode_nv12(&data, nw, nh, &cfg, &self.shared.next_stream_id, restart),
+            None => self
+                .encoder
+                .encode(&data, fw, fh, &cfg, &self.shared.next_stream_id, restart),
+        };
+        match result {
             Ok(chunk) => {
                 let encode_ms = started.elapsed().as_secs_f32() * 1000.0;
                 let state_changed;
@@ -667,6 +737,8 @@ impl EncodeWorker {
                     snap.width = chunk.width as u32;
                     snap.height = chunk.height as u32;
                     snap.bitrate_kbps = chunk.bitrate / 1000;
+                    snap.encoder = chunk.encoder_name;
+                    snap.convert_path = if nv12_dims.is_some() { "gpu".to_string() } else { "cpu".to_string() };
                     snap.encode_ms = if snap.encode_ms <= 0.0 {
                         encode_ms
                     } else {
@@ -713,6 +785,8 @@ pub struct CaptureSession {
     worker_shared: Arc<WorkerShared>,
     worker_thread: Option<std::thread::JoinHandle<()>>,
     staging: Option<ReadbackStaging>,
+    gpu: Option<GpuNv12Converter>,
+    gpu_disabled: bool,
     prioritized: bool,
     last_error_report: Option<Instant>,
 }
@@ -747,7 +821,70 @@ impl CaptureSession {
         if fw == 0 || fh == 0 {
             return Ok(());
         }
+        if self.shared.active_clients.load(Ordering::Relaxed) == 0 {
+            // Nobody is watching: skip the GPU readback entirely. The worker just keeps
+            // the capture status/source geometry fresh, at practically zero cost.
+            let job = PendingFrame {
+                width: fw,
+                height: fh,
+                data: Vec::new(),
+                readback_ms: 0.0,
+                nv12_dims: None,
+            };
+            let mut st = self.worker_shared.state.lock();
+            if let Some(old) = st.pending.replace(job) {
+                if !old.data.is_empty() && st.spare.len() < 3 {
+                    st.spare.push(old.data);
+                }
+            }
+            drop(st);
+            self.worker_shared.ready.notify_one();
+            return Ok(());
+        }
         let readback_started = Instant::now();
+        let cfg = self.shared.config_snapshot();
+        let (dw, dh) = output_dimensions(fw, fh, cfg.max_width);
+        if self.gpu.is_none() && !self.gpu_disabled && dw > 0 && dh > 0 {
+            match GpuNv12Converter::new(frame.device(), frame.device_context()) {
+                Ok(converter) => {
+                    tracing::info!("GPU NV12 缩放转换器已启用（D3D11 pixel shader）");
+                    self.gpu = Some(converter);
+                }
+                Err(e) => {
+                    self.gpu_disabled = true;
+                    tracing::warn!("GPU NV12 转换不可用，回退 CPU 路径: {e}");
+                }
+            }
+        }
+        if let Some(converter) = self.gpu.as_mut() {
+            let mut nv12 = self.worker_shared.state.lock().spare.pop().unwrap_or_default();
+            match converter.convert(frame.as_raw_texture(), dw, dh, &mut nv12) {
+                Ok(()) => {
+                    let readback_ms = readback_started.elapsed().as_secs_f32() * 1000.0;
+                    let job = PendingFrame {
+                        width: fw,
+                        height: fh,
+                        data: nv12,
+                        readback_ms,
+                        nv12_dims: Some((dw, dh)),
+                    };
+                    let mut st = self.worker_shared.state.lock();
+                    if let Some(old) = st.pending.replace(job) {
+                        if st.spare.len() < 3 {
+                            st.spare.push(old.data);
+                        }
+                    }
+                    drop(st);
+                    self.worker_shared.ready.notify_one();
+                    return Ok(());
+                }
+                Err(e) => {
+                    tracing::warn!("GPU NV12 转换失败，永久回退 CPU 路径: {e}");
+                    self.gpu_disabled = true;
+                    self.gpu = None;
+                }
+            }
+        }
         let desc = *frame.desc();
         let width = desc.Width as usize;
         let height = desc.Height as usize;
@@ -824,6 +961,7 @@ impl CaptureSession {
             height: fh,
             data,
             readback_ms,
+            nv12_dims: None,
         };
         {
             let mut st = self.worker_shared.state.lock();
@@ -890,6 +1028,9 @@ impl GraphicsCaptureApiHandler for CaptureSession {
                         }
                     };
                     if let Some(buf) = worker.handle(job) {
+                        if buf.is_empty() {
+                            continue;
+                        }
                         let mut st = worker_arc.state.lock();
                         if st.spare.len() < 3 {
                             st.spare.push(buf);
@@ -902,6 +1043,8 @@ impl GraphicsCaptureApiHandler for CaptureSession {
             worker_shared,
             worker_thread: Some(thread),
             staging: None,
+            gpu: None,
+            gpu_disabled: false,
             prioritized: false,
             last_error_report: None,
         })

@@ -139,8 +139,9 @@ src/
   gui.rs       egui/eframe 原生启动器（游戏库、串流与连接、设置、模态框、拖放、toast）
   app.rs       AppState：配对码与鉴权限流、游戏库状态、串流设置、启动/停止游戏与窗口跟踪
   server.rs    Axum HTTP + WebSocket 服务（内嵌前端资源、REST API、LMI1/LMF1 推流、GOP 重同步、断开客户端）
-  capture.rs   Windows Graphics Capture 采集、WGC 回调与编码解耦、持久 D3D11 staging 回读、Rayon 并行缩放、H.264 视频帧编码与 GOP 缓存
-  h264.rs      Media Foundation H.264 编码器封装（IMFTransform / ICodecAPI）、NV12 转换、fMP4（ftyp/moov/moof/mdat）封装与码率模型
+  capture.rs   Windows Graphics Capture 采集、WGC 回调与编码解耦、GPU NV12 转换调度、CPU 回退路径、H.264 视频帧编码与 GOP 缓存
+  gpu_convert.rs D3D11 全屏三角形 pixel shader 缩放 + BGRA/RGBA→NV12（BT.601 limited range），仅回读 1080p NV12（约 3 MB）
+  h264.rs      Media Foundation H.264 编码器封装（IMFTransform / ICodecAPI、输入/输出 sample 复用）、NV12 CPU 转换回退、fMP4（ftyp/moov/moof/mdat）封装与码率模型
   input.rs     Win32 SendInput 键鼠注入、手柄后端（ViGEm 或键鼠映射）
   keymap.rs    KeyboardEvent.code → Windows 扫描码映射
   library.rs   游戏库与设置的读写、封面导入/裁切、路径规范化
@@ -159,7 +160,14 @@ scripts/
 
 ### 架构与协议概要
 
-- **视频**：`windows-capture` 捕获显示器或窗口 → WGC 回调只从持久复用的 D3D11 staging 纹理回读帧（`CopyResource` + `Map`）并交给独立的 `luma-frame-worker` 编码线程（只保留最新待编码帧，旧缓冲回收复用）→ 编码线程用持久 Rayon 线程池并行双线性缩放（RGBA→RGB）与并行 NV12 转换（BT.601 limited range）→ 直接驱动 Media Foundation `H.264 Encoder MFT`（`IMFTransform` + `ICodecAPI`：CBR、目标码率、1 秒 GOP、BPictureCount=0、`AVLowLatencyMode` slice 编码；这些属性必须在 `SetOutputType` 之前设置，否则编码器会回到多帧流水线并引入约 18 帧延迟），输出 AVCC 访问单元 → 自建 fMP4 封装器生成 `ftyp` + `moov`（`avc1` + `avcC`）初始化段和逐帧 `moof` + `mdat` 分片（`tfhd` 使用 default-base-is-moof，`tfdt` v1，`trun` 的 `data_offset` 相对 `moof` 起点指向 `mdat` 负载）。主机按 `stream_id` 管理编码会话（分辨率 / 帧率 / 码率或采集目标变化时重建编码器并递增 `stream_id`），在 `CaptureShared` 中维护当前初始化段与最近 GOP 缓存（最多 600 帧），客户端入场或广播积压（`Lagged`）时补发初始化段与完整 GOP 实现快速重同步。WebSocket 二进制消息：`LMI1` 初始化消息 = 16 字节小端头（魔数 `LMI1`、`stream_id` u32、宽 u16、高 u16、FPS u16、码率 kbps u16）+ `ftyp` + `moov`；`LMF1` 帧消息 = 24 字节小端头（魔数 `LMF1`、`stream_id` u32、`seq` u32、`ts_ms` u64、`flags` u32，bit0=关键帧）+ `moof` + `mdat`。服务端监听连接启用 `TCP_NODELAY`，按客户端 `stream_id` / `seq` 去重；浏览器端从 `avcC` 提取 profile/level 生成 `avc1.PPCCLL`，用 `MediaSource` + `SourceBuffer` 追加初始化段和逐帧分片，持续追到直播边缘（缓冲深度控制在约 0.2 秒内）并回收旧缓冲，解码 / 追加异常时自动重连主机重新获取初始化段与 GOP。默认 1920×1080@60、画质 85 时码率目标约 14.25 Mbps；本机 release 实测静态桌面约 0.5 Mbps（P 帧极小），主机 `encode_ms` 约 12 ms、`readback_ms` 约 17 ms，1080p 输出尺寸与首帧关键帧正确。WGC 采集回调线程与编码线程设置为高优先级（`THREAD_PRIORITY_HIGHEST`），降低后台 CPU 负载对帧节奏的干扰；实际帧率与带宽随画面动态程度、源窗口合成帧率、网络与浏览器解码能力变化。
+- **视频**：`windows-capture` 捕获显示器或窗口 →
+  - **零客户端时跳过回读/编码**：WGC 回调在 `active_clients == 0` 时不做 staging 回读、不做颜色转换，仅让 worker 更新采集状态，空闲 CPU/GPU 占用几乎为零；首个客户端连接后创建新的编码会话与 IDR 关键帧。
+  - **GPU 缩放 + NV12 转换（默认路径）**：在 WGC 回调线程用 D3D11 全屏三角形 pixel shader（`SV_VertexID`，无顶点缓冲）把 WGC 纹理 `CopyResource` 到可采样纹理后，分两个 pass 输出 `R8_UNORM` Y 平面和 `R8G8_UNORM` UV 平面（BT.601 limited range，线性采样缩放），再 `CopyResource` 到持久 staging 纹理并只回读 1080p NV12（约 3 MB，相比 4K RGBA 约 33 MB 降低一个数量级），结果直接作为 NV12 交给编码 worker（不再在 CPU 上缩放/转色）。若 GPU 转换初始化或执行失败，会记录警告并自动永久回退到 CPU 路径。
+  - **CPU 回退路径**：从持久复用的 D3D11 staging 纹理回读 RGBA，交给独立 `luma-frame-worker` 编码线程（只保留最新待编码帧，旧缓冲回收复用），用持久 Rayon 线程池并行双线性缩放（RGBA→RGB）与并行 NV12 转换。
+  - **H.264 编码**：直接驱动 Media Foundation `H.264 Encoder MFT`（`IMFTransform` + `ICodecAPI`：CBR、目标码率、1 秒 GOP、BPictureCount=0、`AVLowLatencyMode` slice 编码；这些属性必须在 `SetOutputType` 之前设置，否则编码器会回到多帧流水线并引入约 18 帧延迟），**复用输入 NV12 sample/buffer 与输出 sample/buffer**，避免每帧多次分配多 MB 缓冲；输出 AVCC 访问单元。当前选择同步 inbox 编码器（`MFT_ENUM_FLAG_SYNCMFT`），硬件 MFT（NVIDIA/AMD）为异步 MFT 且需要 D3D11 device-manager + NV12 纹理输入管线，尚未接入，代码中保留硬件候选探测/回退注释。
+  - **fMP4 与传输**：自建 fMP4 封装器生成 `ftyp` + `moov`（`avc1` + `avcC`）初始化段和逐帧 `moof` + `mdat` 分片（`tfhd` 使用 default-base-is-moof，`tfdt` v1，`trun` 的 `data_offset` 相对 `moof` 起点指向 `mdat` 负载）。主机按 `stream_id` 管理编码会话（分辨率 / 帧率 / 码率或采集目标变化时重建编码器并递增 `stream_id`），在 `CaptureShared` 中维护当前初始化段与最近 GOP 缓存（最多 600 帧），客户端入场或广播积压（`Lagged`）时补发初始化段与完整 GOP 实现快速重同步。WebSocket 二进制消息：`LMI1` 初始化消息 = 16 字节小端头（魔数 `LMI1`、`stream_id` u32、宽 u16、高 u16、FPS u16、码率 kbps u16）+ `ftyp` + `moov`；`LMF1` 帧消息 = 24 字节小端头（魔数 `LMF1`、`stream_id` u32、`seq` u32、`ts_ms` u64、`flags` u32，bit0=关键帧）+ `moof` + `mdat`。服务端监听连接启用 `TCP_NODELAY`，按客户端 `stream_id` / `seq` 去重。
+  - **浏览器端**：从 `avcC` 提取 profile/level 生成 `avc1.PPCCLL`，用 `MediaSource` + `SourceBuffer` 追加初始化段和逐帧分片，持续追到直播边缘（缓冲深度控制在约 0.2 秒内）并回收旧缓冲，解码 / 追加异常时自动重连主机重新获取初始化段与 GOP；HUD FPS 优先使用 `requestVideoFrameCallback` 统计真实上屏帧数（画面静止时显示“静止”）。
+  - **实测（Release，RTX 3060 Laptop / Ryzen 9 5900HX，3840×2160 → 1920×1080@60，默认画质 85/14.25 Mbps，动态画面）**：输出约 59.9 FPS、约 5.4 Mbps（简单动画）到更高（复杂游戏随画面变化逼近码率上限）；主机 `readback_ms`（GPU 缩放+Nv12 回读）约 2 ms、`encode_ms` 约 5 ms，相比优化前的 `readback_ms≈17 ms`、`encode_ms≈12 ms` 下降约 65%；`/api/status` 的 `capture` 新增 `encoder`（MFT 名称）与 `convert`（`gpu`/`cpu`）。WGC 回调线程与编码线程设置为高优先级（`THREAD_PRIORITY_HIGHEST`）；实际帧率与带宽随画面动态程度、源窗口合成帧率、网络与浏览器解码能力变化。
 - **控制消息（WebSocket 文本 JSON）**：`hello` / `status` / `capture_state` / `config` / `stats` / `pong` / `notice` / `error`；客户端发送 `input`（`keyboard` / `mouse` / `gamepad` / `focus`）、`ping`、`set_config` 等。
 - **REST API**（均需 `?key=<配对码>` 或 `X-Luma-Key` 请求头）：
   - `GET /api/connect`、`GET /api/status`
@@ -198,9 +206,10 @@ node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --s
 - **画面卡顿 / 帧率低**：先在浏览器「画质」或启动器设置中降低分辨率、帧率或 H.264 画质（码率目标）；优先使用有线网络或 5GHz Wi-Fi。主机端已默认开启 1920px / 60 FPS / H.264 画质 85、TCP_NODELAY 与高优先级采集/编码线程；H.264 使用 1 秒 GOP，断流后会自动从最近关键帧重同步。若画面动态很大导致带宽占满，可降低 H.264 画质档位（40–95 对应约 0.045–0.130 bit/pixel/frame，1080p60 约 1.5–60 Mbps）。
 - **某些游戏黑屏或无法输入**：请把游戏设为「无边框窗口」或「窗口化全屏」；独占全屏（Exclusive Fullscreen）模式可能绕过桌面合成导致捕获黑屏。部分以管理员权限运行的游戏需要在管理员权限下运行 LumaPlay 才能注入输入。
 - **手柄没有反应**：确认浏览器检测到手柄（页面底部手柄状态），并检查主机的「手柄后端」；安装 ViGEmBus 可获得原生 XInput 手柄，否则使用键鼠映射。远程桌面 / 虚拟机 / 部分浏览器后台标签页可能暂停 Gamepad API 轮询。
-- **帧率上限**：默认 1920px 宽 / 60 FPS / H.264 画质 85；主机端 WGC 回读与 H.264 编码解耦（采集/编码线程最高优先级）、使用 Media Foundation 低延迟 slice 编码与 1 秒 GOP，默认 1080p60 码率目标约 14.25 Mbps。实际帧率还受源窗口合成帧率、画面变化频率、Wi-Fi 带宽与浏览器端 H.264 硬件/软件解码能力限制（可在设置中调整分辨率 / 帧率 / H.264 画质）。
+- **帧率上限**：默认 1920px 宽 / 60 FPS / H.264 画质 85；主机端 GPU shader 完成缩放与 NV12 转换（1080p 回读约 3 MB）、H.264 编码解耦并复用 sample 缓冲、使用 Media Foundation 低延迟 slice 编码与 1 秒 GOP，默认 1080p60 码率目标约 14.25 Mbps。实际帧率还受源窗口合成帧率、画面变化频率、Wi-Fi 带宽与浏览器端 H.264 硬件/软件解码能力限制（可在设置中调整分辨率 / 帧率 / H.264 画质）。
 - **已知限制**：
   - 仅支持 **Windows 主机**；目前**不支持音频串流**。
+  - 硬件 H.264 MFT（NVENC/AMF）需要 D3D11 device-manager + NV12 硬件纹理输入管线，当前版本使用 GPU 缩放/转色 + 同步 inbox H.264 Encoder MFT。
   - 仅支持单一运行中游戏与单一采集目标（不支持多手柄 / 多路同时采集）。
   - 无 TLS 加密，仅面向可信局域网使用，请勿把端口暴露到公网。
   - 浏览器端需要支持 MSE H.264（`MediaSource.isTypeSupported('video/mp4; codecs="avc1.xxyyzz"')`）；推荐桌面版 Chrome / Edge / Safari，老旧或缺少 H.264 解码器的浏览器会显示错误提示而不能播放。

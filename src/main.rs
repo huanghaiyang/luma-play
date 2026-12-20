@@ -1,5 +1,6 @@
 mod app;
 mod capture;
+mod gpu_convert;
 mod gui;
 mod h264;
 mod input;

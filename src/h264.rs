@@ -31,12 +31,12 @@ use windows::Win32::System::Variant::{VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, 
 /// CLSID_MSH264EncoderMFT (Microsoft H.264 Encoder MFT).
 const CLSID_MS_H264_ENCODER: GUID = GUID::from_u128(0x6ca50344_051a_4ded_977a_433399db6ea6);
 /// First generation IDC (Media Foundation transforms) for the H.264 encoder.
-const CODECAPI_AVEncVideoForceKeyFrame: GUID = GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
+const CODECAPI_AVENC_VIDEO_FORCE_KEY_FRAME: GUID = GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
 // (CODECAPI_AVEncCommonRealTime is not used: the inbox encoder reports E_NOTIMPL.)
 fn ensure_mf() -> Result<(), String> {
     static INIT: OnceLock<Result<(), String>> = OnceLock::new();
     INIT.get_or_init(|| unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok();
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| format!("MFStartup: {e}"))
     })
     .clone()
@@ -71,6 +71,13 @@ pub struct H264Encoder {
     /// Force the next input frame to be encoded as an IDR picture.
     force_keyframe: bool,
     pub error_count: u64,
+    encoder_name: String,
+    /// Reused output sample for synchronous MFTs (avoids allocating a multi-MB buffer
+    /// twice per frame: once for output and once for the NEED_MORE_INPUT probe).
+    output_sample: Option<IMFSample>,
+    /// Reused input sample + NV12 buffer. Returned to the pool only after the encoder
+    /// has been drained back to NEED_MORE_INPUT, so the MFT no longer references it.
+    input_sample: Option<IMFSample>,
 }
 
 fn pack_pair(hi: u32, lo: u32) -> u64 {
@@ -209,8 +216,11 @@ fn find_h264_transforms(width: u32, height: u32, fps: u32) -> Result<Vec<IMFTran
     let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_H264 };
     let mut transforms = Vec::new();
     let mut first_error = String::new();
+    // Prefer synchronous inbox encoders (stable across all Windows 11 machines). Hardware
+    // MFTs are async and require a D3D11 device-manager pipeline; the shared-memory path
+    // is tried only as a fallback candidate before the software encoder.
     for flags in [
-        MFT_ENUM_FLAG(1 | 64),  // SYNCMFT | SORTANDFILTER (software / inbox sync encoders)
+        MFT_ENUM_FLAG(1 | 64),  // SYNCMFT | SORTANDFILTER (inbox software encoder)
         MFT_ENUM_FLAG(63 | 64), // ALL | SORTANDFILTER fallback
     ] {
         let mut ptr: *mut Option<IMFActivate> = ptr::null_mut();
@@ -286,7 +296,23 @@ impl H264Encoder {
             }
         }
         let (transform, out_type) = chosen.ok_or_else(|| format!("没有可用的 H.264 编码器 MFT: {last_err}"))?;
-
+        let mut encoder_name = String::from("H.264 Encoder MFT");
+        if let Ok(attrs) = unsafe { transform.GetAttributes() } {
+            let mut buf = [0u16; 128];
+            let mut len: u32 = 0;
+            if unsafe {
+                attrs.GetString(
+                    &windows::Win32::Media::MediaFoundation::MFT_FRIENDLY_NAME_Attribute,
+                    &mut buf,
+                    Some(&mut len),
+                )
+            }
+            .is_ok()
+            {
+                encoder_name = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+            }
+        }
+        
         // Pull SPS/PPS from the output media type if the encoder publishes a sequence header.
         let mut sps = Vec::new();
         let mut pps = Vec::new();
@@ -322,6 +348,9 @@ impl H264Encoder {
             pending: VecDeque::new(),
             force_keyframe: false,
             error_count: 0,
+            encoder_name,
+            output_sample: None,
+            input_sample: None,
         };
         if !enc.sps.is_empty() && !enc.pps.is_empty() {
             enc.init_segment = Some(build_init_segment(
@@ -368,13 +397,16 @@ impl H264Encoder {
             None
         }
     }
+    pub fn encoder_name(&self) -> &str {
+        &self.encoder_name
+    }
 
     /// Ask the encoder to produce an IDR picture on the next frame when supported.
     pub fn force_keyframe(&mut self) {
         self.force_keyframe = true;
         if let Ok(codec) = self.transform.cast::<ICodecAPI>() {
             unsafe {
-                let _ = codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &ui4_variant(1));
+                let _ = codec.SetValue(&CODECAPI_AVENC_VIDEO_FORCE_KEY_FRAME, &ui4_variant(1));
             }
         }
     }
@@ -391,18 +423,25 @@ impl H264Encoder {
         }
 
         let pts = (self.frame_index as i64) * 10_000_000 / self.fps as i64;
-        let buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(expected as u32).map_err(|e| e.to_string())? };
+        let input_sample = match self.input_sample.take() {
+            Some(s) => s,
+            None => {
+                let buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(expected as u32).map_err(|e| e.to_string())? };
+                let s: IMFSample = unsafe { MFCreateSample().map_err(|e| e.to_string())? };
+                unsafe { s.AddBuffer(&buf).map_err(|e| e.to_string())? };
+                s
+            }
+        };
+        let input_buf = unsafe { input_sample.GetBufferByIndex(0).map_err(|e| e.to_string())? };
         unsafe {
             let mut ptr: *mut u8 = ptr::null_mut();
-            buf.Lock(&mut ptr, None, None).map_err(|e| e.to_string())?;
+            input_buf.Lock(&mut ptr, None, None).map_err(|e| e.to_string())?;
             ptr::copy_nonoverlapping(nv12.as_ptr(), ptr, expected);
-            buf.Unlock().map_err(|e| e.to_string())?;
-            buf.SetCurrentLength(expected as u32).map_err(|e| e.to_string())?;
-            let sample: IMFSample = MFCreateSample().map_err(|e| e.to_string())?;
-            sample.AddBuffer(&buf).map_err(|e| e.to_string())?;
-            sample.SetSampleTime(pts).map_err(|e| e.to_string())?;
-            sample.SetSampleDuration(self.frame_dur_hns).map_err(|e| e.to_string())?;
-            self.transform.ProcessInput(0, &sample, 0).map_err(|e| format!("H.264 ProcessInput: {e}"))?;
+            input_buf.Unlock().map_err(|e| e.to_string())?;
+            input_buf.SetCurrentLength(expected as u32).map_err(|e| e.to_string())?;
+            input_sample.SetSampleTime(pts).map_err(|e| e.to_string())?;
+            input_sample.SetSampleDuration(self.frame_dur_hns).map_err(|e| e.to_string())?;
+            self.transform.ProcessInput(0, &input_sample, 0).map_err(|e| format!("H.264 ProcessInput: {e}"))?;
         }
         self.frame_index += 1;
         if self.force_keyframe {
@@ -419,11 +458,23 @@ impl H264Encoder {
             };
             let mut alloc_sample: Option<IMFSample> = None;
             if !self.provides_samples {
-                let s: IMFSample = unsafe { MFCreateSample().map_err(|e| e.to_string())? };
-                let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.out_cb_size).map_err(|e| e.to_string())? };
-                unsafe {
-                    s.AddBuffer(&b).map_err(|e| e.to_string())?;
-                }
+                let s = match self.output_sample.take() {
+                    Some(s) => {
+                        if let Ok(b) = unsafe { s.GetBufferByIndex(0) } {
+                            let _ = unsafe { b.SetCurrentLength(0) };
+                        }
+                        s
+                    }
+                    None => {
+                        let s: IMFSample = unsafe { MFCreateSample().map_err(|e| e.to_string())? };
+                        let b: IMFMediaBuffer =
+                            unsafe { MFCreateMemoryBuffer(self.out_cb_size).map_err(|e| e.to_string())? };
+                        unsafe {
+                            s.AddBuffer(&b).map_err(|e| e.to_string())?;
+                        }
+                        s
+                    }
+                };
                 alloc_sample = Some(s);
             }
             if let Some(s) = &alloc_sample {
@@ -438,22 +489,59 @@ impl H264Encoder {
             }
             match res {
                 Ok(()) => {
-                    let sample = returned.or(alloc_sample);
-                    if let Some(sample) = sample {
-                        if let Ok(bytes) = read_sample_bytes(&sample) {
+                    let mut sample = returned.or(alloc_sample);
+                    if let Some(sample_ref) = &sample {
+                        if let Ok(bytes) = read_sample_bytes(sample_ref) {
                             if !bytes.is_empty() {
-                                if let Some(pkt) = self.process_bitstream(&bytes, &sample) {
+                                if let Some(pkt) = self.process_bitstream(&bytes, sample_ref) {
                                     out.push(pkt);
                                 }
                             }
                         }
                     }
+                    if !self.provides_samples {
+                        if let Some(sample_ref) = &sample {
+                            let enough = unsafe { sample_ref.GetBufferByIndex(0) }
+                                .ok()
+                                .and_then(|b| unsafe { b.GetMaxLength() }.ok())
+                                .map(|max_len| max_len >= self.out_cb_size)
+                                .unwrap_or(false);
+                            if enough {
+                                self.output_sample = sample.take();
+                            }
+                        }
+                    }
                     continue;
                 }
-                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                    if !self.provides_samples {
+                        self.output_sample = returned.or(alloc_sample);
+                    }
+                    break;
+                }
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    // Output type changed (e.g. after the first frame). Refresh the
-                    // stream info and keep draining on the next loop iteration.
+                    // Output type changed (typically on the first frame of hardware MFTs):
+                    // re-negotiate the output type and refresh SPS/PPS + output buffer size.
+                    self.output_sample = None;
+                    let new_type = unsafe { self.transform.GetOutputCurrentType(0) }
+                        .or_else(|_| unsafe { self.transform.GetOutputAvailableType(0, 0) });
+                    if let Ok(t) = new_type {
+                        if let Some((s, p)) = read_sequence_header(&t) {
+                            if !s.is_empty() && !p.is_empty() {
+                                self.sps = s;
+                                self.pps = p;
+                                self.init_segment = Some(build_init_segment(
+                                    self.width as u16,
+                                    self.height as u16,
+                                    self.timescale,
+                                    self.frame_dur_ticks,
+                                    &self.sps,
+                                    &self.pps,
+                                ));
+                            }
+                        }
+                        let _ = unsafe { self.transform.SetOutputType(0, &t, 0) };
+                    }
                     if let Ok(info) = unsafe { self.transform.GetOutputStreamInfo(0) } {
                         self.provides_samples =
                             (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32)) != 0;
@@ -462,11 +550,13 @@ impl H264Encoder {
                     continue;
                 }
                 Err(e) => {
+                    self.output_sample = None;
                     self.error_count += 1;
                     return Err(format!("H.264 ProcessOutput: {e}"));
                 }
             }
         }
+        self.input_sample = Some(input_sample);
         Ok(out)
     }
 

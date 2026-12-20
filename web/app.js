@@ -88,7 +88,7 @@
     target: null,
     capture: {
       state: 'idle', message: '', target_label: '', width: 0, height: 0,
-      source_width: 0, source_height: 0, encode_ms: 0, frame_seq: 0, fps_limit: 60,
+      source_width: 0, source_height: 0, encode_ms: 0, frame_seq: 0, fps_limit: 60, encoder: '', convert: '',
     },
     config: { fps: 60, max_width: 1920, quality: 85 },
     gamepadInfo: { backend: 'off', label: '', reason: '', vigem_available: false },
@@ -122,6 +122,7 @@
   const perf = {
     windowStart: 0,
     framesInWindow: 0,
+    presentedInWindow: 0,
     bytesInWindow: 0,
     decodeMsInWindow: 0,
     fpsDisplay: 0,
@@ -130,6 +131,8 @@
     lastFrameAt: 0,
     totalFrames: 0,
   };
+  const hasVideoFrameCallback = typeof HTMLVideoElement !== 'undefined' && 'requestVideoFrameCallback' in HTMLVideoElement.prototype;
+  let videoFrameHookBound = false;
 
   // Non-reactive runtime handles
   let ws = null;
@@ -837,9 +840,21 @@
     }
   }
 
+  function bindVideoFrameStats() {
+    const v = els.video;
+    if (!v || !hasVideoFrameCallback || videoFrameHookBound) return;
+    videoFrameHookBound = true;
+    const onFrame = () => {
+      if (state.screen === 'stream' && state.streamReady) perf.presentedInWindow++;
+      try { v.requestVideoFrameCallback(onFrame); } catch (_) { /* ignore */ }
+    };
+    try { v.requestVideoFrameCallback(onFrame); } catch (_) { videoFrameHookBound = false; }
+  }
+
   function resetPerf() {
     perf.windowStart = 0;
     perf.framesInWindow = 0;
+    perf.presentedInWindow = 0;
     perf.bytesInWindow = 0;
     perf.decodeMsInWindow = 0;
     perf.fpsDisplay = 0;
@@ -864,10 +879,11 @@
       if (!perf.windowStart) perf.windowStart = t;
       const dt = (t - perf.windowStart) / 1000;
       if (dt >= 0.45) {
-        perf.fpsDisplay = perf.framesInWindow / dt;
+        perf.fpsDisplay = hasVideoFrameCallback ? perf.presentedInWindow / dt : perf.framesInWindow / dt;
         perf.mbpsDisplay = (perf.bytesInWindow * 8) / dt / 1e6;
         perf.decodeDisplay = 0;
         perf.framesInWindow = 0;
+        perf.presentedInWindow = 0;
         perf.bytesInWindow = 0;
         perf.decodeMsInWindow = 0;
         perf.windowStart = t;
@@ -1356,7 +1372,8 @@
     const enc = Number(c.encode_ms) || 0;
     if (c.width && c.height) {
       const kbps = Number(c.bitrate_kbps) || 0;
-      els.setNote.textContent = `H.264 低延迟串流 · 主机编码约 ${enc.toFixed(1)} ms${kbps ? ` · 码率上限 ${kbps} kbps` : ''} · 输出 ${c.width}×${c.height}（源 ${c.source_width}×${c.source_height}）`;
+      const conv = c.convert === 'gpu' ? ' · GPU 缩放/NV12' : '';
+      els.setNote.textContent = `H.264 低延迟串流 · 主机编码约 ${enc.toFixed(1)} ms${conv}${kbps ? ` · 码率上限 ${kbps} kbps` : ''} · 输出 ${c.width}×${c.height}（源 ${c.source_width}×${c.source_height}）`;
     } else {
       const w = state.config.max_width === 0 ? '原始分辨率' : `${state.config.max_width} px`;
       els.setNote.textContent = `调整会立即应用到正在运行的串流。主机当前 ${w} · ${state.config.fps} FPS · 画质 ${state.config.quality}。`;
@@ -1650,6 +1667,7 @@
   function init() {
     cacheEls();
     updateConnectHost();
+    bindVideoFrameStats();
 
     const savedMode = localStorage.getItem(STORAGE.mouseMode);
     state.mouseMode = savedMode === 'desktop' ? 'desktop' : 'locked';
