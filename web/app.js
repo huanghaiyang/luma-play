@@ -14,6 +14,7 @@
     sensitivity: 'lumaplay.sensitivity.v1',
     lastKey: 'lumaplay.lastKey.v1',
     audioMuted: 'lumaplay.audioMuted.v1',
+    touchMode: 'lumaplay.touchMode.v1',
   };
   const PRESETS = {
     smooth: { fps: 60, max_width: 1280, quality: 72 },
@@ -42,6 +43,15 @@
   // being aligned to the rendering frame. Keep `mousemove` as a fallback for Safari /
   // synthetic events and de-duplicate whichever stream arrives second.
   const HAS_RAW_POINTER = typeof window !== 'undefined' && 'onpointerrawupdate' in window;
+  // Mobile / tablet touch controls. Virtual gamepad snapshots reuse the exact same LUI1
+  // gamepad record as a physical controller, so the host injection path is unchanged.
+  const VIRTUAL_PAD_ID = '触控手柄 · LumaPlay';
+  const TP_MOVE_SCALE = 1.45;   // finger travel -> relative mouse units, multiplied by sensitivity
+  const TP_TAP_MS = 700;        // max stationary press duration counted as a tap / click
+  const TP_TAP_MOVE = 10;       // max finger travel (CSS px) counted as a tap / click
+  const TP_WHEEL_STEP = 60;     // two-finger scroll delta before emitting a wheel record
+  const IS_APPLE_MOBILE = /iPhone|iPad|iPod/i.test(navigator.userAgent || '')
+    || (/Macintosh/i.test(navigator.userAgent || '') && (navigator.maxTouchPoints || 0) > 1 && ('ontouchend' in window));
   // AudioWorklet PCM player: adaptive jitter buffer for raw host PCM chunks.
   // - Waits until targetMs (default 30 ms) is buffered before starting, so the first
   //   audible sample never begins on a half-full queue.
@@ -216,6 +226,18 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       quality: clampInt(cfg.quality ?? 85, 40, 95),
     };
   }
+  function detectTouchUi() {
+    try {
+      const force = new URLSearchParams(location.search).get('touch');
+      if (force === '1') return true;
+      if (force === '0') return false;
+    } catch (_) { /* ignore */ }
+    const mq = (q) => typeof window.matchMedia === 'function' && window.matchMedia(q).matches;
+    if (mq('(pointer: coarse)') && mq('(hover: none)')) return true;
+    if (IS_APPLE_MOBILE) return true;
+    const uaMobile = /Android|iPhone|iPad|iPod|Mobile|HarmonyOS|OpenHarmony/i.test(navigator.userAgent || '');
+    return uaMobile && (navigator.maxTouchPoints || 0) > 0;
+  }
   function loadSettings() {
     const def = { fps: 60, max_width: 1920, quality: 85 };
     try {
@@ -278,9 +300,21 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     clockOffsetMs: null,
     mediaLatencyMs: null,
     panels: { settings: false, help: false },
+    touchUi: false,
+    touchMode: 'gamepad',
+    mobileDockOpen: false,
+    virtualPad: {
+      holding: false,
+      engaged: false,
+      axes: [0, 0, 0, 0],
+      buttons: new Array(17).fill(0),
+      triggers: [0, 0],
+      buttonPointers: new Map(),
+    },
     input: {
       enabled: false,
       pointerLocked: false,
+      touchRelative: false,
       keysDown: new Set(),
       buttonsDown: new Set(),
       relX: 0,
@@ -305,6 +339,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       gamepadPackets: 0,
       rawPointerEvents: 0,
       lastRawPointerAt: 0,
+      virtualPadPackets: 0,
+      touchMoves: 0,
+      touchClicks: 0,
+      touchKeys: 0,
     },
     pad: { connected: false, id: '', axes: [0, 0, 0, 0], buttons: new Array(17).fill(0), triggers: [0, 0] },
     padLastSent: 0,
@@ -363,6 +401,18 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   let statsTimer = 0;
   let lockHintShown = false;
   let audioGeneration = 0;
+  // Touch runtime state (non-reactive pointer bookkeeping and one-time hints)
+  const touchRuntime = {
+    sticks: [],
+    holdButtons: [],
+    tpPointers: new Map(),        // pointerId -> { x, y, startX, startY }
+    tpGesture: { startT: 0, moved: false, maxFingers: 0 },
+    tpWheelAcc: 0,
+    mobileKeysLast: '',
+    composing: false,
+    touchHintShown: false,
+    fullscreenHintShown: false,
+  };
 
   // DOM cache
   const els = {};
@@ -379,7 +429,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       'help-backend-label', 'help-backend-reason', 'mapping-grid', 'mapping-note', 'reconnect-overlay',
       'reconnect-sub', 'toast', 'connect-form', 'code-input', 'connect-btn', 'connect-error',
       'host-address', 'val-width', 'val-fps', 'val-quality', 'val-sens', 'set-width', 'set-fps',
-      'set-quality', 'set-sens', 'set-note',
+      'set-quality', 'set-sens', 'set-note', 'btn-mobile-menu', 'touch-mode', 'mobile-controls',
+      'vg-layer', 'tp-layer', 'tp-surface', 'tp-hint', 'tp-btn-left', 'tp-btn-right',
+      'tp-btn-keyboard', 'tp-btn-esc', 'mobile-key-input', 'vg-stick-left', 'vg-stick-right',
+      'vg-face', 'vg-dpad',
     ];
     ids.forEach((id) => {
       const camel = id.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -395,6 +448,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     els.btnFullscreenUse = els.btnFullscreen.querySelector('use');
     els.statusIconUse = els.statusIcon.querySelector('use');
     els.btnAudioUse = els.btnAudio ? els.btnAudio.querySelector('use') : null;
+    els.controlIconUse = document.querySelector('#control-overlay .control-icon use');
+    els.touchModeButtons = els.touchMode ? Array.from(els.touchMode.querySelectorAll('button[data-touch-mode]')) : [];
+    els.vgButtons = Array.from(document.querySelectorAll('#mobile-controls [data-vbtn]'));
   }
 
   // ------------------------------------------------------------
@@ -434,7 +490,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     try {
       res = await fetch(`/api/connect?key=${encodeURIComponent(key)}`, { cache: 'no-store' });
     } catch (_) {
-      const err = new Error('无法访问主机：请确认 Mac 与 Windows 电脑在同一局域网，且启动器正在运行。');
+      const err = new Error('无法访问主机：请确认手机 / 电脑与 Windows 主机在同一局域网，且启动器正在运行。');
       err.status = 0;
       throw err;
     }
@@ -677,6 +733,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     clearTimeout(reconnectTimer);
 
     resetInputLocal();
+    if (state.touchUi) { setMobileDock(false); blurMobileKeyboard(); }
     releasePointerLock();
     openInputSocket();
     state.streamReady = false;
@@ -738,6 +795,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     clearPendingFrames();
     closeAudio();
     resetInputLocal();
+    if (state.touchUi) { setMobileDock(false); blurMobileKeyboard(); }
     closePanels(true);
     state.connected = false;
     state.reconnecting = false;
@@ -1908,6 +1966,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   function resetInputLocal() {
     state.input.enabled = false;
     state.input.pointerLocked = false;
+    state.input.touchRelative = false;
+    resetVirtualPadLocal();
+    resetTouchpadLocal();
     state.input.keysDown.clear();
     state.input.buttonsDown.clear();
     state.input.relX = 0;
@@ -1924,6 +1985,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   }
 
   function releaseInputLocal() {
+    state.input.touchRelative = false;
+    resetVirtualPadLocal();
+    resetTouchpadLocal();
     state.input.keysDown.clear();
     state.input.buttonsDown.clear();
     state.input.relX = 0;
@@ -1946,6 +2010,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     try {
       if (document.pointerLockElement) document.exitPointerLock();
     } catch (_) { /* ignore */ }
+  }
+
+  function fullscreenSupported() {
+    const root = document.documentElement;
+    return !!(root.requestFullscreen || root.webkitRequestFullscreen || root.webkitEnterFullscreen);
   }
 
   function requestFullscreenSafe() {
@@ -1972,8 +2041,12 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   }
 
   function toggleFullscreen() {
-    if (document.fullscreenElement || document.webkitFullscreenElement) exitFullscreenSafe();
-    else requestFullscreenSafe();
+    if (document.fullscreenElement || document.webkitFullscreenElement) { exitFullscreenSafe(); return; }
+    if (!fullscreenSupported()) {
+      toast('当前浏览器不支持网页全屏（如 iPhone Safari）：请横屏游玩，或「添加到主屏幕」获得沉浸显示。', 3200);
+      return;
+    }
+    requestFullscreenSafe();
   }
 
   function requestPointerLockSafe() {
@@ -2013,6 +2086,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (!state.input.enabled) return false;
     if (isTypingTarget(document.activeElement)) return false;
     if (state.input.pointerLocked) return true;
+    if (state.touchUi) {
+      // Hardware keyboards on tablets / phones (and the remote soft-keyboard bar)
+      if (state.panels.settings || state.panels.help) return false;
+      return true;
+    }
     if (state.mouseMode !== 'desktop') return false;
     if (state.panels.settings || state.panels.help) return false;
     const ae = document.activeElement;
@@ -2024,6 +2102,33 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     resumeAudio();
     if (state.capture.state !== 'running') return;
     closePanels(true);
+    if (state.touchUi) {
+      // Touch devices cannot use Pointer Lock: enable the on-screen controls directly.
+      if (useFullscreen) {
+        if (fullscreenSupported()) requestFullscreenSafe();
+        else if (!touchRuntime.fullscreenHintShown) {
+          touchRuntime.fullscreenHintShown = true;
+          toast('当前浏览器不支持网页全屏（如 iPhone Safari）：横屏游玩，或「添加到主屏幕」获得沉浸显示。', 3200);
+        }
+      }
+      closeMobileDock();
+      blurMobileKeyboard();
+      state.input.enabled = true;
+      state.input.pointerLocked = false;
+      state.input.touchRelative = state.touchMode === 'trackpad';
+      resetVirtualPadLocal();
+      resetTouchpadLocal();
+      sendInputRecord({ kind: 'focus' }, INPUT_FOCUS_BYTES);
+      refreshUi();
+      if (!touchRuntime.touchHintShown) {
+        touchRuntime.touchHintShown = true;
+        const portrait = window.innerHeight > window.innerWidth;
+        toast(state.touchMode === 'gamepad'
+          ? (portrait ? '触控手柄已启用 · 横屏游玩视野更佳，右上角菜单可切换触控板' : '触控手柄已启用 · 右上角菜单可切换触控板或打开画质设置')
+          : '触控板已启用 · 单指滑动 · 轻点左键 · 双指右键 / 滚动', 3000);
+      }
+      return;
+    }
     if (state.mouseMode === 'locked') {
       requestPointerLockSafe();
       if (useFullscreen) requestFullscreenSafe();
@@ -2042,6 +2147,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     }
     state.input.enabled = false;
     state.input.pointerLocked = false;
+    state.input.touchRelative = false;
+    blurMobileKeyboard();
     releaseInputs();
     refreshUi();
   }
@@ -2063,6 +2170,54 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (wasLocked) releasePointerLock();
     refreshUi();
     toast(mode === 'locked' ? '已切换为「鼠标锁定」：点击画面锁定鼠标' : '已切换为「桌面鼠标」：点击画面后可直接操作远程桌面');
+  }
+
+  function syncTouchModeUi() {
+    if (els.touchModeButtons) {
+      els.touchModeButtons.forEach((b) => b.classList.toggle('active', b.dataset.touchMode === state.touchMode));
+    }
+    if (state.touchUi) document.body.dataset.touchMode = state.touchMode;
+    else delete document.body.dataset.touchMode;
+  }
+
+  function setMobileDock(open) {
+    if (!state.touchUi) return;
+    state.mobileDockOpen = !!open;
+    document.body.classList.toggle('mobile-dock-open', state.mobileDockOpen);
+    if (els.btnMobileMenu) {
+      els.btnMobileMenu.classList.toggle('active', state.mobileDockOpen);
+      els.btnMobileMenu.setAttribute('aria-expanded', state.mobileDockOpen ? 'true' : 'false');
+    }
+    if (state.mobileDockOpen) closePanels(true);
+  }
+
+  function toggleMobileDock() {
+    if (!state.touchUi) return;
+    setMobileDock(!state.mobileDockOpen);
+  }
+
+  function closeMobileDock() {
+    if (state.mobileDockOpen || document.body.classList.contains('mobile-dock-open')) setMobileDock(false);
+  }
+
+  function setTouchMode(mode) {
+    if (mode !== 'gamepad' && mode !== 'trackpad') return;
+    if (!state.touchUi || state.touchMode === mode) return;
+    const wasEnabled = state.input.enabled;
+    if (wasEnabled) {
+      releaseInputLocal();
+      if (state.connected) sendReleaseAll();
+    }
+    blurMobileKeyboard();
+    state.touchMode = mode;
+    try { localStorage.setItem(STORAGE.touchMode, mode); } catch (_) { /* ignore */ }
+    state.input.touchRelative = wasEnabled && mode === 'trackpad';
+    syncTouchModeUi();
+    refreshUi();
+    closeMobileDock();
+    toast(mode === 'gamepad'
+      ? '已切换为「触控手柄」：双摇杆 + 十字键 + ABXY'
+      : '已切换为「触控板」：单指移动 · 轻点左键 · 双指右键 / 滚动', 2200);
   }
 
   function onPointerLockChange() {
@@ -2119,7 +2274,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   function mousePending() {
     const inp = state.input;
     if (!state.connected || !inp.enabled) return false;
-    if (inp.pointerLocked) return Math.abs(inp.relX) > 0.01 || Math.abs(inp.relY) > 0.01;
+    if (inp.pointerLocked || inp.touchRelative) return Math.abs(inp.relX) > 0.01 || Math.abs(inp.relY) > 0.01;
     if (state.mouseMode === 'desktop') return inp.absDirty;
     return false;
   }
@@ -2150,7 +2305,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       return;
     }
     let sent = false;
-    if (inp.pointerLocked) {
+    if (inp.pointerLocked || inp.touchRelative) {
       const dx = inp.relX;
       const dy = inp.relY;
       inp.relX = 0;
@@ -2199,6 +2354,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       activateControl(false);
       return;
     }
+    if (state.touchUi) {
+      // Touch input is handled by the virtual gamepad / trackpad layers.
+      ev.preventDefault();
+      return;
+    }
     if (state.mouseMode === 'desktop') {
       const p = canvasCoords(ev);
       if (p) {
@@ -2228,6 +2388,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
 
   function processMouseMove(ev) {
     if (state.screen !== 'stream' || !state.connected || !state.input.enabled) return;
+    if (state.touchUi) return;
     if (state.input.pointerLocked) {
       const mx = Number(ev.movementX) || 0;
       const my = Number(ev.movementY) || 0;
@@ -2304,6 +2465,342 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   }
 
   // ------------------------------------------------------------
+  // Mobile touch controls: virtual gamepad, touchpad, soft keyboard
+  // ------------------------------------------------------------
+  function touchInputActive() {
+    return state.touchUi && state.touchMode === 'gamepad' && state.input.enabled
+      && state.screen === 'stream' && state.connected && !state.reconnecting;
+  }
+  function touchTrackpadActive() {
+    return state.touchUi && state.touchMode === 'trackpad' && state.input.enabled
+      && state.screen === 'stream' && state.connected && !state.reconnecting;
+  }
+
+  // --- virtual gamepad (reuses the standard 17-button / 4-axis / 2-trigger layout) ---
+  function virtualPadApply() {
+    if (!touchInputActive()) return;
+    const vp = state.virtualPad;
+    const prevEngaged = vp.engaged;
+    vp.holding = vp.buttons.some((v) => v > 0.5)
+      || Math.abs(vp.axes[0]) > 0.02 || Math.abs(vp.axes[1]) > 0.02
+      || Math.abs(vp.axes[2]) > 0.02 || Math.abs(vp.axes[3]) > 0.02;
+    const pad = {
+      connected: true, id: VIRTUAL_PAD_ID,
+      axes: vp.axes.slice(), buttons: vp.buttons.slice(), triggers: vp.triggers.slice(),
+    };
+    state.pad = pad;
+    vp.engaged = true;
+    state.input.virtualPadPackets = (state.input.virtualPadPackets || 0) + 1;
+    sendGamepadSnapshot(pad, nowMs());
+    if (!prevEngaged) refreshPadUi();
+  }
+
+  function resetVirtualPadLocal() {
+    const vp = state.virtualPad;
+    const hadVirtual = !!(state.pad && state.pad.id === VIRTUAL_PAD_ID);
+    vp.holding = false;
+    vp.engaged = false;
+    vp.axes[0] = 0; vp.axes[1] = 0; vp.axes[2] = 0; vp.axes[3] = 0;
+    for (let i = 0; i < 17; i++) vp.buttons[i] = 0;
+    vp.triggers[0] = 0; vp.triggers[1] = 0;
+    vp.buttonPointers.clear();
+    touchRuntime.sticks.forEach((s) => {
+      s.el.classList.remove('active');
+      if (s.knob) s.knob.style.transform = 'translate(0px, 0px)';
+    });
+    if (els.vgButtons) els.vgButtons.forEach((b) => b.classList.remove('pressed'));
+    if (hadVirtual) {
+      state.pad = { connected: false, id: '', axes: [0, 0, 0, 0], buttons: new Array(17).fill(0), triggers: [0, 0] };
+      state.padLastSent = 0;
+      if (els.gamepadChip) refreshPadUi();
+    }
+  }
+
+  function applyVirtualButton(idx, value, el) {
+    if (!touchInputActive()) return;
+    const vp = state.virtualPad;
+    vp.buttons[idx] = value;
+    if (idx === 6) vp.triggers[0] = value;
+    if (idx === 7) vp.triggers[1] = value;
+    if (el) el.classList.toggle('pressed', value > 0.5);
+    virtualPadApply();
+  }
+
+  function onVirtualButtonDown(ev) {
+    if (!touchInputActive()) return;
+    const el = ev.currentTarget;
+    const idx = parseInt(el.dataset.vbtn, 10);
+    if (!Number.isInteger(idx) || idx < 0 || idx > 16) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const vp = state.virtualPad;
+    if (vp.buttonPointers.has(idx)) return;
+    vp.buttonPointers.set(idx, ev.pointerId);
+    try { el.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
+    applyVirtualButton(idx, 1, el);
+  }
+
+  function onVirtualButtonUp(ev) {
+    const el = ev.currentTarget;
+    const idx = parseInt(el.dataset.vbtn, 10);
+    const vp = state.virtualPad;
+    if (!Number.isInteger(idx) || vp.buttonPointers.get(idx) !== ev.pointerId) return;
+    ev.preventDefault();
+    vp.buttonPointers.delete(idx);
+    applyVirtualButton(idx, 0, el);
+  }
+
+  function bindVirtualStick(el, axisIndex) {
+    if (!el) return;
+    const knob = el.querySelector('.vg-stick-knob');
+    let activePointer = null;
+    const move = (ev) => {
+      if (activePointer !== ev.pointerId || !touchInputActive()) return;
+      ev.preventDefault();
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const max = rect.width * 0.30;
+      let dx = ev.clientX - cx;
+      let dy = ev.clientY - cy;
+      const mag = Math.hypot(dx, dy);
+      if (mag > max) { dx = (dx / mag) * max; dy = (dy / mag) * max; }
+      const nx = dx / max;
+      const ny = dy / max;
+      const vp = state.virtualPad;
+      vp.axes[axisIndex] = Math.abs(nx) < 0.06 ? 0 : clamp(nx, -1, 1);
+      vp.axes[axisIndex + 1] = Math.abs(ny) < 0.06 ? 0 : clamp(ny, -1, 1);
+      if (knob) knob.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
+      virtualPadApply();
+    };
+    const up = (ev) => {
+      if (activePointer !== ev.pointerId) return;
+      activePointer = null;
+      const vp = state.virtualPad;
+      vp.axes[axisIndex] = 0;
+      vp.axes[axisIndex + 1] = 0;
+      if (knob) knob.style.transform = 'translate(0px, 0px)';
+      el.classList.remove('active');
+      virtualPadApply();
+    };
+    el.addEventListener('pointerdown', (ev) => {
+      if (!touchInputActive() || activePointer !== null) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      activePointer = ev.pointerId;
+      try { el.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
+      el.classList.add('active');
+      move(ev);
+    });
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', up);
+    el.addEventListener('lostpointercapture', up);
+    el.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    touchRuntime.sticks.push({ el, knob, axisIndex });
+  }
+
+  // --- touch trackpad (relative mouse + tap click + two-finger right click / scroll) ---
+  function resetTouchpadLocal() {
+    touchRuntime.tpPointers.clear();
+    touchRuntime.tpGesture = { startT: 0, moved: false, maxFingers: 0 };
+    touchRuntime.tpWheelAcc = 0;
+    touchRuntime.holdButtons.forEach((h) => h.reset());
+  }
+
+  function sendTouchClick(btn) {
+    if (!state.connected || !state.input.enabled) return;
+    sendInputRecord({ kind: 'mouse_button', button: btn, action: 'down' }, recordMouseButton(btn, true));
+    sendInputRecord({ kind: 'mouse_button', button: btn, action: 'up' }, recordMouseButton(btn, false));
+    state.input.touchClicks = (state.input.touchClicks || 0) + 1;
+  }
+
+  function onTpPointerDown(ev) {
+    if (!touchTrackpadActive()) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (state.mobileDockOpen) { closeMobileDock(); return; }
+    if (document.activeElement === els.mobileKeyInput) blurMobileKeyboard();
+    try { els.tpSurface.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
+    const tp = touchRuntime.tpPointers;
+    if (!tp.size) touchRuntime.tpGesture = { startT: nowMs(), moved: false, maxFingers: 0 };
+    tp.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, startX: ev.clientX, startY: ev.clientY });
+    touchRuntime.tpGesture.maxFingers = Math.max(touchRuntime.tpGesture.maxFingers, tp.size);
+  }
+
+  function onTpPointerMove(ev) {
+    if (!touchTrackpadActive()) return;
+    const tp = touchRuntime.tpPointers;
+    const p = tp.get(ev.pointerId);
+    if (!p) return;
+    ev.preventDefault();
+    const dx = ev.clientX - p.x;
+    const dy = ev.clientY - p.y;
+    p.x = ev.clientX;
+    p.y = ev.clientY;
+    const g = touchRuntime.tpGesture;
+    if (Math.hypot(ev.clientX - p.startX, ev.clientY - p.startY) > TP_TAP_MOVE) g.moved = true;
+    if (tp.size >= 2) {
+      // Two-finger scroll: finger up -> wheel down (natural scrolling on the host)
+      touchRuntime.tpWheelAcc -= dy * 1.2;
+      let guard = 0;
+      while (Math.abs(touchRuntime.tpWheelAcc) >= TP_WHEEL_STEP && guard++ < 4) {
+        const sign = Math.sign(touchRuntime.tpWheelAcc);
+        const wy = sign * 120;
+        touchRuntime.tpWheelAcc -= sign * TP_WHEEL_STEP;
+        sendInputRecord({ kind: 'wheel', dx: 0, dy: wy }, recordWheel(0, wy));
+      }
+      return;
+    }
+    if (dx || dy) {
+      const sens = (state.sensitivity || 1) * TP_MOVE_SCALE;
+      state.input.relX += dx * sens;
+      state.input.relY += dy * sens;
+      state.input.touchRelative = true;
+      state.input.touchMoves = (state.input.touchMoves || 0) + 1;
+      scheduleMouseFlush();
+    }
+  }
+
+  function tpPointerEnd(ev, cancelled) {
+    const tp = touchRuntime.tpPointers;
+    if (!tp.has(ev.pointerId)) return;
+    if (!touchTrackpadActive()) {
+      tp.delete(ev.pointerId);
+      if (!tp.size) touchRuntime.tpGesture = { startT: 0, moved: false, maxFingers: 0 };
+      return;
+    }
+    ev.preventDefault();
+    tp.delete(ev.pointerId);
+    if (!tp.size) {
+      const g = touchRuntime.tpGesture;
+      const dur = nowMs() - g.startT;
+      if (!cancelled && !g.moved && dur <= TP_TAP_MS) {
+        sendTouchClick(g.maxFingers >= 2 ? 2 : 0);
+      }
+      touchRuntime.tpWheelAcc = 0;
+      touchRuntime.tpGesture = { startT: 0, moved: false, maxFingers: 0 };
+    }
+  }
+  function onTpPointerUp(ev) { tpPointerEnd(ev, false); }
+  function onTpPointerCancel(ev) { tpPointerEnd(ev, true); }
+
+  function bindTouchMouseHold(el, btn) {
+    if (!el) return;
+    let pointerId = null;
+    const down = (ev) => {
+      if (!touchTrackpadActive() || pointerId !== null) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      pointerId = ev.pointerId;
+      try { el.setPointerCapture(ev.pointerId); } catch (_) { /* ignore */ }
+      el.classList.add('pressed');
+      state.input.buttonsDown.add(btn);
+      sendInputRecord({ kind: 'mouse_button', button: btn, action: 'down' }, recordMouseButton(btn, true));
+    };
+    const up = (ev) => {
+      if (pointerId !== ev.pointerId) return;
+      pointerId = null;
+      el.classList.remove('pressed');
+      state.input.buttonsDown.delete(btn);
+      if (state.connected && state.input.enabled) {
+        sendInputRecord({ kind: 'mouse_button', button: btn, action: 'up' }, recordMouseButton(btn, false));
+      }
+    };
+    el.addEventListener('pointerdown', down);
+    el.addEventListener('pointerup', up);
+    el.addEventListener('pointercancel', up);
+    el.addEventListener('lostpointercapture', up);
+    el.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    touchRuntime.holdButtons.push({
+      el,
+      reset: () => { pointerId = null; el.classList.remove('pressed'); },
+    });
+  }
+
+  // --- soft keyboard bridge: hidden textarea -> scan-code key taps ---
+  const ASCII_KEY_DIRECT = {
+    '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight', '\\': 'Backslash',
+    ';': 'Semicolon', "'": 'Quote', '`': 'Backquote', ',': 'Comma', '.': 'Period', '/': 'Slash',
+  };
+  const ASCII_KEY_SHIFTED = {
+    '!': 'Digit1', '@': 'Digit2', '#': 'Digit3', '$': 'Digit4', '%': 'Digit5', '^': 'Digit6',
+    '&': 'Digit7', '*': 'Digit8', '(': 'Digit9', ')': 'Digit0', '_': 'Minus', '+': 'Equal',
+    '{': 'BracketLeft', '}': 'BracketRight', '|': 'Backslash', ':': 'Semicolon', '"': 'Quote',
+    '~': 'Backquote', '<': 'Comma', '>': 'Period', '?': 'Slash',
+  };
+  function asciiKeyForChar(ch) {
+    if (ch === '\n' || ch === '\r') return { code: 'Enter', shift: false };
+    if (ch === '\t') return { code: 'Tab', shift: false };
+    if (ch === ' ') return { code: 'Space', shift: false };
+    if (ch >= 'a' && ch <= 'z') return { code: `Key${ch.toUpperCase()}`, shift: false };
+    if (ch >= 'A' && ch <= 'Z') return { code: `Key${ch}`, shift: true };
+    if (ch >= '0' && ch <= '9') return { code: `Digit${ch}`, shift: false };
+    if (ASCII_KEY_SHIFTED[ch]) return { code: ASCII_KEY_SHIFTED[ch], shift: true };
+    if (ASCII_KEY_DIRECT[ch]) return { code: ASCII_KEY_DIRECT[ch], shift: false };
+    return null;
+  }
+  function sendKeyTap(code, shift) {
+    if (!code) return;
+    if (shift) sendInputRecord({ kind: 'key', code: 'ShiftLeft', action: 'down' }, recordKey('ShiftLeft', true));
+    sendInputRecord({ kind: 'key', code, action: 'down' }, recordKey(code, true));
+    sendInputRecord({ kind: 'key', code, action: 'up' }, recordKey(code, false));
+    if (shift) sendInputRecord({ kind: 'key', code: 'ShiftLeft', action: 'up' }, recordKey('ShiftLeft', false));
+    state.input.touchKeys = (state.input.touchKeys || 0) + 1;
+  }
+  function onMobileKeyInput() {
+    const el = els.mobileKeyInput;
+    if (!el || touchRuntime.composing) return;
+    const prev = touchRuntime.mobileKeysLast || '';
+    const next = el.value || '';
+    if (next.length > 120) {
+      el.value = '';
+      touchRuntime.mobileKeysLast = '';
+      return;
+    }
+    let prefix = 0;
+    const maxPrefix = Math.min(prev.length, next.length);
+    while (prefix < maxPrefix && prev.charCodeAt(prefix) === next.charCodeAt(prefix)) prefix++;
+    let suffix = 0;
+    const maxSuffix = Math.min(prev.length - prefix, next.length - prefix);
+    while (suffix < maxSuffix
+      && prev.charCodeAt(prev.length - 1 - suffix) === next.charCodeAt(next.length - 1 - suffix)) suffix++;
+    const deleted = prev.length - prefix - suffix;
+    const inserted = next.slice(prefix, next.length - suffix);
+    for (let i = 0; i < deleted; i++) sendKeyTap('Backspace', false);
+    for (const ch of inserted) {
+      const k = asciiKeyForChar(ch);
+      if (k) sendKeyTap(k.code, k.shift);
+    }
+    touchRuntime.mobileKeysLast = next;
+  }
+  function focusMobileKeyboard() {
+    const el = els.mobileKeyInput;
+    if (!el || !state.touchUi) return;
+    touchRuntime.mobileKeysLast = '';
+    el.value = '';
+    try { el.focus({ preventScroll: true }); } catch (_) { try { el.focus(); } catch (_) { /* ignore */ } }
+    if (els.tpBtnKeyboard) els.tpBtnKeyboard.classList.add('is-on');
+    toast('已打开手机键盘：输入会发送到 Windows 主机（英文、数字与常用符号）', 2600);
+  }
+  function blurMobileKeyboard() {
+    const el = els.mobileKeyInput;
+    if (el) {
+      try { el.blur(); } catch (_) { /* ignore */ }
+      el.value = '';
+    }
+    touchRuntime.mobileKeysLast = '';
+    if (els.tpBtnKeyboard) els.tpBtnKeyboard.classList.remove('is-on');
+  }
+  function toggleMobileKeyboard() {
+    const el = els.mobileKeyInput;
+    if (!el) return;
+    if (document.activeElement === el) blurMobileKeyboard();
+    else focusMobileKeyboard();
+  }
+
+  // ------------------------------------------------------------
   // Gamepad bridge (Gamepad API → host)
   // ------------------------------------------------------------
   function sendGamepadSnapshot(pad, t) {
@@ -2320,8 +2817,23 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   // the host's stale-input housekeeping never neutralises a resting controller.
   function pollGamepad(now) {
     if (state.screen !== 'stream' || !state.connected || state.reconnecting) return;
-    if (typeof navigator.getGamepads !== 'function') return;
     const t = (typeof now === 'number' && now > 0) ? now : nowMs();
+    const vp = state.virtualPad;
+    if (vp.holding || (vp.engaged && touchInputActive())) {
+      // Virtual gamepad in use (or released to neutral while still on screen): keep its
+      // state alive at 20 Hz so the host sees a stable controller and a resting physical
+      // controller never overwrites it mid-press.
+      if (!state.padLastSent || t - state.padLastSent >= GAMEPAD_KEEPALIVE_MS) {
+        const virtual = {
+          connected: true, id: VIRTUAL_PAD_ID,
+          axes: vp.axes.slice(), buttons: vp.buttons.slice(), triggers: vp.triggers.slice(),
+        };
+        state.pad = virtual;
+        sendGamepadSnapshot(virtual, t);
+      }
+      return;
+    }
+    if (typeof navigator.getGamepads !== 'function') return;
     let pad = null;
     let list = [];
     try { list = navigator.getGamepads() || []; } catch (_) { return; }
@@ -2450,6 +2962,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   function togglePanel(name) {
     if (state.screen !== 'stream') return;
     const next = !state.panels[name];
+    if (state.touchUi) closeMobileDock();
     closePanels(true);
     if (next) {
       state.panels[name] = true;
@@ -2458,7 +2971,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     }
     syncPanelButtons();
     if (!next) {
-      if (state.input.enabled && state.mouseMode === 'desktop' && !state.reconnecting) {
+      if (state.input.enabled && !state.touchUi && state.mouseMode === 'desktop' && !state.reconnecting) {
         try { els.canvas.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
       }
     }
@@ -2471,7 +2984,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (els.panelSettings) els.panelSettings.hidden = true;
     if (els.panelHelp) els.panelHelp.hidden = true;
     if (els.btnSettings) syncPanelButtons();
-    if (had && !keepFocusControl && state.screen === 'stream' && state.input.enabled && state.mouseMode === 'desktop' && !state.reconnecting) {
+    if (had && !keepFocusControl && !state.touchUi && state.screen === 'stream' && state.input.enabled && state.mouseMode === 'desktop' && !state.reconnecting) {
       try { els.canvas.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
     }
   }
@@ -2523,16 +3036,23 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     const backend = (state.gamepadInfo && state.gamepadInfo.backend) || 'off';
     const pad = state.pad;
     const connected = !!pad.connected;
-    els.gamepadChip.classList.toggle('connected', connected && backend !== 'off');
+    const virtualActive = state.touchUi && state.touchMode === 'gamepad' && state.input.enabled;
+    els.gamepadChip.classList.toggle('connected', (connected || virtualActive) && backend !== 'off');
     let text;
     if (backend === 'off') text = '手柄输入已关闭';
+    else if (virtualActive) text = backend === 'vigem' ? '触控手柄 · Xbox 虚拟手柄' : '触控手柄 · 键鼠映射';
     else if (connected) text = backend === 'vigem' ? '手柄 · Xbox 虚拟手柄' : '手柄 · 键鼠映射';
     else text = backend === 'vigem' ? '等待手柄 · ViGEm 就绪' : '未检测到手柄 · 键鼠映射';
-    els.gamepadChip.title = connected ? `浏览器已识别手柄：${pad.id}` : '在 Mac 上连接手柄后按任意键';
+    els.gamepadChip.title = virtualActive
+      ? '屏幕虚拟手柄已启用：双摇杆、十字键、ABXY、LB / RB、LT / RT、BACK / START'
+      : (connected ? `浏览器已识别手柄：${pad.id}` : '连接 USB / 蓝牙手柄后按任意键，或使用手机触控手柄');
     els.gamepadLabel.textContent = text;
 
-    els.helpPadStatus.classList.toggle('connected', connected);
-    if (connected) {
+    els.helpPadStatus.classList.toggle('connected', connected || virtualActive);
+    if (virtualActive && !connected) {
+      els.helpPadTitle.textContent = '触控手柄已启用';
+      els.helpPadSub.textContent = '屏幕虚拟手柄：双摇杆、十字键、ABXY、LB/RB、LT/RT、BACK/START';
+    } else if (connected) {
       els.helpPadTitle.textContent = '已检测到手柄';
       const id = pad.id || '标准手柄';
       els.helpPadSub.textContent = id.length > 72 ? `${id.slice(0, 72)}…` : id;
@@ -2578,8 +3098,37 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   }
 
   function updateControlUi() {
+    const touch = state.touchUi;
     const lockedMode = state.mouseMode === 'locked';
     els.modeButtons.forEach((b) => b.classList.toggle('active', b.dataset.mode === state.mouseMode));
+    syncTouchModeUi();
+    document.body.classList.toggle('pointer-locked', !!state.input.pointerLocked);
+    document.body.classList.toggle('control-active', !!state.input.enabled);
+    if (els.mobileControls) els.mobileControls.setAttribute('aria-hidden', (touch && state.input.enabled) ? 'false' : 'true');
+
+    if (touch) {
+      const padMode = state.touchMode === 'gamepad';
+      els.overlayMode.textContent = padMode ? '触控手柄（虚拟 Xbox 手柄）' : '触控板（触控鼠标 + 软键盘）';
+      els.controlTitle.textContent = state.input.enabled ? '触控控制已启用' : '点击画面开始触控游玩';
+      els.controlSub.innerHTML = padMode
+        ? '左侧摇杆移动、右侧摇杆视角，ABXY、十字键与 LB / RB / LT / RT 操作。右上角菜单可切换「触控板」或调整画质。'
+        : '单指滑动移动鼠标，轻点左键，双指轻点右键，双指滑动滚轮；点右侧「键盘」呼出手机输入法向主机打字。';
+      els.overlayPlay.querySelector('span').textContent = '开始游戏';
+      els.overlayMini.textContent = '仅启用触控';
+      if (els.controlIconUse) els.controlIconUse.setAttribute('href', padMode ? '#i-gamepad' : '#i-touch');
+      if (state.input.enabled) {
+        els.btnControl.classList.add('on');
+        els.btnControl.classList.remove('accent');
+        els.controlLabel.textContent = '停止触控';
+      } else {
+        els.btnControl.classList.remove('on');
+        els.btnControl.classList.add('accent');
+        els.controlLabel.textContent = '开始触控';
+      }
+      return;
+    }
+
+    if (els.controlIconUse) els.controlIconUse.setAttribute('href', '#i-mouse');
     els.overlayMode.textContent = lockedMode ? '鼠标锁定（相对位移）' : '桌面鼠标（直接点击）';
     els.controlTitle.textContent = lockedMode ? '点击画面开始控制' : '点击画面启用桌面控制';
     els.controlSub.innerHTML = lockedMode
@@ -2587,9 +3136,6 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       : '鼠标指针会直接点击 Windows 桌面；键盘输入将发送到主机。适合启动器、2D 游戏与网页操作。';
     els.overlayPlay.querySelector('span').textContent = lockedMode ? '全屏开玩' : '全屏并启用';
     els.overlayMini.textContent = '仅启用控制';
-
-    document.body.classList.toggle('pointer-locked', !!state.input.pointerLocked);
-    document.body.classList.toggle('control-active', !!state.input.enabled);
 
     if (state.input.enabled) {
       els.btnControl.classList.add('on');
@@ -2703,6 +3249,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     // Stream chrome
     els.btnDisconnect.addEventListener('click', disconnectManual);
     els.btnFullscreen.addEventListener('click', toggleFullscreen);
+    if (els.btnMobileMenu) els.btnMobileMenu.addEventListener('click', toggleMobileDock);
+    els.touchModeButtons.forEach((b) => b.addEventListener('click', () => setTouchMode(b.dataset.touchMode)));
     els.btnControl.addEventListener('click', toggleControl);
     if (els.btnAudio) els.btnAudio.addEventListener('click', toggleAudioMute);
     els.overlayPlay.addEventListener('click', () => activateControl(true));
@@ -2712,12 +3260,73 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     els.btnHelp.addEventListener('click', () => togglePanel('help'));
     els.closePanelButtons.forEach((b) => b.addEventListener('click', () => closePanels()));
 
+    // Mobile touch controls: virtual gamepad
+    els.vgButtons.forEach((b) => {
+      b.addEventListener('pointerdown', onVirtualButtonDown);
+      b.addEventListener('pointerup', onVirtualButtonUp);
+      b.addEventListener('pointercancel', onVirtualButtonUp);
+      b.addEventListener('lostpointercapture', onVirtualButtonUp);
+      b.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    });
+    bindVirtualStick(els.vgStickLeft, 0);
+    bindVirtualStick(els.vgStickRight, 2);
+
+    // Mobile touch controls: trackpad + toolbar
+    if (els.tpSurface) {
+      els.tpSurface.addEventListener('pointerdown', onTpPointerDown);
+      els.tpSurface.addEventListener('pointermove', onTpPointerMove);
+      els.tpSurface.addEventListener('pointerup', onTpPointerUp);
+      els.tpSurface.addEventListener('pointercancel', onTpPointerCancel);
+      els.tpSurface.addEventListener('lostpointercapture', onTpPointerCancel);
+      els.tpSurface.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    }
+    bindTouchMouseHold(els.tpBtnLeft, 0);
+    bindTouchMouseHold(els.tpBtnRight, 2);
+    if (els.tpBtnKeyboard) els.tpBtnKeyboard.addEventListener('click', toggleMobileKeyboard);
+    if (els.tpBtnEsc) {
+      els.tpBtnEsc.addEventListener('pointerdown', (ev) => {
+        if (!touchTrackpadActive()) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        sendKeyTap('Escape', false);
+      });
+      els.tpBtnEsc.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    }
+
+    // Mobile soft keyboard bridge
+    if (els.mobileKeyInput) {
+      els.mobileKeyInput.addEventListener('input', onMobileKeyInput);
+      els.mobileKeyInput.addEventListener('compositionstart', () => { touchRuntime.composing = true; });
+      els.mobileKeyInput.addEventListener('compositionend', () => {
+        touchRuntime.composing = false;
+        onMobileKeyInput();
+      });
+      els.mobileKeyInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Backspace' && !els.mobileKeyInput.value) {
+          ev.preventDefault();
+          sendKeyTap('Backspace', false);
+        }
+      });
+      els.mobileKeyInput.addEventListener('blur', () => {
+        touchRuntime.mobileKeysLast = '';
+        els.mobileKeyInput.value = '';
+        if (els.tpBtnKeyboard) els.tpBtnKeyboard.classList.remove('is-on');
+      });
+    }
+
     // Panels: clicking outside closes them
     document.addEventListener('mousedown', (ev) => {
       if (!(state.panels.settings || state.panels.help)) return;
       const t = ev.target;
       if (t && t.closest && t.closest('#panel-settings, #panel-help, #btn-settings, #btn-help')) return;
       closePanels();
+    }, true);
+    // Mobile menu sheet: any press outside the sheet or its toggle closes it
+    document.addEventListener('pointerdown', (ev) => {
+      if (!state.mobileDockOpen) return;
+      const t = ev.target;
+      if (t && t.closest && t.closest('#dock-wrap, #btn-mobile-menu, #panel-settings, #panel-help')) return;
+      closeMobileDock();
     }, true);
 
     // Settings controls
@@ -2740,6 +3349,14 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (HAS_RAW_POINTER) window.addEventListener('pointerrawupdate', onRawPointerMove, { capture: true, passive: true });
     window.addEventListener('mousemove', onDocumentMouseMove);
     window.addEventListener('resize', layoutStream);
+    window.addEventListener('orientationchange', () => {
+      setTimeout(layoutStream, 120);
+      setTimeout(layoutStream, 460);
+    });
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', layoutStream);
+    document.addEventListener('gesturestart', (ev) => {
+      if (state.screen === 'stream') ev.preventDefault();
+    }, { passive: false });
     if (els.video) {
       els.video.addEventListener('loadedmetadata', () => { syncVideoGeometry(media); chaseLiveEdge(); });
       els.video.addEventListener('resize', () => syncVideoGeometry(media));
@@ -2814,6 +3431,12 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     updateConnectHost();
     bindVideoFrameStats();
 
+    state.touchUi = detectTouchUi();
+    document.body.classList.toggle('is-touch', state.touchUi);
+    const savedTouchMode = localStorage.getItem(STORAGE.touchMode);
+    state.touchMode = savedTouchMode === 'trackpad' ? 'trackpad' : 'gamepad';
+    syncTouchModeUi();
+
     const savedMode = localStorage.getItem(STORAGE.mouseMode);
     state.mouseMode = savedMode === 'desktop' ? 'desktop' : 'locked';
     state.audio.muted = localStorage.getItem(STORAGE.audioMuted) === '1';
@@ -2827,7 +3450,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     bindEvents();
     els.screenStream.hidden = true;
     els.screenConnect.hidden = false;
-    document.body.classList.remove('has-frame', 'pointer-locked', 'control-active', 'is-fullscreen');
+    document.body.classList.remove('has-frame', 'pointer-locked', 'control-active', 'is-fullscreen', 'mobile-dock-open');
     refreshUi();
 
     const params = new URLSearchParams(location.search);
@@ -2838,7 +3461,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       connectToHost(urlKey);
     } else {
       if (lastKey) els.codeInput.value = lastKey;
-      setTimeout(() => { try { els.codeInput.focus(); } catch (_) { /* ignore */ } }, 120);
+      // Do not pop the soft keyboard automatically on phones: keep the pairing form visible.
+      if (!state.touchUi) setTimeout(() => { try { els.codeInput.focus(); } catch (_) { /* ignore */ } }, 120);
     }
 
     requestAnimationFrame(frameLoop);
@@ -2878,6 +3502,18 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
           jsonPackets: state.input.jsonPackets || 0,
           gamepadPackets: state.input.gamepadPackets || 0,
           rawPointerEvents: state.input.rawPointerEvents || 0,
+          touchRelative: !!state.input.touchRelative,
+        },
+        touch: {
+          ui: !!state.touchUi,
+          mode: state.touchMode,
+          dockOpen: !!state.mobileDockOpen,
+          virtualPadPackets: state.input.virtualPadPackets || 0,
+          trackpadMoves: state.input.touchMoves || 0,
+          trackpadClicks: state.input.touchClicks || 0,
+          softKeys: state.input.touchKeys || 0,
+          axes: state.virtualPad.axes.slice(),
+          buttons: state.virtualPad.buttons.slice(),
         },
         frames: perf.totalFrames,
         audio: {

@@ -5,6 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#070912">
   <meta name="color-scheme" content="dark">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="LumaPlay">
+  <meta name="format-detection" content="telephone=no">
   <title>LumaPlay · 局域网串流</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/style.css">
@@ -43,6 +48,7 @@
     <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M2.5 9a14 14 0 0 1 19 0M5.8 12.5a9.4 9.4 0 0 1 12.4 0M9 15.8a4.6 4.6 0 0 1 6 0"/><circle cx="12" cy="19" r="1" fill="currentColor" stroke="none"/></symbol>
     <symbol id="i-volume" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.7 7.7 0 0 1 0 11"/></symbol>
     <symbol id="i-volume-off" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="m16 9.5 5 5M21 9.5l-5 5"/></symbol>
+    <symbol id="i-touch" viewBox="0 0 24 24"><rect x="6.5" y="2.5" width="11" height="19" rx="2.6"/><path d="M10.4 18.2h3.2M9.5 6.8h5"/><path d="M12 10.2v4.2M10 12.4h4"/></symbol>
   </defs>
 </svg>
 
@@ -70,8 +76,8 @@
     <main class="connect-layout">
       <div class="connect-copy">
         <div class="eyebrow"><span class="eyebrow-line"></span> BROWSER → WINDOWS 11</div>
-        <h1>在 Mac 浏览器里，<br><span class="grad-text">直接开玩 PC 游戏。</span></h1>
-        <p class="lead">LumaPlay 把你的 Windows 主机变成一台私人云游戏主机。打开浏览器、输入配对码，画面、键盘、鼠标与手柄一步直达。</p>
+        <h1>在电脑或手机浏览器里，<br><span class="grad-text">直接开玩 PC 游戏。</span></h1>
+        <p class="lead">LumaPlay 把你的 Windows 主机变成一台私人云游戏主机。打开浏览器、输入配对码，画面、键盘、鼠标、手柄与触控一步直达。</p>
 
         <div class="feature-grid">
           <div class="feature">
@@ -80,11 +86,11 @@
           </div>
           <div class="feature">
             <div class="feature-ic"><svg><use href="#i-keyboard"/></svg></div>
-            <div><b>原生键鼠输入</b><span>扫描码级键盘注入，兼容游戏 RawInput 与桌面操作。</span></div>
+            <div><b>原生键鼠与触控</b><span>扫描码级键盘注入；手机、平板自动启用虚拟手柄与触控板。</span></div>
           </div>
           <div class="feature">
             <div class="feature-ic"><svg><use href="#i-gamepad"/></svg></div>
-            <div><b>手柄即插即玩</b><span>Mac 上的 Xbox / PS / Switch 手柄可映射为虚拟 Xbox 360。</span></div>
+            <div><b>手柄即插即玩</b><span>Xbox / PS / Switch 手柄映射为虚拟 Xbox 360，也可用屏幕虚拟手柄。</span></div>
           </div>
           <div class="feature">
             <div class="feature-ic"><svg><use href="#i-shield"/></svg></div>
@@ -94,8 +100,8 @@
 
         <ol class="steps">
           <li><span class="step-no">01</span><div><b>在 Windows 启动器添加游戏</b><p>选择 <code>.exe</code> 或快捷方式，一键启动并自动切换到游戏窗口。</p></div></li>
-          <li><span class="step-no">02</span><div><b>用浏览器打开本页并配对</b><p>扫码或输入启动器上显示的 6 位配对码。</p></div></li>
-          <li><span class="step-no">03</span><div><b>全屏开玩</b><p>支持键盘、鼠标与手柄；按 <kbd>Esc</kbd> 随时释放鼠标。</p></div></li>
+          <li><span class="step-no">02</span><div><b>用浏览器打开本页并配对</b><p>电脑或手机连上同一局域网，输入启动器上显示的 6 位配对码。</p></div></li>
+          <li><span class="step-no">03</span><div><b>全屏开玩</b><p>支持键盘、鼠标、手柄与手机触控；按 <kbd>Esc</kbd> 随时释放鼠标。</p></div></li>
         </ol>
       </div>
 
@@ -159,7 +165,7 @@
 
     <footer class="connect-footer">
       <span>LumaPlay · Rust 局域网串流启动器</span>
-      <span>推荐使用 Safari 15+ / Chrome / Edge / Firefox 最新版本</span>
+      <span>推荐使用 Safari 15+ / Chrome / Edge / Firefox 最新版本（含 iOS / Android 浏览器）</span>
     </footer>
   </section>
 
@@ -222,6 +228,9 @@
         <div class="hud-stat hide-sm" title="视频码率"><span>码率</span><b id="stat-bitrate">—</b></div>
         <div class="hud-stat hide-md" title="当前输出分辨率"><span>输出</span><b id="stat-res">—</b></div>
         <span class="hud-sep"></span>
+        <button id="btn-mobile-menu" class="icon-btn mobile-only" type="button" title="触控与串流菜单" aria-label="打开触控菜单" aria-expanded="false">
+          <svg><use href="#i-sliders"/></svg>
+        </button>
         <button id="btn-fullscreen" class="icon-btn" type="button" title="进入 / 退出全屏" aria-label="切换全屏">
           <svg><use href="#i-fullscreen"/></svg>
         </button>
@@ -235,9 +244,13 @@
     <div id="dock-wrap" class="dock-wrap">
       <div class="dock glass" id="dock">
         <div class="dock-group">
-          <button id="btn-control" class="dock-btn accent" type="button" title="开启或停止键鼠控制">
+          <button id="btn-control" class="dock-btn accent" type="button" title="开启或停止键鼠 / 触控控制">
             <svg><use href="#i-mouse"/></svg><span id="control-label">开始控制</span>
           </button>
+          <div class="segmented touch-only" id="touch-mode" role="group" aria-label="触控模式">
+            <button type="button" data-touch-mode="gamepad" title="屏幕虚拟手柄：适合动作、赛车、平台游戏">触控手柄</button>
+            <button type="button" data-touch-mode="trackpad" title="触控板鼠标 + 手机软键盘：适合桌面与 2D 游戏">触控板</button>
+          </div>
           <div class="segmented" id="mouse-mode" role="group" aria-label="鼠标模式">
             <button type="button" data-mode="locked" title="锁定鼠标，适合 3D 游戏（相对位移）">鼠标锁定</button>
             <button type="button" data-mode="desktop" title="直接点击远程桌面（绝对位置）">桌面鼠标</button>
@@ -260,6 +273,54 @@
         </div>
       </div>
     </div>
+
+    <!-- 移动端触控层：虚拟手柄 / 触控板（仅触控设备 + 控制启用时显示） -->
+    <div id="mobile-controls" class="mobile-controls" aria-hidden="true">
+      <div id="vg-layer" class="vg-layer">
+        <div class="vg-top-left">
+          <button type="button" class="vg-btn vg-trigger" data-vbtn="6" aria-label="LT">LT</button>
+          <button type="button" class="vg-btn vg-bumper" data-vbtn="4" aria-label="LB">LB</button>
+        </div>
+        <div class="vg-top-right">
+          <button type="button" class="vg-btn vg-bumper" data-vbtn="5" aria-label="RB">RB</button>
+          <button type="button" class="vg-btn vg-trigger" data-vbtn="7" aria-label="RT">RT</button>
+        </div>
+        <div class="vg-top-center">
+          <button type="button" class="vg-btn vg-mini" data-vbtn="8" aria-label="Back">BACK</button>
+          <button type="button" class="vg-btn vg-mini" data-vbtn="9" aria-label="Start">START</button>
+        </div>
+        <div class="vg-stick vg-stick-left" id="vg-stick-left" role="slider" aria-label="左摇杆">
+          <div class="vg-stick-base"><div class="vg-stick-knob"></div></div>
+        </div>
+        <div class="vg-dpad" id="vg-dpad" aria-label="十字键">
+          <button type="button" class="vg-btn vg-dpad-btn dpad-up" data-vbtn="12" aria-label="方向上">▲</button>
+          <button type="button" class="vg-btn vg-dpad-btn dpad-left" data-vbtn="14" aria-label="方向左">◀</button>
+          <button type="button" class="vg-btn vg-dpad-btn dpad-right" data-vbtn="15" aria-label="方向右">▶</button>
+          <button type="button" class="vg-btn vg-dpad-btn dpad-down" data-vbtn="13" aria-label="方向下">▼</button>
+        </div>
+        <div class="vg-stick vg-stick-right" id="vg-stick-right" role="slider" aria-label="右摇杆">
+          <div class="vg-stick-base"><div class="vg-stick-knob"></div></div>
+        </div>
+        <div class="vg-face" id="vg-face" aria-label="动作按键">
+          <button type="button" class="vg-btn vg-face-btn face-y" data-vbtn="3" aria-label="Y">Y</button>
+          <button type="button" class="vg-btn vg-face-btn face-x" data-vbtn="2" aria-label="X">X</button>
+          <button type="button" class="vg-btn vg-face-btn face-b" data-vbtn="1" aria-label="B">B</button>
+          <button type="button" class="vg-btn vg-face-btn face-a" data-vbtn="0" aria-label="A">A</button>
+        </div>
+      </div>
+      <div id="tp-layer" class="tp-layer">
+        <div id="tp-surface" class="tp-surface" aria-label="触控板"></div>
+        <div class="tp-hint" id="tp-hint">单指滑动移动 · 轻点左键 · 双指轻点右键 · 双指滑动滚轮</div>
+        <div class="tp-toolbar">
+          <button type="button" class="tp-btn" id="tp-btn-left" title="按住左键（可同时用另一根手指在触控板拖动）">左键</button>
+          <button type="button" class="tp-btn" id="tp-btn-right" title="按住右键">右键</button>
+          <button type="button" class="tp-btn" id="tp-btn-keyboard" title="呼出手机输入法并向主机打字">键盘</button>
+          <button type="button" class="tp-btn" id="tp-btn-esc" title="发送 Esc 键">ESC</button>
+        </div>
+      </div>
+    </div>
+    <textarea id="mobile-key-input" class="mobile-key-input" tabindex="-1" rows="1" autocomplete="off"
+              autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="发送文字到主机"></textarea>
 
     <!-- 画质设置面板 -->
     <aside id="panel-settings" class="side-panel glass-strong" hidden aria-label="画质与操控设置">
@@ -307,7 +368,7 @@
       <div class="field">
         <div class="field-head"><label for="set-sens">鼠标灵敏度</label><span id="val-sens">1.00×</span></div>
         <input id="set-sens" type="range" min="0.3" max="3" step="0.05" value="1">
-        <p class="field-hint">仅影响「鼠标锁定」模式下的相对移动，不影响桌面鼠标。</p>
+        <p class="field-hint">影响「鼠标锁定」相对移动与「触控板」滑动速度，不影响桌面鼠标。</p>
       </div>
     </aside>
 
@@ -337,7 +398,7 @@
         <div class="pad-status" id="help-pad-status">
           <i></i><div><b id="help-pad-title">未检测到手柄</b><span id="help-pad-sub">通过 USB 或蓝牙连接手柄，然后按任意键</span></div>
         </div>
-        <p>支持采用标准映射的 Xbox、PlayStation、Switch Pro 等手柄。macOS 上建议使用 Chrome / Edge，Safari 需在系统设置中允许浏览器读取游戏控制器。</p>
+        <p>支持采用标准映射的 Xbox、PlayStation、Switch Pro 等手柄；手机 / 平板可直接使用屏幕「触控手柄」。电脑建议使用 Chrome / Edge，Safari 需在系统设置中允许浏览器读取游戏控制器。</p>
         <div class="pad-backend" id="help-backend">
           <b>主机手柄后端：</b><span id="help-backend-label">—</span>
           <p id="help-backend-reason">—</p>
@@ -355,12 +416,22 @@
         <p class="field-hint" id="mapping-note">当前为主机「键鼠映射」模式；在 Windows 安装 ViGEmBus 驱动后将自动升级为原生 Xbox 360 虚拟手柄。</p>
       </section>
 
+      <section class="help-section touch-only-section">
+        <h4><svg><use href="#i-touch"/></svg> 手机 / 平板触控</h4>
+        <ul class="help-list">
+          <li>触控设备会自动识别，点击画面即可启用「<b>触控手柄</b>」：双摇杆、十字键、ABXY、LB / RB、LT / RT 与 BACK / START。</li>
+          <li>点右上角调节图标打开菜单，可切换「<b>触控板</b>」：单指滑动移动鼠标、轻点左键、双指轻点右键、双指滑动滚轮，按住「左键 / 右键」可拖拽。</li>
+          <li>触控板模式点「键盘」呼出手机输入法，英文、数字与常用符号会逐键发送到 Windows 主机；点「ESC」发送退出键。</li>
+          <li>iPhone Safari 不支持网页全屏时，横屏或「添加到主屏幕」即可沉浸游玩；建议手机与主机连接同一 5 GHz Wi-Fi。</li>
+        </ul>
+      </section>
+
       <section class="help-section">
         <h4><svg><use href="#i-info"/></svg> 游玩小贴士</h4>
         <ul class="help-list">
           <li>建议游戏使用「无边框窗口」或「窗口化全屏」；独占全屏可能导致捕获黑屏或无法注入输入。</li>
           <li>点击右上角全屏按钮进入沉浸模式；鼠标锁定后 HUD 会自动隐藏，按 <kbd>Esc</kbd> 恢复。</li>
-          <li>画面卡顿时，在「画质」里选择「流畅 720p」或降低帧率 / 画质。</li>
+          <li>画面卡顿时，在「画质」里选择「流畅 720p」或调整分辨率、帧率与画质；手机竖屏观看 16:9 画面较小，横屏体验更佳。</li>
         </ul>
       </section>
     </aside>

@@ -1,9 +1,9 @@
 # LumaPlay — 局域网浏览器串流游戏启动器
 
-用 Rust 编写的 Windows 11 游戏启动器：在 Windows 上管理并启动游戏，把画面通过局域网串流到 **Mac / 平板 / 其他电脑的浏览器**，无需在客户端安装任何软件；浏览器中支持 **键盘、鼠标和手柄** 输入，并支持把游戏添加到启动器。
+用 Rust 编写的 Windows 11 游戏启动器：在 Windows 上管理并启动游戏，把画面通过局域网串流到 **Mac / 手机 / 平板 / 其他电脑的浏览器**，无需在客户端安装任何软件；浏览器中支持 **键盘、鼠标和手柄** 输入，手机 / 平板触控设备还提供**虚拟手柄、触控板鼠标与软键盘**，并支持把游戏添加到启动器。
 
 > 主机端：Windows 11（仅主机端需要运行 LumaPlay）  
-> 客户端：Mac / Windows / Linux / iPad 上的现代浏览器（推荐 Chrome / Edge；macOS Safari 亦可）  
+> 客户端：Mac / Windows / Linux / iPhone / Android / iPad 上的现代浏览器（推荐 Chrome / Edge；macOS / iOS Safari 亦可）  
 > 网络：同一局域网（LAN）直连，不经过云端
 
 ---
@@ -24,6 +24,13 @@
   - **主机系统声音回传（WASAPI Loopback → 浏览器 AudioWorklet）**：主机用 WASAPI 共享模式回环捕获默认播放设备的混音（事件驱动，每音频周期约 512 帧 / 10.7 ms 回调一次），直接转换为 48 kHz 立体声 16-bit PCM（`s16le`），通过 WebSocket `LMA1` 二进制消息实时推送，不做音频压缩以换取最低延迟（实测约 1.55 Mbps，占 1080p60 视频码率约一成）。浏览器用 WebAudio `AudioWorklet` 自适应抖动缓冲播放：初始预缓冲 30 ms，超出目标 +20 ms 时丢弃最旧分块以压低延迟，网络抖动造成饥饿时目标 +10 ms（上限 90 ms），连续 15 秒稳定后每次回落 5 ms；底部控制栏提供「音频开 / 已静音」开关，首次点击画面或按钮即可按浏览器自动播放策略恢复声音；主机无可用音频端点或浏览器不支持 AudioWorklet 时静默降级，不影响画面与控制。
   - HUD 显示端到端延迟（主机采集回读 + 编码 + 网络 + 浏览器解码上屏，使用 `ping/pong` 服务端时间戳做时钟对齐）、真实上屏 FPS 与实时码率；`window.__lumaMetrics().audio` 提供音频缓冲深度（`bufferMs`）、目标缓冲（`targetMs`）、欠载次数与已播放帧数等诊断数据。
   - 断线自动重连；WebCodecs 不可用时自动回退 MSE；浏览器完全不支持 H.264 解码时给出明确提示。
+  - **移动端浏览器（手机 / 平板）**：
+    - 自动识别触控设备（`(pointer: coarse) & (hover: none)`、iPadOS 桌面模式或移动 UA + 触控点；也可用 `?touch=1` / `?touch=0` 强制开关）：配对页把连接面板置顶、触控目标 ≥44px、输入框 16px+ 防 iOS 自动缩放、适配刘海 / 安全区，横竖屏与窄屏均无横向溢出。
+    - 串流页 HUD 精简为连接状态、延迟 / FPS / 码率、菜单、全屏与断开；桌面底部控制栏改为 HUD 菜单按钮展开的底部 sheet（触控模式切换、音频、画质、说明、控制开关）。设置与操作说明也以底部 sheet 呈现。
+    - **虚拟 Xbox 手柄**（默认触控模式）：左 / 右摇杆、ABXY、十字键、LB / RB、LT / RT、Back / Start，Pointer Events + `setPointerCapture` 支持多指同时操作（例如左摇杆 + A 键）；输出复用标准 `gamepad` 状态与 LUI1 二进制通道，主机侧仍走 ViGEm 虚拟手柄或键鼠映射。
+    - **触控板鼠标**：单指滑动相对移动、轻点左键、双指轻点右键、双指滑动滚轮；工具栏提供按住左键 / 右键、`Esc` 与软键盘按钮。
+    - **手机软键盘**：点击「键盘」聚焦隐藏输入框，按前后文本 diff 把字母、数字、空格、回车、Tab、常用符号（含 Shift 组合）转成扫描码发送，支持退格；软键盘输入与硬件键盘互不冲突。
+    - 触控设备不请求 Pointer Lock；iPhone Safari 不支持页面全屏时提示横屏或「添加到主屏幕」，首选横屏游玩。
 - **输入注入**
   - 低延迟传输：键盘、鼠标与手柄优先走独立 WebSocket `/api/input` 的 `LUI1` 紧凑二进制批量帧，与视频/音频连接隔离；输入通道不可用时自动回退主连接 JSON。主机端整批合并为一次 `SendInput`。
   - 键盘：浏览器 `KeyboardEvent.code` 映射为 Windows PS/2 Set 1 扫描码，经 Win32 `SendInput` 注入（`KEYEVENTF_SCANCODE`），兼容 RawInput 游戏。
@@ -48,7 +55,7 @@
 | 串流与连接 | 左列：配对二维码、6 位配对码、主机地址与 URL 列表、手柄与输入状态；右列：采集开关、采集目标（显示器 / 窗口列表）、串流小贴士 |
 | 设置 | 串流画质、启动与设备、网络与数据，修改后「保存并应用」 |
 
-浏览器端包含连接页（配对码输入 + 功能说明）与串流页（画面、HUD、底部控制条、画质/操作说明侧栏、重连遮罩）。
+浏览器端包含连接页（配对码输入 + 功能说明；移动端优先展示配对面板）与串流页（画面、HUD、底部控制条、画质/操作说明侧栏、重连遮罩）；触控设备会自动切换为移动 HUD、底部菜单 sheet、虚拟手柄或触控板与软键盘。
 
 ---
 
@@ -59,14 +66,15 @@
 3. 若 Windows 防火墙弹出提示，勾选 **专用网络** 并允许访问；否则 Mac 浏览器无法连上主机。
 4. 在启动器「游戏库」点击 **＋ 添加游戏**，选择游戏 exe 或快捷方式（也可以直接把文件拖进窗口）。
 5. 在启动器「串流与连接」页面查看 6 位配对码和局域网地址（例如 `http://192.168.1.20:8765/?key=ABC123`）。
-6. 在 Mac 浏览器中：
-   - 用摄像头扫描二维码；或
+6. 在 Mac / 手机 / 平板浏览器中：
+   - 用摄像头扫描二维码（手机可直接在相机 / 浏览器扫码打开）；或
    - 打开 `http://<Windows IP>:8765/`，输入 6 位配对码；或
    - 直接打开带 `?key=` 的完整地址。
 7. 连接成功后即可看到 Windows 桌面画面：
    - 在 Windows 启动器的「串流与连接」页选择要串流的显示器或窗口（或调用 `POST /api/target`）。
    - 在启动器「游戏库」点击 **启动**（或调用 `POST /api/games/{id}/launch`）；LumaPlay 会自动把采集目标切到游戏窗口，退出后切回主显示器。
-   - 点击画面开始控制（鼠标锁定模式），或切到「桌面鼠标」像远程桌面一样操作；按 `Esc` 释放鼠标。首次点击同时会解锁浏览器音频，底部显示「音频开」（也可点音频按钮切换静音）。
+   - 桌面浏览器：点击画面开始控制（鼠标锁定模式），或切到「桌面鼠标」像远程桌面一样操作；按 `Esc` 释放鼠标。首次点击同时会解锁浏览器音频，底部显示「音频开」（也可点音频按钮切换静音）。
+   - 手机 / 平板：点击画面即启用触控（无需锁定鼠标），默认显示**虚拟手柄**；点 HUD 右上角菜单按钮可切换为**触控板**、调整画质 / 音频或查看说明。横屏游玩体验更佳。
    - 接上手柄后按任意键，页面底部会显示「手柄 · Xbox 虚拟手柄」或「手柄 · 键鼠映射」。
 
 ### 命令行参数
@@ -154,12 +162,13 @@ src/
   protocol.rs  主机 ↔ 浏览器 JSON 消息（hello/status/config/stats 等）
 web/
   index.html   浏览器端页面（连接页 + 串流页）
-  app.js       浏览器端逻辑（WS、WebCodecs 低延迟播放 + MSE 回退、AudioWorklet PCM 自适应抖动缓冲、端到端延迟统计、独立二进制输入通道 / pointerrawupdate / 4 ms 手柄轮询、HUD、面板）
-  style.css    浏览器端样式
+  app.js       浏览器端逻辑（WS、WebCodecs 低延迟播放 + MSE 回退、AudioWorklet PCM 自适应抖动缓冲、端到端延迟统计、独立二进制输入通道 / pointerrawupdate / 4 ms 手柄轮询、移动端触控识别 / 虚拟手柄 / 触控板 / 软键盘、HUD、面板）
+  style.css    浏览器端样式（含连接页与串流页移动端响应式、安全区、虚拟手柄 / 触控板布局）
   favicon.svg  站点图标
 scripts/
   e2e-api.mjs      REST + WebSocket + 启动/自动切换窗口端到端测试
   e2e-browser.mjs  Edge/Chrome CDP 浏览器端到端测试（真实键鼠事件 + 虚拟手柄）
+  e2e-mobile.mjs   Edge CDP 移动端仿真 E2E（390×844 竖屏 / 844×390 横屏触控、虚拟手柄、触控板、软键盘、底部 sheet）
 ```
 
 ### 架构与协议概要
@@ -182,6 +191,7 @@ scripts/
   - **独立输入通道**：浏览器在主串流 WebSocket 之外再建立一条专用 WebSocket `/api/input?key=<配对码>`（同样走配对码鉴权、`TCP_NODELAY`、单帧上限 64 KB）。键盘、鼠标、手柄二进制包不再与 H.264 视频帧、WASAPI 音频共用同一条连接，不会排在视频发送缓冲之后；即使视频端拥塞，输入读取也不会被阻塞。输入通道断开时服务端立即释放所有按住的键鼠，浏览器自动降级为主 WebSocket 上的 JSON 输入并按 150 ms → 2 s 退避重连。
   - **LUI1 紧凑二进制协议**：每次 WebSocket 二进制消息 = 4 字节魔数 `LUI1` + 一条或多条记录：键盘 `tag 0x01 + flags + len + KeyboardEvent.code`（约 11 字节，替代约 70 字节 JSON）、相对鼠标 `0x02 + dx f32 + dy f32`（13 字节）、绝对鼠标 `0x03 + x u16 + y u16`（9 字节）、鼠标按键 `0x04 + button + action`（7 字节）、滚轮 `0x05 + dx i16 + dy i16`（9 字节）、手柄 `0x06 + flags + 4×i16 摇杆 + 2×u16 扳机 + 17×u8 按键`（35 字节，替代约 250 字节 JSON）、`0x07 focus`、`0x08 release_all`。同一 JS 任务内产生的多条记录（例如 keydown + mousedown）在微任务中合并成一条 WebSocket 帧，不额外增加定时延迟；主机解码后以一次 `SendInput` 原子注入整批键鼠事件（E2E 验证 7 个键鼠事件仅 1 次 `SendInput`）。主 WebSocket 也接受 `LUI1`；旧 JSON 输入路径保持兼容。
   - **浏览器采集优化**：Chromium 优先监听 `pointerrawupdate` 获取逐样本鼠标位移（`mousemove` 作为 Safari/合成事件回退并做 80 ms 去重）；鼠标移动合并周期由 4 ms 缩短到 2 ms；手柄在动画帧之外增加 4 ms 高速轮询定时器，状态变化立即发送、静止时每 50 ms 保活一次，避免等待下一渲染帧；手柄摇杆/扳机/按键分别按 i16/u16/u8 量化，精度约 0.003%/0.4%。
+  - **移动端触控输入**：触控设备不依赖 Pointer Lock，虚拟手柄直接写入同一份 `gamepad` 状态并走 LUI1 二进制通道（虚拟手柄活跃时物理手柄轮询让位，松手发送中性快照保活）；触控板相对位移与滚轮合并进鼠标发送周期，轻点 / 双指轻点的鼠标按下与抬起在同一微任务合并为单条 LUI1 帧；软键盘按字符映射生成 `Shift` + 扫描码并在同一任务合并发送。`window.__lumaMetrics().touch` 暴露 `ui / mode / dockOpen / virtualPadPackets / trackpadMoves / trackpadClicks / softKeys` 等诊断字段。
   - **主机注入优化**：同一输入批次只查询一次目标窗口几何信息；连续键盘/鼠标事件累积到 `Vec<INPUT>` 后一次 `SendInput` 提交（游戏手柄键鼠映射的按键释放/按下/扳机/右摇杆也合并为一次）；窗口前台切换重试做 250 ms 节流（`AttachThreadInput` 不会在 60–250 Hz 输入流中反复触发）。`GET /api/status` 的 `input_metrics` 新增 `input_packets`、`binary_packets`、`input_events`、`sendinput_batches`，浏览器 `__lumaMetrics().input` 新增 `transport`（`binary`/`json`）、`binaryPackets`、`binaryRecords`、`jsonPackets`、`gamepadPackets`、`rawPointerEvents`。
 - **控制消息（WebSocket 文本 JSON）**：`hello` / `status` / `capture_state` / `config` / `audio_config` / `stats` / `pong`（含 `server_time` 用于客户端时钟对齐）/ `notice` / `error`；客户端发送 `input`（`keyboard` / `mouse` / `gamepad` / `focus`）、`ping`、`config`、`keyframe`（按需 IDR）、`release_all` 等。输入优先走 `/api/input` 的 `LUI1` 二进制帧，JSON 仅作为回退。
 - **REST API**（均需 `?key=<配对码>` 或 `X-Luma-Key` 请求头）：
@@ -209,12 +219,16 @@ node scripts/e2e-api.mjs --url http://127.0.0.1:18765 --key <配对码> --data-d
 node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --shot target\web-stream.png --panel-shot target\web-panel.png
 # 强制 MSE 回退路径回归（在 URL 后附加 &mse=1）
 node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>&mse=1" --shot target\web-stream-mse.png --panel-shot target\web-panel-mse.png
+
+# 移动端浏览器 E2E（Edge CDP 移动仿真：390×844 竖屏 + 844×390 横屏触控；当前 35 项）
+node scripts/e2e-mobile.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --shot target\mobile-gamepad.png --connect-shot target\mobile-connect.png --dock-shot target\mobile-dock.png --trackpad-shot target\mobile-trackpad.png --panel-shot target\mobile-panel.png --portrait-shot target\mobile-portrait.png
 ```
 
-- 当前测试基线：`cargo test` **19 项**单元测试全部通过（新增 LUI1 二进制编解码、单批 `SendInput`、手柄键鼠映射批处理与畸形包安全测试）；`scripts/e2e-api.mjs` **47 项**（新增 `/api/input` 独立通道、LUI1 7 事件单批注入与 `SendInput` 调用次数检查；若主机无音频端点则检查 `audio.available=false`）；`scripts/e2e-browser.mjs` **16 项**（新增浏览器走二进制输入通道检查，主机有音频输出端点时验证 `contextState=running` 与 48000 Hz）。
+- 当前测试基线：`cargo test` **19 项**单元测试全部通过（LUI1 二进制编解码、单批 `SendInput`、手柄键鼠映射批处理与畸形包安全测试等）；`scripts/e2e-api.mjs` **47 项**；`scripts/e2e-browser.mjs` **16 项**（桌面串流、音频、二进制输入通道）；`scripts/e2e-mobile.mjs` **35 项**（触控自动识别、配对页移动适配、横 / 竖屏布局、虚拟手柄多点触控与主机 `gamepad_packets` / LUI1 通道、移动底部菜单、触控板拖拽 / 单击 / 双指右击 / 滚轮 / 按住左键 / Esc、软键盘字符 diff 与主机 `keys_injected`、设置与帮助底部 sheet、无 JS 错误）。
 
 - `scripts/e2e-api.mjs` 会用系统自带的 `csc.exe` 编译一个 900×620 的 WinForms 测试窗口（`LumaPlayTestGame.exe`）用于验证启动、运行状态与自动切换采集窗口；若 `csc.exe` 不存在会自动跳过启动相关用例。
 - `scripts/e2e-browser.mjs` 仅依赖 Node 22 原生 WebSocket（无 npm 依赖），使用 Edge（或 `--browser` 指定 Chrome）无头模式；在无桌面会话 / 远程会话中桌面画面可能为黑屏，此时 canvas 与统计仍应正常工作。
+- `scripts/e2e-mobile.mjs` 同样仅依赖 Node 22 原生 WebSocket 与本机 Edge，通过 CDP `Emulation.setDeviceMetricsOverride` + `setTouchEmulationEnabled` 模拟安卓手机触控与移动 UA（390×844 竖屏、844×390 横屏）；真机上的 iOS Safari / Android Chrome 触控与全屏降级行为请在真实设备上验证。
 
 ---
 
@@ -229,11 +243,13 @@ node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>&mse=
   - 声音卡顿一般来自 Wi-Fi 抖动：Worklet 会自适应把缓冲从 30 ms 提升到最多 90 ms；频繁断续时优先使用 5 GHz Wi-Fi 或有线网络。主机全程采集的是系统混音，暂不支持按游戏单独静音或调节音量。
 - **某些游戏黑屏或无法输入**：请把游戏设为「无边框窗口」或「窗口化全屏」；独占全屏（Exclusive Fullscreen）模式可能绕过桌面合成导致捕获黑屏。部分以管理员权限运行的游戏需要在管理员权限下运行 LumaPlay 才能注入输入。
 - **手柄没有反应**：确认浏览器检测到手柄（页面底部手柄状态），并检查主机的「手柄后端」；安装 ViGEmBus 可获得原生 XInput 手柄，否则使用键鼠映射。远程桌面 / 虚拟机 / 部分浏览器后台标签页可能暂停 Gamepad API 轮询。
+- **手机 / 平板触控怎么用**：手机与 Windows 主机连接同一局域网后，用浏览器打开启动器显示的局域网地址并输入配对码；点击画面启用触控后默认显示虚拟手柄，点 HUD 右上角菜单按钮可切换到「触控板」、打开画质 / 音频设置或查看说明。手机软键盘按钮用于输入文字（如游戏内聊天 / 控制台），不占用硬件键盘；若设备被误判为桌面或想强制触控界面，可在 URL 后加 `?touch=1`（强制桌面界面用 `?touch=0`）。iPhone Safari 不支持页面全屏接口时，请横屏或通过「分享 → 添加到主屏幕」后全屏打开。
 - **帧率上限**：默认 1920px 宽 / 60 FPS / H.264 画质 85；主机端 GPU shader 完成缩放与 NV12 转换（1080p 回读约 3 MB）、H.264 编码解耦并复用 sample 缓冲、使用 Media Foundation 低延迟 slice 编码与 2 秒 GOP（High profile + CABAC），默认 1080p60 码率目标约 14.25 Mbps。实际帧率还受源窗口合成帧率、画面变化频率、Wi-Fi 带宽与浏览器端 H.264 硬件/软件解码能力限制（可在设置中调整分辨率 / 帧率 / H.264 画质）。
 - **已知限制**：
   - 仅支持 **Windows 主机**；音频通过 WASAPI 共享模式回环采集默认播放端点的系统混音（Windows 10 1703+ 事件驱动回环，Windows 11 已验证），不压缩为立体声 16-bit/48 kHz PCM（约 1.55 Mbps）；若主机没有默认播放设备或混音格式不是 float32/PCM16/PCM32，音频会标记为不可用但不影响串流画面与输入。浏览器端需要支持 `AudioWorklet`（Chrome / Edge / Safari 14.1+ / Firefox 76+）且需一次点击解锁自动播放。
   - 硬件 H.264 MFT（NVENC/AMF）：已实测枚举并激活 `NVIDIA H.264 Encoder MFT`，解锁异步属性后可完成类型协商，但在本机 RTX 3060 Laptop 驱动上即使绑定 `IMFDXGIDeviceManager` 并输入 D3D11 NV12 纹理，`ProcessOutput` 仍返回 `0x8000FFFF`；AMD MFT 激活失败。当前版本继续使用 GPU 缩放/转色（D3D11 pixel shader）+ 同步 inbox H.264 Encoder MFT，硬件编码可改为直接调用 NVENC/AMF SDK 的原生 API 实现零拷贝。
   - 仅支持单一运行中游戏与单一采集目标（不支持多手柄 / 多路同时采集）。
+  - 移动端触控为浏览器虚拟手柄 / 触控板方案，不含原生 App；触控设备上不使用 Pointer Lock，虚拟手柄与触控板在「串流页菜单 → 触控模式」之间切换，横屏体验更佳。
   - 无 TLS 加密，仅面向可信局域网使用，请勿把端口暴露到公网。
   - 浏览器端优先使用 WebCodecs H.264 解码（`VideoDecoder`，Chrome / Edge 94+ / Safari 16.4+ 等）；不支持时自动回退 MSE H.264（`MediaSource.isTypeSupported('video/mp4; codecs="avc1.xxyyzz"')`）。可用 `?mse=1` 强制走 MSE 做对比；老旧或缺少 H.264 解码器的浏览器会显示错误提示而不能播放。
   - 封面导入与编辑在原生启动器中完成；REST API 不提供封面上传。
