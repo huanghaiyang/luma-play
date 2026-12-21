@@ -47,6 +47,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/capture", post(api_set_capture))
         .route("/api/clients/disconnect", post(api_kick_clients))
         .route("/api/ws", get(ws_handler))
+        .route("/api/input", get(input_ws_handler))
         .with_state(state)
 }
 
@@ -149,6 +150,10 @@ async fn api_status(
                 "keys_injected": m.keys_injected,
                 "mouse_injected": m.mouse_injected,
                 "gamepad_packets": m.gamepad_packets,
+                "input_packets": m.input_packets,
+                "binary_packets": m.binary_packets,
+                "input_events": m.input_events,
+                "sendinput_batches": m.sendinput_batches,
                 "backend": m.backend.as_str(),
             }),
         );
@@ -429,7 +434,7 @@ async fn replay_backlog(
     Ok(sent_key)
 }
 
-async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: &mpsc::Sender<String>) {
+async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: Option<&mpsc::Sender<String>>) {
     let Ok(v) = serde_json::from_str::<Value>(text) else {
         return;
     };
@@ -446,7 +451,9 @@ async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: &mpsc::
         }
         "ping" => {
             let msg = protocol::pong_message(v.get("t").cloned().unwrap_or(Value::Null)).to_string();
-            let _ = reply_tx.try_send(msg);
+            if let Some(tx) = reply_tx {
+                let _ = tx.try_send(msg);
+            }
         }
         "focus" => {
             if let Some(geom) = state.capture.geometry_for_input() {
@@ -470,6 +477,59 @@ async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: &mpsc::
         "release_all" => state.input.release_all(),
         _ => {}
     }
+}
+
+/// Decode a `LUI1` binary input packet once per WebSocket frame and feed it to the
+/// batched `SendInput` path. Malformed packets are ignored safely by `InputController`.
+fn handle_input_binary(state: &Arc<AppState>, bytes: &[u8]) {
+    if !bytes.starts_with(crate::input::BINARY_MAGIC) {
+        return;
+    }
+    if let Some(geom) = state.capture.geometry_for_input() {
+        state.input.handle_binary(bytes, &geom);
+    }
+}
+
+/// Dedicated low-latency input WebSocket upgrade.
+///
+/// Keeping input on its own TCP connection means keyboard / mouse / gamepad packets never
+/// queue behind large H.264 frames or audio writes in the main stream socket, and a slow
+/// video write can never delay reading input from the browser.
+async fn input_ws_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    ws.max_message_size(64 * 1024)
+        .max_frame_size(64 * 1024)
+        .on_upgrade(move |socket| handle_input_socket(socket, state))
+}
+
+async fn handle_input_socket(socket: WebSocket, state: Arc<AppState>) {
+    let mut socket = socket;
+    let mut kick_rx = state.kick_tx.subscribe();
+    loop {
+        let msg = tokio::select! {
+            msg = socket.next() => msg,
+            _ = kick_rx.changed() => break,
+        };
+        match msg {
+            Some(Ok(Message::Binary(buf))) => handle_input_binary(&state, &buf),
+            Some(Ok(Message::Text(text))) => handle_client_text(&state, text.as_str(), None).await,
+            Some(Ok(Message::Close(_))) | None => break,
+            Some(Ok(_)) => {}
+            Some(Err(_)) => break,
+        }
+    }
+    // Release anything this control channel may have left held. Do not unplug a virtual
+    // gamepad here: the browser automatically reconnects the input channel (falling back
+    // to the main socket in the meantime), so a brief drop should not reset ViGEm.
+    state.input.release_all();
 }
 
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
@@ -686,7 +746,11 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let reader = async {
         while let Some(msg) = receiver.next().await {
             match msg {
-                Ok(Message::Text(text)) => handle_client_text(&state, text.as_str(), &reply_tx).await,
+                Ok(Message::Text(text)) => handle_client_text(&state, text.as_str(), Some(&reply_tx)).await,
+                // Binary input packets are mainly used on the dedicated `/api/input`
+                // channel, but accepting `LUI1` here keeps the main socket a complete
+                // fallback (and lets single-socket clients batch input too).
+                Ok(Message::Binary(buf)) => handle_input_binary(&state, &buf),
                 Ok(Message::Close(_)) => break,
                 Ok(_) => {}
                 Err(_) => break,

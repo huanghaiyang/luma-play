@@ -210,6 +210,62 @@ async function main() {
     check('kicked client closes with 4001', closeInfo?.code === 4001, JSON.stringify(closeInfo));
   }
 
+  // ---- dedicated binary input channel (/api/input) ----
+  {
+    const before = (await api('GET', '/api/status')).json?.input_metrics || {};
+    const inUrl = base.replace(/^http/, 'ws') + `/api/input?key=${encodeURIComponent(key)}`;
+    const inWs = new WebSocket(inUrl);
+    inWs.binaryType = 'arraybuffer';
+    let opened = false;
+    let wsError = null;
+    inWs.onopen = () => { opened = true; };
+    inWs.onerror = () => { wsError = 'websocket error'; };
+    await waitUntil(() => opened || wsError, 3000, 'input socket open').catch(() => {});
+    check('dedicated /api/input WebSocket connects', opened, wsError || '');
+    if (opened) {
+      const keyRec = (code, down) => Buffer.concat([Buffer.from([1, down ? 1 : 0, code.length]), Buffer.from(code, 'ascii')]);
+      const rel = Buffer.alloc(9);
+      rel[0] = 2;
+      rel.writeFloatLE(5.5, 1);
+      rel.writeFloatLE(-2.0, 5);
+      const abs = Buffer.alloc(5);
+      abs[0] = 3;
+      abs.writeUInt16LE(Math.round(0.5 * 65535), 1);
+      abs.writeUInt16LE(Math.round(0.25 * 65535), 3);
+      const btn = (b, down) => Buffer.from([4, b, down ? 1 : 0]);
+      const wheel = Buffer.alloc(5);
+      wheel[0] = 5;
+      wheel.writeInt16LE(0, 1);
+      wheel.writeInt16LE(-120, 3);
+      // One LUI1 frame: KeyW down + up, mouse rel, mouse abs, left down/up, wheel.
+      const frame = Buffer.concat([
+        Buffer.from('LUI1', 'ascii'),
+        keyRec('KeyW', true), keyRec('KeyW', false), rel, abs, btn(0, true), btn(0, false), wheel,
+      ]);
+      inWs.send(frame);
+      // A malformed packet must be ignored without crashing the host.
+      inWs.send(Buffer.concat([Buffer.from('LUI1', 'ascii'), Buffer.from([0x7f, 1, 2, 3])]));
+      let after = null;
+      try {
+        after = await waitUntil(async () => {
+          const st = (await api('GET', '/api/status')).json;
+          const m = st?.input_metrics || {};
+          return (m.binary_packets || 0) >= (before.binary_packets || 0) + 1 ? m : null;
+        }, 4000, 'binary input packet processed');
+      } catch (_) { after = (await api('GET', '/api/status')).json?.input_metrics || {}; }
+      const binaryDelta = (after.binary_packets || 0) - (before.binary_packets || 0);
+      const eventsDelta = (after.input_events || 0) - (before.input_events || 0);
+      const keyDelta = (after.keys_injected || 0) - (before.keys_injected || 0);
+      const mouseDelta = (after.mouse_injected || 0) - (before.mouse_injected || 0);
+      const batchDelta = (after.sendinput_batches || 0) - (before.sendinput_batches || 0);
+      check('binary LUI1 packet recorded on host', binaryDelta >= 1, `binary +${binaryDelta} events +${eventsDelta}`);
+      check('binary packet injects key + mouse events', eventsDelta >= 7 && keyDelta >= 2 && mouseDelta >= 5, `keys +${keyDelta} mouse +${mouseDelta}`);
+      // 2 keys + 2 buttons + wheel + 1 mouse_rel + 1 mouse_abs = 7 Win32 inputs in one SendInput batch.
+      check('binary batch uses one SendInput call', batchDelta >= 1 && batchDelta < mouseDelta + keyDelta, `batches +${batchDelta} inputs +${keyDelta + mouseDelta}`);
+      inWs.close();
+    }
+  }
+
   // ---- live config ----
   const cfg0 = status0.config;
   {

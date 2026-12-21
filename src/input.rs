@@ -5,10 +5,17 @@
 //! * Gamepads from the browser arrive as standard Gamepad API state. If ViGEmBus is
 //!   installed we expose a real virtual Xbox 360 controller; otherwise the state is
 //!   translated into keyboard + mouse input so games remain playable without any driver.
+//!
+//! ## Low-latency input path
+//!
+//! The browser sends compact binary `LUI1` packets over a dedicated WebSocket (with a
+//! JSON fallback on the main stream socket). One packet can batch several input records;
+//! the host decodes the whole batch and injects all keyboard / mouse events with a single
+//! `SendInput` call, preserving event order while cutting syscalls and per-event locks.
 
 use std::collections::HashSet;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -25,13 +32,72 @@ use crate::keymap;
 use crate::models::{GamepadBackend, GamepadMode};
 use crate::winutil::{self, TargetGeometry};
 
+/// Magic prefix of the binary input packet (`LUI1`, little-endian `0x3149554c`).
+pub const BINARY_MAGIC: &[u8; 4] = b"LUI1";
+
+mod tags {
+    pub const KEY: u8 = 0x01;
+    pub const MOUSE_REL: u8 = 0x02;
+    pub const MOUSE_ABS: u8 = 0x03;
+    pub const MOUSE_BUTTON: u8 = 0x04;
+    pub const WHEEL: u8 = 0x05;
+    pub const GAMEPAD: u8 = 0x06;
+    pub const FOCUS: u8 = 0x07;
+    pub const RELEASE_ALL: u8 = 0x08;
+}
+
+/// Handles focus retries at most once per 250 ms for the same window. `ensure_foreground`
+/// uses `AttachThreadInput`, so hammering it from a 60–250 Hz input stream is wasteful and
+/// can stall the caller when the desktop refuses a foreground switch.
+const FOCUS_RETRY_INTERVAL_MS: u64 = 250;
+
 #[derive(Clone, Debug)]
 pub struct InputMetrics {
     pub keys_injected: u64,
     pub mouse_injected: u64,
     pub gamepad_packets: u64,
+    /// All input messages received (binary packets + legacy JSON messages).
+    pub input_packets: u64,
+    /// Binary `LUI1` packets received over `/api/input` or `/api/ws`.
+    pub binary_packets: u64,
+    /// Decoded input events (key / mouse records / gamepad snapshots).
+    pub input_events: u64,
+    /// Number of `SendInput` batches actually submitted.
+    pub sendinput_batches: u64,
     pub backend: GamepadBackend,
     pub backend_reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InputEvent {
+    Key {
+        code: String,
+        down: bool,
+    },
+    MouseRel {
+        dx: f64,
+        dy: f64,
+    },
+    MouseAbs {
+        x: f32,
+        y: f32,
+    },
+    MouseButton {
+        button: u8,
+        down: bool,
+    },
+    Wheel {
+        dx: f64,
+        dy: f64,
+    },
+    Focus,
+    ReleaseAll,
+    Gamepad {
+        connected: bool,
+        axes: [f32; 4],
+        buttons: [f32; 17],
+        triggers: [f32; 2],
+    },
 }
 
 struct InputState {
@@ -101,25 +167,267 @@ fn build_gamepad_runtime(mode: GamepadMode) -> GamepadRuntime {
     }
 }
 
+/// Decode one `LUI1` binary input packet.
+///
+/// Layout: `"LUI1"` followed by one or more records. Record types:
+/// * `0x01 key`:          `flags u8` (bit0 = down), `len u8`, UTF-8 `KeyboardEvent.code`
+/// * `0x02 mouse_rel`:    `dx f32le`, `dy f32le` (pixels)
+/// * `0x03 mouse_abs`:    `x u16le`, `y u16le` (0..65535 normalized to the target rect)
+/// * `0x04 mouse_button`: `button u8`, `action u8` (1 = down)
+/// * `0x05 wheel`:        `dx i16le`, `dy i16le` (DOM deltas, +dy = scroll down)
+/// * `0x06 gamepad`:      `flags u8` (bit0 = connected); when connected followed by
+///                        `axes i16le × 4`, `triggers u16le × 2`, `buttons u8 × 17`
+/// * `0x07 focus`:        no payload
+/// * `0x08 release_all`:  no payload
+pub fn decode_binary_packet(bytes: &[u8]) -> Result<Vec<InputEvent>, &'static str> {
+    if bytes.len() < 4 || &bytes[..4] != BINARY_MAGIC {
+        return Err("invalid input magic");
+    }
+    let mut events = Vec::new();
+    let mut i = 4usize;
+    let len = bytes.len();
+    let take = |i: &mut usize, n: usize| -> Result<&[u8], &'static str> {
+        if *i + n > len {
+            return Err("truncated input record");
+        }
+        let slice = &bytes[*i..*i + n];
+        *i += n;
+        Ok(slice)
+    };
+    while i < len {
+        let tag = bytes[i];
+        i += 1;
+        match tag {
+            tags::KEY => {
+                let head = take(&mut i, 2)?;
+                let down = head[0] & 1 != 0;
+                let code_len = head[1] as usize;
+                if code_len == 0 || code_len > 48 {
+                    return Err("invalid key code length");
+                }
+                let code_bytes = take(&mut i, code_len)?;
+                let code = std::str::from_utf8(code_bytes).map_err(|_| "invalid key code")?;
+                // Unknown keys are ignored individually so one unsupported key never
+                // drops the rest of the batch (e.g. future browser key codes).
+                if keymap::lookup(code).is_some() {
+                    events.push(InputEvent::Key {
+                        code: code.to_string(),
+                        down,
+                    });
+                }
+            }
+            tags::MOUSE_REL => {
+                let b = take(&mut i, 8)?;
+                let dx = f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64;
+                let dy = f32::from_le_bytes([b[4], b[5], b[6], b[7]]) as f64;
+                if !dx.is_finite() || !dy.is_finite() {
+                    return Err("non-finite mouse delta");
+                }
+                events.push(InputEvent::MouseRel { dx, dy });
+            }
+            tags::MOUSE_ABS => {
+                let b = take(&mut i, 4)?;
+                let x = u16::from_le_bytes([b[0], b[1]]) as f32 / 65535.0;
+                let y = u16::from_le_bytes([b[2], b[3]]) as f32 / 65535.0;
+                events.push(InputEvent::MouseAbs { x, y });
+            }
+            tags::MOUSE_BUTTON => {
+                let b = take(&mut i, 2)?;
+                if b[0] <= 4 {
+                    events.push(InputEvent::MouseButton {
+                        button: b[0],
+                        down: b[1] != 0,
+                    });
+                }
+            }
+            tags::WHEEL => {
+                let b = take(&mut i, 4)?;
+                let dx = i16::from_le_bytes([b[0], b[1]]) as f64;
+                let dy = i16::from_le_bytes([b[2], b[3]]) as f64;
+                events.push(InputEvent::Wheel { dx, dy });
+            }
+            tags::GAMEPAD => {
+                let flags = take(&mut i, 1)?[0];
+                if flags & 1 == 0 {
+                    events.push(InputEvent::Gamepad {
+                        connected: false,
+                        axes: [0.0; 4],
+                        buttons: [0.0; 17],
+                        triggers: [0.0; 2],
+                    });
+                    continue;
+                }
+                let mut axes = [0.0f32; 4];
+                for slot in axes.iter_mut() {
+                    let b = take(&mut i, 2)?;
+                    *slot = (i16::from_le_bytes([b[0], b[1]]) as f32 / 32767.0).clamp(-1.0, 1.0);
+                }
+                let mut triggers = [0.0f32; 2];
+                for slot in triggers.iter_mut() {
+                    let b = take(&mut i, 2)?;
+                    *slot = u16::from_le_bytes([b[0], b[1]]) as f32 / 65535.0;
+                }
+                let mut buttons = [0.0f32; 17];
+                let b = take(&mut i, 17)?;
+                for (slot, raw) in buttons.iter_mut().zip(b.iter()) {
+                    *slot = *raw as f32 / 255.0;
+                }
+                events.push(InputEvent::Gamepad {
+                    connected: true,
+                    axes,
+                    buttons,
+                    triggers,
+                });
+            }
+            tags::FOCUS => events.push(InputEvent::Focus),
+            tags::RELEASE_ALL => events.push(InputEvent::ReleaseAll),
+            _ => return Err("unknown input record tag"),
+        }
+    }
+    Ok(events)
+}
+
+/// Translate one legacy JSON `{"type":"input", ...}` message into an [`InputEvent`].
+pub fn parse_json_input(value: &Value) -> Option<InputEvent> {
+    let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "key" => {
+            let action = value.get("action").and_then(Value::as_str).unwrap_or("");
+            let code = value.get("code").and_then(Value::as_str).unwrap_or("");
+            if code.is_empty() || keymap::lookup(code).is_none() {
+                return None;
+            }
+            let down = match action {
+                "down" => true,
+                "up" => false,
+                _ => return None,
+            };
+            Some(InputEvent::Key {
+                code: code.to_string(),
+                down,
+            })
+        }
+        "mouse_move" => {
+            let (Some(x), Some(y)) = (
+                value.get("x").and_then(Value::as_f64),
+                value.get("y").and_then(Value::as_f64),
+            ) else {
+                return None;
+            };
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            Some(InputEvent::MouseAbs {
+                x: x as f32,
+                y: y as f32,
+            })
+        }
+        "mouse_rel" => {
+            let dx = value.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
+            let dy = value.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
+            if !dx.is_finite() || !dy.is_finite() {
+                return None;
+            }
+            Some(InputEvent::MouseRel { dx, dy })
+        }
+        "mouse_button" => {
+            let button = value.get("button").and_then(Value::as_u64).unwrap_or(99) as u8;
+            if button > 4 {
+                return None;
+            }
+            let down = value.get("action").and_then(Value::as_str) == Some("down");
+            Some(InputEvent::MouseButton { button, down })
+        }
+        "wheel" => {
+            let dx = value.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
+            let dy = value.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
+            if !dx.is_finite() || !dy.is_finite() {
+                return None;
+            }
+            Some(InputEvent::Wheel { dx, dy })
+        }
+        "focus" => Some(InputEvent::Focus),
+        "release_all" => Some(InputEvent::ReleaseAll),
+        "gamepad" => {
+            let connected = value.get("connected").and_then(Value::as_bool).unwrap_or(true);
+            let mut axes = [0.0f32; 4];
+            if let Some(arr) = value.get("axes").and_then(Value::as_array) {
+                for (i, slot) in axes.iter_mut().enumerate() {
+                    *slot = arr
+                        .get(i)
+                        .and_then(Value::as_f64)
+                        .map(|v| v as f32)
+                        .unwrap_or(0.0)
+                        .clamp(-1.0, 1.0);
+                }
+            }
+            let mut buttons = [0.0f32; 17];
+            if let Some(arr) = value.get("buttons").and_then(Value::as_array) {
+                for (i, slot) in buttons.iter_mut().enumerate() {
+                    *slot = arr
+                        .get(i)
+                        .and_then(Value::as_f64)
+                        .map(|v| v as f32)
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                }
+            }
+            let mut triggers = [buttons[6], buttons[7]];
+            if let Some(arr) = value.get("triggers").and_then(Value::as_array) {
+                for (i, slot) in triggers.iter_mut().enumerate() {
+                    if let Some(v) = arr.get(i).and_then(Value::as_f64) {
+                        *slot = (v as f32).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            Some(InputEvent::Gamepad {
+                connected,
+                axes,
+                buttons,
+                triggers,
+            })
+        }
+        _ => None,
+    }
+}
+
 pub struct InputController {
     state: Mutex<InputState>,
     gamepad: Mutex<GamepadRuntime>,
     dry_run: bool,
+    started: Instant,
+    last_focus_ms: AtomicU64,
+    last_focus_hwnd: AtomicIsize,
     keys_injected: AtomicU64,
     mouse_injected: AtomicU64,
     gamepad_packets: AtomicU64,
+    input_packets: AtomicU64,
+    binary_packets: AtomicU64,
+    input_events: AtomicU64,
+    sendinput_batches: AtomicU64,
 }
 
 impl InputController {
     pub fn new(mode: GamepadMode) -> Self {
         let dry_run = std::env::var("LUMAPLAY_DRY_RUN_INPUT").map(|v| v == "1").unwrap_or(false);
+        Self::with_dry_run(mode, dry_run)
+    }
+
+    fn with_dry_run(mode: GamepadMode, dry_run: bool) -> Self {
         Self {
             state: Mutex::new(InputState::new()),
             gamepad: Mutex::new(build_gamepad_runtime(mode)),
             dry_run,
+            started: Instant::now(),
+            last_focus_ms: AtomicU64::new(0),
+            last_focus_hwnd: AtomicIsize::new(0),
             keys_injected: AtomicU64::new(0),
             mouse_injected: AtomicU64::new(0),
             gamepad_packets: AtomicU64::new(0),
+            input_packets: AtomicU64::new(0),
+            binary_packets: AtomicU64::new(0),
+            input_events: AtomicU64::new(0),
+            sendinput_batches: AtomicU64::new(0),
         }
     }
 
@@ -145,20 +453,21 @@ impl InputController {
             keys_injected: self.keys_injected.load(Ordering::Relaxed),
             mouse_injected: self.mouse_injected.load(Ordering::Relaxed),
             gamepad_packets: self.gamepad_packets.load(Ordering::Relaxed),
+            input_packets: self.input_packets.load(Ordering::Relaxed),
+            binary_packets: self.binary_packets.load(Ordering::Relaxed),
+            input_events: self.input_events.load(Ordering::Relaxed),
+            sendinput_batches: self.sendinput_batches.load(Ordering::Relaxed),
             backend: gp.backend,
             backend_reason: gp.reason.clone(),
         }
     }
 
     // ------------------------------------------------------------------
-    // Raw SendInput wrappers
+    // Batched SendInput wrappers
     // ------------------------------------------------------------------
 
-    fn inject_key_scan(&self, scan: u16, extended: bool, up: bool) {
+    fn push_key_scan(&self, out: &mut Vec<INPUT>, scan: u16, extended: bool, up: bool) {
         self.keys_injected.fetch_add(1, Ordering::Relaxed);
-        if self.dry_run {
-            return;
-        }
         let mut flags = KEYEVENTF_SCANCODE.0;
         if extended {
             flags |= KEYEVENTF_EXTENDEDKEY.0;
@@ -166,7 +475,7 @@ impl InputController {
         if up {
             flags |= KEYEVENTF_KEYUP.0;
         }
-        let input = INPUT {
+        out.push(INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
@@ -177,24 +486,18 @@ impl InputController {
                     dwExtraInfo: 0,
                 },
             },
-        };
-        unsafe {
-            SendInput(&[input], size_of::<INPUT>() as i32);
-        }
+        });
     }
 
-    fn send_key_code(&self, code: &str, down: bool) {
+    fn send_key_code(&self, out: &mut Vec<INPUT>, code: &str, down: bool) {
         if let Some((scan, ext)) = keymap::lookup(code) {
-            self.inject_key_scan(scan, ext, !down);
+            self.push_key_scan(out, scan, ext, !down);
         }
     }
 
-    fn inject_mouse_raw(&self, dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) {
+    fn push_mouse_raw(&self, out: &mut Vec<INPUT>, dx: i32, dy: i32, mouse_data: u32, flags: MOUSE_EVENT_FLAGS) {
         self.mouse_injected.fetch_add(1, Ordering::Relaxed);
-        if self.dry_run {
-            return;
-        }
-        let input = INPUT {
+        out.push(INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
@@ -206,13 +509,25 @@ impl InputController {
                     dwExtraInfo: 0,
                 },
             },
-        };
-        unsafe {
-            SendInput(&[input], size_of::<INPUT>() as i32);
-        }
+        });
     }
 
-    fn inject_relative_pixels(&self, state: &mut InputState, dx: f64, dy: f64) {
+    /// Submit all queued Win32 inputs in a single `SendInput` call. This is atomic with
+    /// respect to other input injectors and avoids one syscall per key / mouse record.
+    fn flush_inputs(&self, out: &mut Vec<INPUT>) {
+        if out.is_empty() {
+            return;
+        }
+        self.sendinput_batches.fetch_add(1, Ordering::Relaxed);
+        if !self.dry_run {
+            unsafe {
+                SendInput(out.as_slice(), size_of::<INPUT>() as i32);
+            }
+        }
+        out.clear();
+    }
+
+    fn inject_relative_pixels(&self, state: &mut InputState, out: &mut Vec<INPUT>, dx: f64, dy: f64) {
         let fx = state.mouse_frac.0 + dx as f32;
         let fy = state.mouse_frac.1 + dy as f32;
         let ix = fx.trunc() as i32;
@@ -221,11 +536,11 @@ impl InputController {
         let ix = ix.clamp(-4000, 4000);
         let iy = iy.clamp(-4000, 4000);
         if ix != 0 || iy != 0 {
-            self.inject_mouse_raw(ix, iy, 0, MOUSEEVENTF_MOVE);
+            self.push_mouse_raw(out, ix, iy, 0, MOUSEEVENTF_MOVE);
         }
     }
 
-    fn inject_mouse_button(&self, state: &mut InputState, button: u8, down: bool) {
+    fn inject_mouse_button(&self, state: &mut InputState, out: &mut Vec<INPUT>, button: u8, down: bool) {
         let (bit, flag, xdata) = match button {
             0 => (1u8 << 0, if down { MOUSEEVENTF_LEFTDOWN } else { MOUSEEVENTF_LEFTUP }, 0),
             1 => (1u8 << 1, if down { MOUSEEVENTF_MIDDLEDOWN } else { MOUSEEVENTF_MIDDLEUP }, 0),
@@ -239,10 +554,10 @@ impl InputController {
         } else {
             state.pressed_buttons &= !bit;
         }
-        self.inject_mouse_raw(0, 0, xdata, flag);
+        self.push_mouse_raw(out, 0, 0, xdata, flag);
     }
 
-    fn inject_mouse_absolute(&self, nx: f32, ny: f32, geometry: &TargetGeometry) {
+    fn inject_mouse_absolute(&self, out: &mut Vec<INPUT>, nx: f32, ny: f32, geometry: &TargetGeometry) {
         let rect = geometry.rect;
         if rect.width == 0 || rect.height == 0 {
             return;
@@ -257,159 +572,146 @@ impl InputController {
         let flags = MOUSE_EVENT_FLAGS(
             MOUSEEVENTF_MOVE.0 | MOUSEEVENTF_ABSOLUTE.0 | MOUSEEVENTF_VIRTUALDESK.0,
         );
-        self.inject_mouse_raw(ax, ay, 0, flags);
+        self.push_mouse_raw(out, ax, ay, 0, flags);
     }
 
-    fn focus_target(geometry: &TargetGeometry) {
-        if let Some(hwnd) = geometry.hwnd {
-            if !winutil::is_foreground(hwnd) {
-                winutil::ensure_foreground(hwnd);
-            }
+    fn focus_target(&self, geometry: &TargetGeometry) {
+        let Some(hwnd) = geometry.hwnd else { return };
+        if winutil::is_foreground(hwnd) {
+            return;
         }
+        let now = self.started.elapsed().as_millis() as u64;
+        let last = self.last_focus_ms.load(Ordering::Relaxed);
+        let last_hwnd = self.last_focus_hwnd.load(Ordering::Relaxed);
+        if last_hwnd == hwnd && now.saturating_sub(last) < FOCUS_RETRY_INTERVAL_MS {
+            return;
+        }
+        self.last_focus_ms.store(now, Ordering::Relaxed);
+        self.last_focus_hwnd.store(hwnd, Ordering::Relaxed);
+        winutil::ensure_foreground(hwnd);
     }
 
     // ------------------------------------------------------------------
     // Client message handling
     // ------------------------------------------------------------------
 
-    /// Handle one `{"type":"input", ...}` message from the browser client.
+    /// Handle one legacy `{"type":"input", ...}` JSON message from the browser client.
     pub fn handle_message(&self, value: &Value, geometry: &TargetGeometry) {
-        let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
-        match kind {
-            "key" => {
-                let action = value.get("action").and_then(Value::as_str).unwrap_or("");
-                let code = value.get("code").and_then(Value::as_str).unwrap_or("");
-                if code.is_empty() || keymap::lookup(code).is_none() {
-                    return;
-                }
-                let down = match action {
-                    "down" => true,
-                    "up" => false,
-                    _ => return,
-                };
-                let mut st = self.state.lock();
-                if down {
-                    if !st.pressed_keys.insert(code.to_string()) {
-                        return;
-                    }
-                    drop(st);
-                    Self::focus_target(geometry);
-                    st = self.state.lock();
-                    // It could have been released while we re-acquired the lock.
-                    if st.pressed_keys.contains(code) {
-                        self.send_key_code(code, true);
-                    }
-                } else {
-                    if st.pressed_keys.remove(code) {
-                        self.send_key_code(code, false);
-                    }
-                }
-            }
-            "mouse_move" => {
-                let (Some(x), Some(y)) = (
-                    value.get("x").and_then(Value::as_f64),
-                    value.get("y").and_then(Value::as_f64),
-                ) else {
-                    return;
-                };
-                if !x.is_finite() || !y.is_finite() {
-                    return;
-                }
-                self.inject_mouse_absolute(x as f32, y as f32, geometry);
-            }
-            "mouse_rel" => {
-                let dx = value.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
-                let dy = value.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
-                if !dx.is_finite() || !dy.is_finite() {
-                    return;
-                }
-                let mut st = self.state.lock();
-                self.inject_relative_pixels(&mut st, dx.clamp(-3000.0, 3000.0), dy.clamp(-3000.0, 3000.0));
-            }
-            "mouse_button" => {
-                let button = value.get("button").and_then(Value::as_u64).unwrap_or(99) as u8;
-                let down = value.get("action").and_then(Value::as_str) == Some("down");
-                if button > 4 {
-                    return;
-                }
-                if down {
-                    Self::focus_target(geometry);
-                }
-                let mut st = self.state.lock();
-                self.inject_mouse_button(&mut st, button, down);
-            }
-            "wheel" => {
-                let dx = value.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
-                let dy = value.get("dy").and_then(Value::as_f64).unwrap_or(0.0);
-                if !dx.is_finite() || !dy.is_finite() {
-                    return;
-                }
-                // DOM delta: positive dy = scroll down. Windows wheel: positive = scroll up.
-                let vertical = (-dy).round().clamp(-2400.0, 2400.0) as i32;
-                let horizontal = dx.round().clamp(-2400.0, 2400.0) as i32;
-                if vertical != 0 {
-                    self.inject_mouse_raw(0, 0, vertical as u32, MOUSEEVENTF_WHEEL);
-                }
-                if horizontal != 0 {
-                    self.inject_mouse_raw(0, 0, horizontal as u32, MOUSEEVENTF_HWHEEL);
-                }
-            }
-            "focus" => {
-                Self::focus_target(geometry);
-            }
-            "release_all" => {
-                self.release_all();
-            }
-            "gamepad" => {
-                self.handle_gamepad(value, geometry);
-            }
-            _ => {}
+        let Some(event) = parse_json_input(value) else {
+            return;
+        };
+        self.input_packets.fetch_add(1, Ordering::Relaxed);
+        self.input_events.fetch_add(1, Ordering::Relaxed);
+        self.handle_events(&[event], geometry);
+    }
+
+    /// Handle one binary `LUI1` packet. A single packet is decoded and injected as one
+    /// batch, so e.g. `key down + key up` only performs one `SendInput` call.
+    pub fn handle_binary(&self, bytes: &[u8], geometry: &TargetGeometry) {
+        self.binary_packets.fetch_add(1, Ordering::Relaxed);
+        self.input_packets.fetch_add(1, Ordering::Relaxed);
+        let events = match decode_binary_packet(bytes) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        if events.is_empty() {
+            return;
         }
+        self.input_events.fetch_add(events.len() as u64, Ordering::Relaxed);
+        self.handle_events(&events, geometry);
+    }
+
+    /// Apply a decoded batch in order, coalescing all keyboard / mouse work into one
+    /// `SendInput` submission at the end of the batch.
+    pub fn handle_events(&self, events: &[InputEvent], geometry: &TargetGeometry) {
+        if events.is_empty() {
+            return;
+        }
+        let needs_focus = events.iter().any(|e| {
+            matches!(
+                e,
+                InputEvent::Key { down: true, .. } | InputEvent::MouseButton { down: true, .. } | InputEvent::Focus
+            )
+        });
+        if needs_focus {
+            self.focus_target(geometry);
+        }
+        let mut pending: Vec<INPUT> = Vec::with_capacity(events.len());
+        for event in events {
+            match event {
+                InputEvent::Key { code, down } => {
+                    let mut st = self.state.lock();
+                    if *down {
+                        if st.pressed_keys.insert(code.clone()) {
+                            self.send_key_code(&mut pending, code, true);
+                        }
+                    } else if st.pressed_keys.remove(code) {
+                        self.send_key_code(&mut pending, code, false);
+                    }
+                }
+                InputEvent::MouseRel { dx, dy } => {
+                    let mut st = self.state.lock();
+                    self.inject_relative_pixels(
+                        &mut st,
+                        &mut pending,
+                        dx.clamp(-3000.0, 3000.0),
+                        dy.clamp(-3000.0, 3000.0),
+                    );
+                }
+                InputEvent::MouseAbs { x, y } => {
+                    self.inject_mouse_absolute(&mut pending, *x, *y, geometry);
+                }
+                InputEvent::MouseButton { button, down } => {
+                    let mut st = self.state.lock();
+                    self.inject_mouse_button(&mut st, &mut pending, *button, *down);
+                }
+                InputEvent::Wheel { dx, dy } => {
+                    // DOM delta: positive dy = scroll down. Windows wheel: positive = scroll up.
+                    let vertical = (-dy).round().clamp(-2400.0, 2400.0) as i32;
+                    let horizontal = dx.round().clamp(-2400.0, 2400.0) as i32;
+                    if vertical != 0 {
+                        self.push_mouse_raw(&mut pending, 0, 0, vertical as u32, MOUSEEVENTF_WHEEL);
+                    }
+                    if horizontal != 0 {
+                        self.push_mouse_raw(&mut pending, 0, 0, horizontal as u32, MOUSEEVENTF_HWHEEL);
+                    }
+                }
+                InputEvent::ReleaseAll => {
+                    self.flush_inputs(&mut pending);
+                    self.release_all();
+                }
+                InputEvent::Gamepad {
+                    connected,
+                    axes,
+                    buttons,
+                    triggers,
+                } => {
+                    self.flush_inputs(&mut pending);
+                    self.apply_gamepad(*connected, axes, buttons, triggers, geometry);
+                }
+                InputEvent::Focus => {}
+            }
+        }
+        self.flush_inputs(&mut pending);
     }
 
     // ------------------------------------------------------------------
     // Gamepad
     // ------------------------------------------------------------------
 
-    fn handle_gamepad(&self, value: &Value, geometry: &TargetGeometry) {
+    fn apply_gamepad(
+        &self,
+        connected: bool,
+        axes: &[f32; 4],
+        buttons: &[f32; 17],
+        triggers: &[f32; 2],
+        geometry: &TargetGeometry,
+    ) {
         let backend = self.gamepad.lock().backend;
         if backend == GamepadBackend::Off {
             return;
         }
-        let connected = value.get("connected").and_then(Value::as_bool).unwrap_or(true);
         self.gamepad_packets.fetch_add(1, Ordering::Relaxed);
-
-        let mut axes = [0.0f32; 4];
-        if let Some(arr) = value.get("axes").and_then(Value::as_array) {
-            for (i, slot) in axes.iter_mut().enumerate() {
-                *slot = arr
-                    .get(i)
-                    .and_then(Value::as_f64)
-                    .map(|v| v as f32)
-                    .unwrap_or(0.0)
-                    .clamp(-1.0, 1.0);
-            }
-        }
-        let mut buttons = [0.0f32; 17];
-        if let Some(arr) = value.get("buttons").and_then(Value::as_array) {
-            for (i, slot) in buttons.iter_mut().enumerate() {
-                *slot = arr
-                    .get(i)
-                    .and_then(Value::as_f64)
-                    .map(|v| v as f32)
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 1.0);
-            }
-        }
-        let mut triggers = [buttons[6], buttons[7]];
-        if let Some(arr) = value.get("triggers").and_then(Value::as_array) {
-            for (i, slot) in triggers.iter_mut().enumerate() {
-                if let Some(v) = arr.get(i).and_then(Value::as_f64) {
-                    *slot = (v as f32).clamp(0.0, 1.0);
-                }
-            }
-        }
-
         if !connected {
             self.release_gamepad(false);
             return;
@@ -424,7 +726,7 @@ impl InputController {
                 if gp.vigem.is_none() {
                     return;
                 }
-                let report = build_x360_report(&axes, &buttons, &triggers);
+                let report = build_x360_report(axes, buttons, triggers);
                 if !gp.vigem_attached {
                     if let Some(target) = gp.vigem.as_mut() {
                         match target.plugin() {
@@ -545,12 +847,9 @@ impl InputController {
                 let rx = dz(axes[2]);
                 let ry = dz(axes[3]);
 
-                if let Some(hwnd) = geometry.hwnd {
-                    if !winutil::is_foreground(hwnd) {
-                        winutil::ensure_foreground(hwnd);
-                    }
-                }
+                self.focus_target(geometry);
 
+                let mut pending: Vec<INPUT> = Vec::with_capacity(8);
                 let mut st = self.state.lock();
                 // Key diff
                 let to_release: Vec<String> = st
@@ -561,12 +860,12 @@ impl InputController {
                     .collect();
                 for k in to_release {
                     st.fallback_keys.remove(&k);
-                    self.send_key_code(&k, false);
+                    self.send_key_code(&mut pending, &k, false);
                 }
                 for k in &desired {
                     if !st.fallback_keys.contains(*k) {
                         st.fallback_keys.insert((*k).to_string());
-                        self.send_key_code(k, true);
+                        self.send_key_code(&mut pending, k, true);
                     }
                 }
                 // Mouse button diff
@@ -575,11 +874,13 @@ impl InputController {
                 for b in 0..3u8 {
                     let bit = 1 << b;
                     if changed_up & bit != 0 {
-                        self.inject_mouse_button_direct(state_button_flag(b, false));
+                        let (flag, xdata) = state_button_flag(b, false);
+                        self.push_mouse_raw(&mut pending, 0, 0, xdata, flag);
                         st.fallback_buttons &= !bit;
                     }
                     if changed_down & bit != 0 {
-                        self.inject_mouse_button_direct(state_button_flag(b, true));
+                        let (flag, xdata) = state_button_flag(b, true);
+                        self.push_mouse_raw(&mut pending, 0, 0, xdata, flag);
                         st.fallback_buttons |= bit;
                     }
                 }
@@ -587,42 +888,42 @@ impl InputController {
                 if rx != 0.0 || ry != 0.0 {
                     let dx = rx * 1500.0 * dt;
                     let dy = ry * 1100.0 * dt;
-                    self.inject_relative_pixels(&mut st, dx as f64, dy as f64);
+                    self.inject_relative_pixels(&mut st, &mut pending, dx as f64, dy as f64);
                 }
+                drop(st);
+                self.flush_inputs(&mut pending);
             }
             GamepadBackend::Off => {}
         }
-    }
-
-    /// Sends a fallback mouse button without touching `pressed_buttons` (which tracks browser input).
-    fn inject_mouse_button_direct(&self, (flag, xdata): (MOUSE_EVENT_FLAGS, u32)) {
-        self.inject_mouse_raw(0, 0, xdata, flag);
     }
 
     /// Release every key and button currently held by any client and neutralize gamepad state.
     pub fn release_all(&self) {
         {
             let mut st = self.state.lock();
+            let mut pending: Vec<INPUT> = Vec::new();
             let keys: Vec<String> = st.pressed_keys.drain().collect();
             for k in keys {
-                self.send_key_code(&k, false);
+                self.send_key_code(&mut pending, &k, false);
             }
             let fb: Vec<String> = st.fallback_keys.drain().collect();
             for k in fb {
-                self.send_key_code(&k, false);
+                self.send_key_code(&mut pending, &k, false);
             }
             for b in 0..5u8 {
                 let bit = 1u8 << b;
                 if st.pressed_buttons & bit != 0 {
-                    self.inject_mouse_button(&mut st, b, false);
+                    self.inject_mouse_button(&mut st, &mut pending, b, false);
                 }
                 if st.fallback_buttons & bit != 0 {
-                    self.send_mouse_button_raw(b, false);
+                    let (flag, xdata) = state_button_flag(b, false);
+                    self.push_mouse_raw(&mut pending, 0, 0, xdata, flag);
                 }
             }
             st.pressed_buttons = 0;
             st.fallback_buttons = 0;
             st.mouse_frac = (0.0, 0.0);
+            self.flush_inputs(&mut pending);
         }
         let mut gp = self.gamepad.lock();
         let attached = gp.vigem_attached;
@@ -637,25 +938,23 @@ impl InputController {
         gp.last_packet = None;
     }
 
-    fn send_mouse_button_raw(&self, button: u8, down: bool) {
-        let (flag, xdata) = state_button_flag(button, down);
-        self.inject_mouse_raw(0, 0, xdata, flag);
-    }
-
     fn release_gamepad(&self, unplug: bool) {
         // Release fallback keys/buttons.
         {
             let mut st = self.state.lock();
+            let mut pending: Vec<INPUT> = Vec::new();
             let fb: Vec<String> = st.fallback_keys.drain().collect();
             for k in fb {
-                self.send_key_code(&k, false);
+                self.send_key_code(&mut pending, &k, false);
             }
             for b in 0..5u8 {
                 if st.fallback_buttons & (1u8 << b) != 0 {
-                    self.send_mouse_button_raw(b, false);
+                    let (flag, xdata) = state_button_flag(b, false);
+                    self.push_mouse_raw(&mut pending, 0, 0, xdata, flag);
                 }
             }
             st.fallback_buttons = 0;
+            self.flush_inputs(&mut pending);
         }
         let mut gp = self.gamepad.lock();
         let attached = gp.vigem_attached;
@@ -759,6 +1058,33 @@ fn build_x360_report(axes: &[f32; 4], buttons: &[f32; 17], triggers: &[f32; 2]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::winutil::RectPhys;
+
+    fn test_geometry() -> TargetGeometry {
+        TargetGeometry {
+            rect: RectPhys {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            },
+            hwnd: None,
+            monitor: None,
+            label: "test".to_string(),
+        }
+    }
+
+    fn key_record(code: &str, down: bool) -> Vec<u8> {
+        let mut v = vec![tags::KEY, u8::from(down), code.len() as u8];
+        v.extend_from_slice(code.as_bytes());
+        v
+    }
+
+    fn packet(records: &[u8]) -> Vec<u8> {
+        let mut v = BINARY_MAGIC.to_vec();
+        v.extend_from_slice(records);
+        v
+    }
 
     #[test]
     fn gamepad_backend_can_switch_at_runtime() {
@@ -772,5 +1098,178 @@ mod tests {
         input.set_mode(GamepadMode::Off);
         assert_eq!(input.backend(), GamepadBackend::Off);
         assert!(input.backend_reason().contains("关闭"));
+    }
+
+    #[test]
+    fn binary_packet_batches_into_single_sendinput_batch() {
+        let input = InputController::with_dry_run(GamepadMode::Off, true);
+        let geom = test_geometry();
+        let mut records = key_record("KeyW", true);
+        records.extend(key_record("KeyW", false));
+        records.extend_from_slice(&[tags::MOUSE_REL]);
+        records.extend_from_slice(&42.0f32.to_le_bytes());
+        records.extend_from_slice(&(-7.5f32).to_le_bytes());
+        records.extend_from_slice(&[tags::MOUSE_BUTTON, 0, 1]);
+        records.extend_from_slice(&[tags::MOUSE_BUTTON, 0, 0]);
+        records.extend_from_slice(&[tags::WHEEL]);
+        records.extend_from_slice(&(-120i16).to_le_bytes());
+        records.extend_from_slice(&0i16.to_le_bytes());
+        // Second mouse_rel still goes into the same batch.
+        records.extend_from_slice(&[tags::MOUSE_REL]);
+        records.extend_from_slice(&8.5f32.to_le_bytes());
+        records.extend_from_slice(&4.0f32.to_le_bytes());
+
+        input.handle_binary(&packet(&records), &geom);
+        let m = input.metrics();
+        assert_eq!(m.binary_packets, 1);
+        assert_eq!(m.input_packets, 1);
+        // 2 keys + 2 rel + 2 buttons + 1 wheel = 7 events
+        assert_eq!(m.input_events, 7);
+        assert_eq!(m.keys_injected, 2);
+        assert_eq!(m.mouse_injected, 5);
+        // All seven Win32 inputs were submitted as one atomic SendInput batch.
+        assert_eq!(m.sendinput_batches, 1);
+    }
+
+    #[test]
+    fn binary_packet_decodes_gamepad_precision_and_triggers() {
+        let mut p = BINARY_MAGIC.to_vec();
+        p.extend_from_slice(&[tags::GAMEPAD, 1]);
+        for a in [0.5f32, -1.0, 0.0, 0.25] {
+            p.extend_from_slice(&((a * 32767.0).round() as i16).to_le_bytes());
+        }
+        for t in [0.6f32, 0.25] {
+            p.extend_from_slice(&((t * 65535.0).round() as u16).to_le_bytes());
+        }
+        let mut buttons = [0u8; 17];
+        buttons[0] = 255; // A
+        buttons[12] = 255; // D-pad up
+        p.extend_from_slice(&buttons);
+
+        let events = decode_binary_packet(&p).expect("decodes");
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            InputEvent::Gamepad {
+                connected,
+                axes,
+                buttons,
+                triggers,
+            } => {
+                assert!(*connected);
+                assert!((axes[0] - 0.5).abs() < 0.001);
+                assert!((axes[1] + 1.0).abs() < 0.001);
+                assert!((axes[3] - 0.25).abs() < 0.001);
+                assert!((triggers[0] - 0.6).abs() < 0.001);
+                assert!((triggers[1] - 0.25).abs() < 0.001);
+                assert!((buttons[0] - 1.0).abs() < 0.001);
+                assert!((buttons[12] - 1.0).abs() < 0.001);
+                assert_eq!(buttons[1], 0.0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Disconnected snapshot is tag + flags only.
+        let disconnect = decode_binary_packet(&packet(&[tags::GAMEPAD, 0])).expect("decodes");
+        assert!(matches!(
+            disconnect.as_slice(),
+            [InputEvent::Gamepad { connected: false, .. }]
+        ));
+    }
+
+    #[test]
+    fn keyboard_fallback_gamepad_uses_single_batch() {
+        let input = InputController::with_dry_run(GamepadMode::Keyboard, true);
+        let geom = test_geometry();
+        let mut p = BINARY_MAGIC.to_vec();
+        p.extend_from_slice(&[tags::GAMEPAD, 1]);
+        for a in [0.0f32, -1.0, 0.0, 0.0] {
+            p.extend_from_slice(&((a * 32767.0).round() as i16).to_le_bytes());
+        }
+        for t in [0.0f32, 0.9] {
+            p.extend_from_slice(&((t * 65535.0).round() as u16).to_le_bytes());
+        }
+        let mut buttons = [0u8; 17];
+        buttons[0] = 255; // A -> Space
+        buttons[12] = 255; // D-pad up -> ArrowUp
+        p.extend_from_slice(&buttons);
+
+        input.handle_binary(&p, &geom);
+        let m = input.metrics();
+        assert_eq!(m.gamepad_packets, 1);
+        // Left stick up -> KeyW, A -> Space, D-pad up -> ArrowUp.
+        assert_eq!(m.keys_injected, 3);
+        // Pressed buttons + right trigger mouse down, all in a single batch.
+        assert_eq!(m.sendinput_batches, 1);
+        assert_eq!(m.mouse_injected, 1);
+
+        // Neutral snapshot releases fallback keys and mouse button in one batch.
+        let before_batches = input.metrics().sendinput_batches;
+        let mut neutral = BINARY_MAGIC.to_vec();
+        neutral.extend_from_slice(&[tags::GAMEPAD, 1]);
+        neutral.extend_from_slice(&[0u8; 8]);
+        neutral.extend_from_slice(&[0u8; 4]);
+        neutral.extend_from_slice(&[0u8; 17]);
+        input.handle_binary(&neutral, &geom);
+        let m = input.metrics();
+        assert_eq!(m.keys_injected, 6);
+        assert_eq!(m.mouse_injected, 2);
+        assert_eq!(m.sendinput_batches, before_batches + 1);
+    }
+
+    #[test]
+    fn malformed_binary_packets_are_rejected_safely() {
+        let geom = test_geometry();
+        let input = InputController::with_dry_run(GamepadMode::Off, true);
+        assert!(decode_binary_packet(b"").is_err());
+        assert!(decode_binary_packet(b"NOPE\x01\x00\x00").is_err());
+        // Truncated key record.
+        assert!(decode_binary_packet(&packet(&[tags::KEY, 1, 4, b'K'])).is_err());
+        // Unknown record tag.
+        assert!(decode_binary_packet(&packet(&[0x7f, 1, 2, 3])).is_err());
+        // Truncated gamepad payload.
+        assert!(decode_binary_packet(&packet(&[tags::GAMEPAD, 1, 0, 0])).is_err());
+        // Rejected packets must not inject anything or panic.
+        input.handle_binary(&packet(&[tags::KEY, 1, 4, b'K']), &geom);
+        let m = input.metrics();
+        assert_eq!(m.keys_injected, 0);
+        assert_eq!(m.mouse_injected, 0);
+        assert_eq!(m.sendinput_batches, 0);
+    }
+
+    #[test]
+    fn legacy_json_input_still_works() {
+        let input = InputController::with_dry_run(GamepadMode::Off, true);
+        let geom = test_geometry();
+        input.handle_message(
+            &serde_json::json!({"kind":"key","code":"KeyA","action":"down"}),
+            &geom,
+        );
+        input.handle_message(
+            &serde_json::json!({"kind":"mouse_rel","dx":5.5,"dy":-2.0}),
+            &geom,
+        );
+        input.handle_message(
+            &serde_json::json!({"kind":"mouse_move","x":0.25,"y":0.75}),
+            &geom,
+        );
+        input.handle_message(
+            &serde_json::json!({"kind":"wheel","dx":0,"dy":-120}),
+            &geom,
+        );
+        // Invalid payloads are ignored.
+        input.handle_message(
+            &serde_json::json!({"kind":"key","code":"NotAKey","action":"down"}),
+            &geom,
+        );
+        input.handle_message(
+            &serde_json::json!({"kind":"mouse_button","button":9,"action":"down"}),
+            &geom,
+        );
+        let m = input.metrics();
+        assert_eq!(m.input_packets, 4);
+        assert_eq!(m.input_events, 4);
+        assert_eq!(m.keys_injected, 1);
+        assert_eq!(m.mouse_injected, 3);
+        assert_eq!(m.sendinput_batches, 4);
     }
 }

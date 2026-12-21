@@ -303,8 +303,11 @@ async function main() {
   const metricsAfter = (await apiStatus()).input_metrics;
   const keyDelta = (metricsAfter.keys_injected || 0) - (metricsBefore.keys_injected || 0);
   const mouseDelta = (metricsAfter.mouse_injected || 0) - (metricsBefore.mouse_injected || 0);
+  const binaryDelta = (metricsAfter.binary_packets || 0) - (metricsBefore.binary_packets || 0);
   check('keyboard events injected on host', keyDelta >= 2, `keys +${keyDelta}`);
   check('mouse events injected on host', mouseDelta >= 2, `mouse +${mouseDelta}`);
+  const inputClient = await evaluate(`window.__lumaMetrics().input`);
+  check('browser uses dedicated binary input channel', inputClient.transport === 'binary' && inputClient.binaryPackets > 0 && binaryDelta > 0, `transport=${inputClient.transport} packets=${inputClient.binaryPackets} records=${inputClient.binaryRecords} hostBinary+${binaryDelta}`);
 
   // Release and verify control toggle off.
   await clickSelector('#btn-control');

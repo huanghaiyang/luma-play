@@ -25,9 +25,23 @@
   const MAGIC_FRAME = 0x31464d4c; // "LMF1" little-endian: one fMP4 moof+mdat fragment
   const MAGIC_AUDIO = 0x31414d4c; // "LMA1" little-endian: raw interleaved stereo i16le PCM
   const IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1;
-  // Coalesce mouse motion into at most one packet per 4 ms instead of waiting for the
-  // next animation frame (cuts up to one 60 Hz frame of input queueing latency).
-  const INPUT_FLUSH_INTERVAL_MS = 4;
+  // Coalesce mouse motion into at most one packet per 2 ms. With the dedicated input
+  // WebSocket + binary batching, tiny packets are cheap and 2 ms halves pointer latency
+  // compared with the old 4 ms / rAF cadence.
+  const INPUT_FLUSH_INTERVAL_MS = 2;
+  // Binary input protocol ("LUI1"): magic + concatenated compact event records.
+  const INPUT_MAGIC = new Uint8Array([0x4c, 0x55, 0x49, 0x31]);
+  const INPUT_TAG = { KEY: 1, MOUSE_REL: 2, MOUSE_ABS: 3, MOUSE_BUTTON: 4, WHEEL: 5, GAMEPAD: 6, FOCUS: 7, RELEASE_ALL: 8 };
+  const INPUT_FOCUS_BYTES = new Uint8Array([INPUT_TAG.FOCUS]);
+  const INPUT_RELEASE_BYTES = new Uint8Array([INPUT_TAG.RELEASE_ALL]);
+  // Gamepad polling runs on a fast timer as well as rAF: Safari / Chrome may expose new
+  // controller state between animation frames, and changed snapshots are sent immediately.
+  const GAMEPAD_POLL_MS = 4;
+  const GAMEPAD_KEEPALIVE_MS = 50;
+  // Chromium exposes `pointerrawupdate`, which fires per raw mouse sample instead of
+  // being aligned to the rendering frame. Keep `mousemove` as a fallback for Safari /
+  // synthetic events and de-duplicate whichever stream arrives second.
+  const HAS_RAW_POINTER = typeof window !== 'undefined' && 'onpointerrawupdate' in window;
   // AudioWorklet PCM player: adaptive jitter buffer for raw host PCM chunks.
   // - Waits until targetMs (default 30 ms) is buffered before starting, so the first
   //   audible sample never begins on a half-full queue.
@@ -282,6 +296,15 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       queueMs: 0,
       lastQueueMs: 0,
       mousePackets: 0,
+      outbox: [],
+      outboxScheduled: false,
+      transport: 'json',
+      binaryPackets: 0,
+      binaryRecords: 0,
+      jsonPackets: 0,
+      gamepadPackets: 0,
+      rawPointerEvents: 0,
+      lastRawPointerAt: 0,
     },
     pad: { connected: false, id: '', axes: [0, 0, 0, 0], buttons: new Array(17).fill(0), triggers: [0, 0] },
     padLastSent: 0,
@@ -326,6 +349,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   // Non-reactive runtime handles
   let ws = null;
   let wsGeneration = 0;
+  let inputWs = null;
+  let inputWsGeneration = 0;
+  let inputReconnectTimer = 0;
+  let inputReconnectAttempt = 0;
   let media = null; // active MSE session (see createMediaSession)
   let mediaGeneration = 0;
   let resyncTimer = 0;
@@ -459,8 +486,130 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (!ws || ws.readyState !== WebSocket.OPEN) return false;
     try { ws.send(JSON.stringify(obj)); return true; } catch (_) { return false; }
   }
+  // Legacy JSON input path (fallback when the dedicated binary input socket is down).
   function sendInput(obj) {
+    state.input.jsonPackets++;
     return sendJson(Object.assign({ type: 'input' }, obj));
+  }
+  // Prefer the dedicated binary input WebSocket; fall back to JSON on the main socket.
+  function sendInputRecord(obj, record) {
+    if (record && inputWs && inputWs.readyState === WebSocket.OPEN) return queueInputBytes(record);
+    return sendInput(obj);
+  }
+  // Queue one compact record; records produced in the same JS task (e.g. keydown +
+  // mousedown) are concatenated into a single `LUI1` WebSocket frame in a microtask, which
+  // adds no measurable latency but lets the host inject them in one SendInput batch.
+  function queueInputBytes(record) {
+    const inp = state.input;
+    if (!record || !inputWs || inputWs.readyState !== WebSocket.OPEN) return false;
+    inp.outbox.push(record);
+    if (inp.outbox.length >= 64) {
+      flushInputOutbox();
+      return true;
+    }
+    if (!inp.outboxScheduled) {
+      inp.outboxScheduled = true;
+      const run = () => { inp.outboxScheduled = false; flushInputOutbox(); };
+      if (typeof queueMicrotask === 'function') queueMicrotask(run);
+      else Promise.resolve().then(run);
+    }
+    return true;
+  }
+  function flushInputOutbox() {
+    const inp = state.input;
+    const q = inp.outbox;
+    if (!q.length) return false;
+    if (!inputWs || inputWs.readyState !== WebSocket.OPEN) {
+      q.length = 0;
+      return false;
+    }
+    let payload = 0;
+    for (let i = 0; i < q.length; i++) payload += q[i].length;
+    const buf = new Uint8Array(4 + payload);
+    buf.set(INPUT_MAGIC, 0);
+    let off = 4;
+    for (let i = 0; i < q.length; i++) { buf.set(q[i], off); off += q[i].length; }
+    const records = q.length;
+    q.length = 0;
+    try {
+      inputWs.send(buf.buffer);
+    } catch (_) {
+      return false;
+    }
+    inp.binaryPackets++;
+    inp.binaryRecords += records;
+    return true;
+  }
+  function sendReleaseAll() {
+    sendInputRecord({ kind: 'release_all' }, INPUT_RELEASE_BYTES);
+    flushInputOutbox();
+  }
+
+  // Dedicated input WebSocket: isolated from the video/audio stream socket so H.264
+  // backpressure on the main socket can never queue keyboard / mouse / gamepad packets.
+  function openInputSocket() {
+    if (!state.connected || state.reconnecting) return;
+    if (inputWs && (inputWs.readyState === WebSocket.OPEN || inputWs.readyState === WebSocket.CONNECTING)) return;
+    const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
+    let sock;
+    try {
+      sock = new WebSocket(`${scheme}://${location.host}/api/input?key=${encodeURIComponent(state.key)}`);
+    } catch (_) {
+      scheduleInputReconnect();
+      return;
+    }
+    sock.binaryType = 'arraybuffer';
+    const gen = ++inputWsGeneration;
+    inputWs = sock;
+    sock.onopen = () => {
+      if (gen !== inputWsGeneration) { try { sock.close(); } catch (_) { /* ignore */ } return; }
+      inputReconnectAttempt = 0;
+      state.input.transport = 'binary';
+      flushInputOutbox();
+    };
+    sock.onclose = () => {
+      if (gen !== inputWsGeneration) return;
+      inputWs = null;
+      state.input.transport = 'json';
+      state.input.outbox.length = 0;
+      state.input.outboxScheduled = false;
+      if (state.connected && state.screen === 'stream' && !state.reconnecting) {
+        // The host releases held inputs when the input socket closes; drop local key
+        // state too and send release_all over the main socket before reconnecting.
+        releaseInputLocal();
+        sendJson({ type: 'input', kind: 'release_all' });
+        scheduleInputReconnect();
+      }
+    };
+    sock.onerror = () => { /* onclose follows */ };
+  }
+  function scheduleInputReconnect() {
+    if (inputReconnectTimer || !state.connected || state.reconnecting) return;
+    inputReconnectAttempt++;
+    const delay = Math.min(2000, Math.round(150 * Math.pow(1.6, Math.min(5, inputReconnectAttempt - 1))));
+    inputReconnectTimer = setTimeout(() => {
+      inputReconnectTimer = 0;
+      openInputSocket();
+    }, delay);
+  }
+  function closeInputSocket() {
+    if (inputReconnectTimer) {
+      clearTimeout(inputReconnectTimer);
+      inputReconnectTimer = 0;
+    }
+    inputWsGeneration++;
+    inputReconnectAttempt = 0;
+    if (inputWs) {
+      const old = inputWs;
+      inputWs = null;
+      old.onopen = null;
+      old.onclose = null;
+      old.onerror = null;
+      try { old.close(); } catch (_) { /* ignore */ }
+    }
+    state.input.transport = 'json';
+    state.input.outbox.length = 0;
+    state.input.outboxScheduled = false;
   }
   function sendPing() {
     if (!state.connected) return;
@@ -495,6 +644,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       try { ws.onclose = null; ws.close(); } catch (_) { /* ignore */ }
       ws = null;
     }
+    closeInputSocket();
     const gen = ++wsGeneration;
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
     const url = `${scheme}://${location.host}/api/ws?key=${encodeURIComponent(state.key)}`;
@@ -528,6 +678,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
 
     resetInputLocal();
     releasePointerLock();
+    openInputSocket();
     state.streamReady = false;
     state.mediaError = '';
     document.body.classList.remove('has-frame', 'pointer-locked', 'control-active');
@@ -555,6 +706,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     }
     const wasConnected = state.connected;
     state.connected = false;
+    closeInputSocket();
     // Stop local input state immediately.
     state.input.enabled = false;
     state.input.pointerLocked = false;
@@ -579,6 +731,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   function resetToConnect(message) {
     clearTimeout(reconnectTimer);
     wsGeneration++;
+    closeInputSocket();
     if (ws) { try { ws.onclose = null; ws.close(); } catch (_) { /* ignore */ } ws = null; }
     releasePointerLock();
     exitFullscreenSafe();
@@ -604,7 +757,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
 
   function disconnectManual() {
     if (ws && ws.readyState === WebSocket.OPEN) {
-      sendInput({ kind: 'release_all' });
+      sendReleaseAll();
       try { ws.close(1000, 'client disconnect'); } catch (_) { /* ignore */ }
     }
     resetToConnect('');
@@ -1691,6 +1844,67 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   // ------------------------------------------------------------
   // Input: keyboard / mouse / pointer lock
   // ------------------------------------------------------------
+  const inputEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+  function recordKey(code, down) {
+    if (!inputEncoder || !code) return null;
+    const raw = inputEncoder.encode(code);
+    if (!raw.length || raw.length > 48) return null;
+    const out = new Uint8Array(3 + raw.length);
+    out[0] = INPUT_TAG.KEY;
+    out[1] = down ? 1 : 0;
+    out[2] = raw.length;
+    out.set(raw, 3);
+    return out;
+  }
+  function recordMouseRel(dx, dy) {
+    const out = new Uint8Array(9);
+    const v = new DataView(out.buffer);
+    out[0] = INPUT_TAG.MOUSE_REL;
+    v.setFloat32(1, dx, true);
+    v.setFloat32(5, dy, true);
+    return out;
+  }
+  function recordMouseAbs(x, y) {
+    const out = new Uint8Array(5);
+    const v = new DataView(out.buffer);
+    out[0] = INPUT_TAG.MOUSE_ABS;
+    v.setUint16(1, Math.round(clamp(x, 0, 1) * 65535), true);
+    v.setUint16(3, Math.round(clamp(y, 0, 1) * 65535), true);
+    return out;
+  }
+  function recordMouseButton(btn, down) {
+    return new Uint8Array([INPUT_TAG.MOUSE_BUTTON, btn & 255, down ? 1 : 0]);
+  }
+  function recordWheel(dx, dy) {
+    const out = new Uint8Array(5);
+    const v = new DataView(out.buffer);
+    out[0] = INPUT_TAG.WHEEL;
+    v.setInt16(1, Math.round(clamp(dx, -32768, 32767)), true);
+    v.setInt16(3, Math.round(clamp(dy, -32768, 32767)), true);
+    return out;
+  }
+  function recordGamepadDisconnected() {
+    return new Uint8Array([INPUT_TAG.GAMEPAD, 0]);
+  }
+  function recordGamepad(pad) {
+    const out = new Uint8Array(31);
+    const v = new DataView(out.buffer);
+    out[0] = INPUT_TAG.GAMEPAD;
+    out[1] = 1;
+    let o = 2;
+    for (let i = 0; i < 4; i++) {
+      v.setInt16(o, Math.round(clamp(Number(pad.axes[i]) || 0, -1, 1) * 32767), true);
+      o += 2;
+    }
+    for (let i = 0; i < 2; i++) {
+      v.setUint16(o, Math.round(clamp(Number(pad.triggers[i]) || 0, 0, 1) * 65535), true);
+      o += 2;
+    }
+    for (let i = 0; i < 17; i++) out[o++] = Math.round(clamp(Number(pad.buttons[i]) || 0, 0, 1) * 255);
+    return out;
+  }
+
   function resetInputLocal() {
     state.input.enabled = false;
     state.input.pointerLocked = false;
@@ -1702,6 +1916,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.input.lastAbsX = -1;
     state.input.lastAbsY = -1;
     state.input.pendingSince = 0;
+    state.input.outbox.length = 0;
     if (state.input.flushTimer) {
       clearTimeout(state.input.flushTimer);
       state.input.flushTimer = 0;
@@ -1715,6 +1930,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.input.relY = 0;
     state.input.absDirty = false;
     state.input.pendingSince = 0;
+    state.input.outbox.length = 0;
     if (state.input.flushTimer) {
       clearTimeout(state.input.flushTimer);
       state.input.flushTimer = 0;
@@ -1723,7 +1939,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
 
   function releaseInputs() {
     releaseInputLocal();
-    if (state.connected) sendInput({ kind: 'release_all' });
+    if (state.connected) sendReleaseAll();
   }
 
   function releasePointerLock() {
@@ -1815,7 +2031,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       if (useFullscreen) requestFullscreenSafe();
       state.input.enabled = true;
       try { els.canvas.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
-      sendInput({ kind: 'focus' });
+      sendInputRecord({ kind: 'focus' }, INPUT_FOCUS_BYTES);
       refreshUi();
     }
   }
@@ -1860,7 +2076,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       }
       state.input.enabled = true;
       try { els.canvas.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
-      sendInput({ kind: 'focus' });
+      sendInputRecord({ kind: 'focus' }, INPUT_FOCUS_BYTES);
       if (!lockHintShown) {
         lockHintShown = true;
         toast('鼠标已锁定 · 按 Esc 释放鼠标并暂停键鼠控制', 3000);
@@ -1895,7 +2111,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (!force && Math.abs(x - state.input.lastAbsX) < 0.0004 && Math.abs(y - state.input.lastAbsY) < 0.0004) return false;
     state.input.lastAbsX = x;
     state.input.lastAbsY = y;
-    return sendInput({ kind: 'mouse_move', x: Math.round(x * 10000) / 10000, y: Math.round(y * 10000) / 10000 });
+    const qx = Math.round(x * 10000) / 10000;
+    const qy = Math.round(y * 10000) / 10000;
+    return sendInputRecord({ kind: 'mouse_move', x: qx, y: qy }, recordMouseAbs(x, y));
   }
 
   function mousePending() {
@@ -1938,7 +2156,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       inp.relX = 0;
       inp.relY = 0;
       if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
-        sent = sendInput({ kind: 'mouse_rel', dx: Math.round(dx * 100) / 100, dy: Math.round(dy * 100) / 100 });
+        sent = sendInputRecord(
+          { kind: 'mouse_rel', dx: Math.round(dx * 100) / 100, dy: Math.round(dy * 100) / 100 },
+          recordMouseRel(dx, dy),
+        );
       }
     } else if (state.mouseMode === 'desktop') {
       sent = flushAbsMouse(false);
@@ -1994,7 +2215,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     const btn = typeof ev.button === 'number' ? ev.button : 0;
     if (state.input.buttonsDown.has(btn)) return;
     state.input.buttonsDown.add(btn);
-    sendInput({ kind: 'mouse_button', button: btn, action: 'down' });
+    sendInputRecord({ kind: 'mouse_button', button: btn, action: 'down' }, recordMouseButton(btn, true));
   }
 
   function onWindowMouseUp(ev) {
@@ -2002,10 +2223,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     const btn = typeof ev.button === 'number' ? ev.button : 0;
     if (!state.input.buttonsDown.has(btn)) return;
     state.input.buttonsDown.delete(btn);
-    sendInput({ kind: 'mouse_button', button: btn, action: 'up' });
+    sendInputRecord({ kind: 'mouse_button', button: btn, action: 'up' }, recordMouseButton(btn, false));
   }
 
-  function onDocumentMouseMove(ev) {
+  function processMouseMove(ev) {
     if (state.screen !== 'stream' || !state.connected || !state.input.enabled) return;
     if (state.input.pointerLocked) {
       const mx = Number(ev.movementX) || 0;
@@ -2028,6 +2249,18 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     }
   }
 
+  function onRawPointerMove(ev) {
+    if (ev.pointerType && ev.pointerType !== 'mouse') return;
+    state.input.lastRawPointerAt = nowMs();
+    state.input.rawPointerEvents++;
+    processMouseMove(ev);
+  }
+
+  function onDocumentMouseMove(ev) {
+    if (HAS_RAW_POINTER && state.input.lastRawPointerAt && nowMs() - state.input.lastRawPointerAt < 80) return;
+    processMouseMove(ev);
+  }
+
   function onCanvasWheel(ev) {
     if (state.screen !== 'stream' || !state.connected || !state.input.enabled) return;
     if (!state.input.pointerLocked && state.mouseMode !== 'desktop') return;
@@ -2036,7 +2269,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     let dy = Number(ev.deltaY) || 0;
     if (ev.deltaMode === 1) { dx *= 16; dy *= 16; }
     else if (ev.deltaMode === 2) { dx *= 120; dy *= 120; }
-    sendInput({ kind: 'wheel', dx: Math.round(clamp(dx, -1200, 1200)), dy: Math.round(clamp(dy, -1200, 1200)) });
+    const wx = Math.round(clamp(dx, -1200, 1200));
+    const wy = Math.round(clamp(dy, -1200, 1200));
+    sendInputRecord({ kind: 'wheel', dx: wx, dy: wy }, recordWheel(wx, wy));
   }
 
   function onKeyDown(ev) {
@@ -2053,7 +2288,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     ev.stopPropagation();
     if (state.input.keysDown.has(ev.code)) return;
     state.input.keysDown.add(ev.code);
-    sendInput({ kind: 'key', code: ev.code, action: 'down', key: typeof ev.key === 'string' && ev.key.length <= 24 ? ev.key : '' });
+    sendInputRecord(
+      { kind: 'key', code: ev.code, action: 'down', key: typeof ev.key === 'string' && ev.key.length <= 24 ? ev.key : '' },
+      recordKey(ev.code, true),
+    );
   }
 
   function onKeyUp(ev) {
@@ -2062,15 +2300,28 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     ev.preventDefault();
     ev.stopPropagation();
     state.input.keysDown.delete(ev.code);
-    sendInput({ kind: 'key', code: ev.code, action: 'up' });
+    sendInputRecord({ kind: 'key', code: ev.code, action: 'up' }, recordKey(ev.code, false));
   }
 
   // ------------------------------------------------------------
   // Gamepad bridge (Gamepad API → host)
   // ------------------------------------------------------------
+  function sendGamepadSnapshot(pad, t) {
+    state.padLastSent = t;
+    state.input.gamepadPackets++;
+    sendInputRecord(
+      { kind: 'gamepad', connected: true, axes: pad.axes, buttons: pad.buttons, triggers: pad.triggers, id: pad.id },
+      recordGamepad(pad),
+    );
+  }
+
+  // Changed snapshots are sent on the poll that detects them (up to 250 Hz on the 4 ms
+  // timer, 31 bytes per LUI1 gamepad record); unchanged state is refreshed at 20 Hz so
+  // the host's stale-input housekeeping never neutralises a resting controller.
   function pollGamepad(now) {
     if (state.screen !== 'stream' || !state.connected || state.reconnecting) return;
     if (typeof navigator.getGamepads !== 'function') return;
+    const t = (typeof now === 'number' && now > 0) ? now : nowMs();
     let pad = null;
     let list = [];
     try { list = navigator.getGamepads() || []; } catch (_) { return; }
@@ -2081,7 +2332,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (!pad) {
       if (state.pad.connected) {
         state.pad = { connected: false, id: '', axes: [0, 0, 0, 0], buttons: new Array(17).fill(0), triggers: [0, 0] };
-        sendInput({ kind: 'gamepad', connected: false });
+        sendInputRecord({ kind: 'gamepad', connected: false }, recordGamepadDisconnected());
         state.padLastSent = 0;
         refreshPadUi();
       }
@@ -2103,15 +2354,25 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     }
     const triggers = [buttons[6], buttons[7]];
     const prev = state.pad;
-    const changed = !prev.connected || prev.id !== (pad.id || '标准手柄')
-      || axes.some((v, i) => Math.abs(v - prev.axes[i]) > 0.015)
-      || buttons.some((v, i) => Math.abs(v - prev.buttons[i]) > 0.015);
-    state.pad = { connected: true, id: pad.id || '标准手柄', axes, buttons, triggers };
-    if (changed && (prev.connected !== true || prev.id !== state.pad.id)) refreshPadUi();
-    const interval = changed ? 16 : 34;
-    if (!state.padLastSent || now - state.padLastSent >= interval) {
-      state.padLastSent = now;
-      sendInput({ kind: 'gamepad', connected: true, axes, buttons, triggers, id: state.pad.id });
+    const nextId = pad.id || '标准手柄';
+    let changed = !prev.connected || prev.id !== nextId;
+    if (!changed) {
+      for (let i = 0; i < 4; i++) {
+        if (Math.abs(axes[i] - prev.axes[i]) > 0.015) { changed = true; break; }
+      }
+    }
+    if (!changed) {
+      for (let i = 0; i < 17; i++) {
+        if (Math.abs(buttons[i] - prev.buttons[i]) > 0.015) { changed = true; break; }
+      }
+    }
+    if (changed) {
+      const next = { connected: true, id: nextId, axes, buttons, triggers };
+      state.pad = next;
+      if (prev.connected !== true || prev.id !== nextId) refreshPadUi();
+      sendGamepadSnapshot(next, t);
+    } else if (!state.padLastSent || t - state.padLastSent >= GAMEPAD_KEEPALIVE_MS) {
+      sendGamepadSnapshot(prev, t);
     }
   }
 
@@ -2476,6 +2737,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     els.canvas.addEventListener('wheel', onCanvasWheel, { passive: false });
     els.stage.addEventListener('contextmenu', (ev) => ev.preventDefault());
     window.addEventListener('mouseup', onWindowMouseUp);
+    if (HAS_RAW_POINTER) window.addEventListener('pointerrawupdate', onRawPointerMove, { capture: true, passive: true });
     window.addEventListener('mousemove', onDocumentMouseMove);
     window.addEventListener('resize', layoutStream);
     if (els.video) {
@@ -2509,20 +2771,20 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     window.addEventListener('blur', () => {
       if (state.screen === 'stream') {
         releaseInputLocal();
-        if (state.connected) sendInput({ kind: 'release_all' });
+        if (state.connected) sendReleaseAll();
       }
     });
     document.addEventListener('visibilitychange', () => {
       if (document.hidden && state.screen === 'stream') {
         releaseInputLocal();
-        if (state.connected) sendInput({ kind: 'release_all' });
+        if (state.connected) sendReleaseAll();
       }
     });
     window.addEventListener('pagehide', () => {
-      if (state.connected) sendInput({ kind: 'release_all' });
+      if (state.connected) sendReleaseAll();
     });
 
-    // Gamepad events (actual polling happens every animation frame)
+    // Gamepad events (polling runs on both rAF and a 4 ms timer while streaming)
     window.addEventListener('gamepadconnected', (ev) => {
       const id = ev.gamepad && ev.gamepad.id ? ev.gamepad.id : '标准手柄';
       toast(`检测到手柄：${id}`, 2800);
@@ -2531,7 +2793,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     window.addEventListener('gamepaddisconnected', () => {
       state.pad = { connected: false, id: '', axes: [0, 0, 0, 0], buttons: new Array(17).fill(0), triggers: [0, 0] };
       state.padLastSent = 0;
-      sendInput({ kind: 'gamepad', connected: false });
+      sendInputRecord({ kind: 'gamepad', connected: false }, recordGamepadDisconnected());
       refreshPadUi();
       toast('手柄已断开');
     });
@@ -2580,6 +2842,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     }
 
     requestAnimationFrame(frameLoop);
+    // Fast controller polling independent of the display refresh rate: changed snapshots
+    // leave as soon as they are observed instead of waiting for the next animation frame.
+    setInterval(() => {
+      if (state.screen === 'stream' && state.connected && !state.reconnecting && !document.hidden) pollGamepad(nowMs());
+    }, GAMEPAD_POLL_MS);
     statsTimer = setInterval(tickStats, 350);
     pingTimer = setInterval(() => { if (state.connected && ws && ws.readyState === WebSocket.OPEN) sendPing(); }, 2000);
     window.__lumaMetrics = () => {
@@ -2605,6 +2872,12 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
           queueMs: Math.round((Number(state.input.queueMs) || 0) * 100) / 100,
           lastMs: Math.round((Number(state.input.lastQueueMs) || 0) * 100) / 100,
           packets: state.input.mousePackets || 0,
+          transport: state.input.transport,
+          binaryPackets: state.input.binaryPackets || 0,
+          binaryRecords: state.input.binaryRecords || 0,
+          jsonPackets: state.input.jsonPackets || 0,
+          gamepadPackets: state.input.gamepadPackets || 0,
+          rawPointerEvents: state.input.rawPointerEvents || 0,
         },
         frames: perf.totalFrames,
         audio: {
