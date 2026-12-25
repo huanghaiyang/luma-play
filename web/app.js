@@ -364,7 +364,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     latencyMs: null,
     clockOffsetMs: null,
     mediaLatencyMs: null,
-    panels: { settings: false, help: false, hub: false },
+    panels: { settings: false, help: false, hub: false, mixer: false },
+    audioWarmCtx: null,
+    mixer: { data: null, timer: 0, sending: {}, lastSig: '' },
     spectate: false,
     hub: { recording: null, recordings: [], clients: [], history: [], summary: null, targets: null, games: [], startup: null, busy: false, editingId: null, coverBust: {} },
     gamepadTune: { deadzone: 0.08, sensitivity: 1, invertY: false, rumble: true },
@@ -502,7 +504,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       'target-chip', 'target-name', 'running-chip', 'running-name', 'stat-latency', 'stat-fps',
       'stat-bitrate', 'stat-res', 'btn-fullscreen', 'btn-disconnect', 'dock-wrap', 'btn-control',
       'control-label', 'mouse-mode', 'gamepad-chip', 'gamepad-label', 'audio-ctl', 'btn-audio', 'audio-label',
-      'audio-volume', 'audio-volume-val', 'btn-settings', 'btn-help',
+      'audio-volume', 'audio-volume-val', 'btn-settings', 'btn-help', 'btn-mixer', 'panel-mixer',
+      'mixer-host-info', 'mixer-sources', 'btn-mixer-refresh', 'btn-mixer-reset',
       'panel-settings', 'panel-help', 'help-pad-status', 'help-pad-title', 'help-pad-sub', 'help-backend',
       'help-backend-label', 'help-backend-reason', 'mapping-grid', 'mapping-note', 'reconnect-overlay',
       'reconnect-sub', 'toast', 'connect-form', 'code-input', 'connect-btn', 'connect-error',
@@ -607,6 +610,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     }
     setConnectError('');
     setConnecting(true);
+    prewarmAudio();
     try {
       const info = await fetchConnectInfo(key);
       state.key = key;
@@ -928,9 +932,12 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.panels.settings = false;
     state.panels.help = false;
     state.panels.hub = false;
+    state.panels.mixer = false;
     els.panelSettings.hidden = true;
     els.panelHelp.hidden = true;
     if (els.panelHub) els.panelHub.hidden = true;
+    if (els.panelMixer) els.panelMixer.hidden = true;
+    stopMixerPolling();
     els.reconnectOverlay.hidden = true;
     clearTimeout(reconnectTimer);
 
@@ -2202,13 +2209,50 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     syncAudioUi();
   }
 
+  // Called synchronously inside a user gesture (connect tap / screen tap) so browsers with
+  // autoplay restrictions (iOS Safari, Chrome) unlock playback before audio_config arrives.
+  function unlockAudioContext(ctx) {
+    if (!ctx) return;
+    try {
+      if (typeof ctx.createBufferSource === 'function') {
+        const buf = ctx.createBuffer(1, 1, ctx.sampleRate || 48000);
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.connect(ctx.destination);
+        src.start(0);
+      }
+    } catch (_) { /* ignore */ }
+    try {
+      const p = ctx.resume();
+      if (p && typeof p.then === 'function') p.then(() => { applyAudioGain(); syncAudioUi(); }).catch(() => {});
+    } catch (_) { /* ignore */ }
+  }
+
+  function prewarmAudio() {
+    try {
+      const AudioCtor = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtor) return;
+      if (!state.audioWarmCtx || state.audioWarmCtx.state === 'closed') {
+        try { state.audioWarmCtx = new AudioCtor({ sampleRate: 48000, latencyHint: 'interactive' }); }
+        catch (_) {
+          try { state.audioWarmCtx = new AudioCtor({ latencyHint: 'interactive' }); }
+          catch (_) { state.audioWarmCtx = null; }
+        }
+      }
+      unlockAudioContext(state.audioWarmCtx);
+    } catch (_) { /* ignore */ }
+  }
+
   function resumeAudio() {
     const a = state.audio;
-    if (a.ctx && a.ctx.state === 'suspended') {
-      try {
-        const p = a.ctx.resume();
-        if (p && typeof p.then === 'function') p.then(() => { applyAudioGain(); syncAudioUi(); }).catch(() => {});
-      } catch (_) { /* ignore */ }
+    if (!a.ctx) {
+      // Audio config has not arrived yet; unlock a context now while we still have the gesture.
+      prewarmAudio();
+      return;
+    }
+    if (a.ctx.state !== 'running') {
+      // Safari may report 'interrupted' in addition to 'suspended'; both resume the same way.
+      unlockAudioContext(a.ctx);
     }
   }
 
@@ -2274,10 +2318,20 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     let gain = null;
     let player = null;
     try {
-      try {
-        ctx = new AudioCtor({ sampleRate, latencyHint: 'interactive' });
-      } catch (_) {
-        ctx = new AudioCtor({ latencyHint: 'interactive' });
+      const warm = state.audioWarmCtx;
+      if (warm && warm.state !== 'closed' && Math.abs((warm.sampleRate || 0) - sampleRate) < 1) {
+        ctx = warm;
+        state.audioWarmCtx = null;
+      } else {
+        if (warm) {
+          try { if (warm.state !== 'closed') { const p = warm.close(); if (p && p.catch) p.catch(() => {}); } } catch (_) { /* ignore */ }
+          state.audioWarmCtx = null;
+        }
+        try {
+          ctx = new AudioCtor({ sampleRate, latencyHint: 'interactive' });
+        } catch (_) {
+          ctx = new AudioCtor({ latencyHint: 'interactive' });
+        }
       }
       gain = ctx.createGain();
       gain.gain.value = audioGainValue();
@@ -4410,14 +4464,201 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     updateStatsUi();
   }
 
+  function stopMixerPolling() {
+    if (state.mixer.timer) {
+      clearInterval(state.mixer.timer);
+      state.mixer.timer = 0;
+    }
+  }
+
+  function openMixer() {
+    if (!els.mixerSources) return;
+    refreshMixer();
+    stopMixerPolling();
+    state.mixer.timer = setInterval(() => {
+      if (state.panels.mixer && !document.hidden) refreshMixer();
+    }, 1000);
+  }
+
+  async function refreshMixer() {
+    if (!state.connected) return;
+    try {
+      const data = await apiFetch('/api/audio');
+      state.mixer.data = data;
+      renderMixer(data);
+    } catch (_) { /* keep the last snapshot */ }
+  }
+
+  function makeMixerRow(src) {
+    const row = document.createElement('div');
+    row.className = 'mixer-row';
+    row.dataset.pid = String(src.pid);
+    const head = document.createElement('div');
+    head.className = 'mixer-row-head';
+    const name = document.createElement('b');
+    const meta = document.createElement('span');
+    meta.className = 'mixer-meta';
+    const stateEl = document.createElement('span');
+    stateEl.className = 'mixer-state';
+    head.append(name, meta, stateEl);
+    const ctl = document.createElement('div');
+    ctl.className = 'mixer-row-ctl';
+    const muteBtn = document.createElement('button');
+    muteBtn.type = 'button';
+    muteBtn.className = 'mixer-mute';
+    muteBtn.dataset.mixerMute = String(src.pid);
+    const range = document.createElement('input');
+    range.type = 'range';
+    range.className = 'volume-slider mixer-range';
+    range.min = '0';
+    range.max = '200';
+    range.step = '5';
+    range.dataset.mixerGain = String(src.pid);
+    const val = document.createElement('span');
+    val.className = 'volume-val mixer-gain-val';
+    const meter = document.createElement('span');
+    meter.className = 'mixer-meter';
+    const bar = document.createElement('i');
+    meter.append(bar);
+    ctl.append(muteBtn, range, val, meter);
+    row.append(head, ctl);
+    return row;
+  }
+
+  function updateMixerRow(row, src) {
+    const name = row.querySelector('.mixer-row-head b');
+    const meta = row.querySelector('.mixer-meta');
+    const stateEl = row.querySelector('.mixer-state');
+    const muteBtn = row.querySelector('.mixer-mute');
+    const range = row.querySelector('.mixer-range');
+    const val = row.querySelector('.mixer-gain-val');
+    const bar = row.querySelector('.mixer-meter i');
+    const gainPct = Math.round((Number(src.gain != null ? src.gain : 1)) * 100);
+    if (name) name.textContent = src.name || `PID ${src.pid}`;
+    if (meta) meta.textContent = `PID ${src.pid}`;
+    if (stateEl) stateEl.textContent = src.alive ? (src.packets ? '采集中' : '已连接') : '重连中';
+    if (muteBtn) {
+      muteBtn.textContent = src.muted ? '取消静音' : '静音';
+      muteBtn.classList.toggle('active', !!src.muted);
+      muteBtn.setAttribute('aria-pressed', src.muted ? 'true' : 'false');
+    }
+    if (range) {
+      range.disabled = false;
+      range.setAttribute('aria-label', `${src.name || '进程'} 分轨音量`);
+      if (document.activeElement !== range) range.value = String(clampInt(gainPct, 0, 200));
+    }
+    if (val) val.textContent = `${document.activeElement === range ? clampInt(range.value, 0, 200) : gainPct}%`;
+    if (bar) bar.style.width = `${Math.min(100, Math.max(0, Math.round((Number(src.peak) || 0) * 100)))}%`;
+  }
+
+  function renderMixer(data) {
+    if (!els.mixerSources || !els.mixerHostInfo) return;
+    const d = data || {};
+    const ep = d.host_endpoint || {};
+    els.mixerHostInfo.textContent = '';
+    const line1 = document.createElement('div');
+    line1.className = 'mixer-info-line';
+    if (!d.available) line1.textContent = '主机暂未提供音频流（未检测到音频输出设备）。';
+    else if (d.mode === 'process') line1.textContent = `模式：进程级音频分轨 · ${d.sample_rate || 48000} Hz 立体声（先采集再静音，Windows 静音也能听）`;
+    else line1.textContent = `模式：默认输出设备回环 · ${d.sample_rate || 48000} Hz（旧版 Windows 回退，可能受主机静音影响）`;
+    const line2 = document.createElement('div');
+    line2.className = 'mixer-info-line ' + ((ep.muted || Number(ep.volume) === 0) ? 'warn' : 'ok');
+    if (ep.muted || Number(ep.volume) === 0) line2.textContent = 'Windows 默认输出当前已静音 / 音量为 0：不影响进程分轨，浏览器仍可独立收听。';
+    else line2.textContent = `Windows 默认输出音量 ${Math.round((Number(ep.volume != null ? ep.volume : 1)) * 100)}%：与浏览器音量互不影响。`;
+    els.mixerHostInfo.append(line1, line2);
+
+    const sources = Array.isArray(d.sources) ? d.sources : [];
+    const sig = sources.map((s) => `${s.pid}:${s.name}`).join('|');
+    const editing = els.mixerSources.contains(document.activeElement);
+    if (sig !== state.mixer.lastSig && !editing) {
+      els.mixerSources.textContent = '';
+      for (const src of sources) els.mixerSources.append(makeMixerRow(src));
+      state.mixer.lastSig = sig;
+    }
+    const rows = new Map();
+    for (const row of els.mixerSources.querySelectorAll('.mixer-row')) rows.set(Number(row.dataset.pid), row);
+    for (const src of sources) {
+      let row = rows.get(Number(src.pid));
+      if (!row) {
+        row = makeMixerRow(src);
+        els.mixerSources.append(row);
+      }
+      updateMixerRow(row, src);
+    }
+    for (const [pid, row] of rows) {
+      if (!sources.some((s) => Number(s.pid) === pid)) row.remove();
+    }
+    let empty = els.mixerSources.querySelector('.mixer-empty');
+    if (!sources.length && !editing) {
+      if (!empty) {
+        empty = document.createElement('p');
+        empty.className = 'mixer-empty';
+        empty.textContent = '暂无正在输出音频的程序。启动游戏、播放音乐或视频后，这里会自动出现对应的分轨。';
+        els.mixerSources.append(empty);
+      }
+    } else if (empty) {
+      empty.remove();
+    }
+  }
+
+  async function sendMixerControl(body) {
+    try {
+      const data = await apiPost('/api/audio', body);
+      state.mixer.data = data;
+      renderMixer(data);
+    } catch (e) {
+      toast((e && e.message) || '调整声道失败', 2000);
+      refreshMixer();
+    }
+  }
+
+  function bindMixerEvents() {
+    if (els.btnMixer) els.btnMixer.addEventListener('click', () => togglePanel('mixer'));
+    if (els.btnMixerRefresh) els.btnMixerRefresh.addEventListener('click', () => { refreshMixer(); });
+    if (els.btnMixerReset) els.btnMixerReset.addEventListener('click', () => { sendMixerControl({ reset: true }); });
+    if (!els.mixerSources) return;
+    els.mixerSources.addEventListener('input', (ev) => {
+      const inp = ev.target && ev.target.closest ? ev.target.closest('input[data-mixer-gain]') : null;
+      if (!inp) return;
+      const pid = Number(inp.dataset.mixerGain);
+      const gain = clampInt(inp.value, 0, 200) / 100;
+      const val = inp.parentElement ? inp.parentElement.querySelector('.mixer-gain-val') : null;
+      if (val) val.textContent = `${Math.round(gain * 100)}%`;
+      clearTimeout(state.mixer.sending[pid]);
+      state.mixer.sending[pid] = setTimeout(() => {
+        delete state.mixer.sending[pid];
+        sendMixerControl({ pid, gain });
+      }, 160);
+    });
+    els.mixerSources.addEventListener('change', (ev) => {
+      const inp = ev.target && ev.target.closest ? ev.target.closest('input[data-mixer-gain]') : null;
+      if (!inp) return;
+      const pid = Number(inp.dataset.mixerGain);
+      if (state.mixer.sending[pid]) {
+        clearTimeout(state.mixer.sending[pid]);
+        delete state.mixer.sending[pid];
+      }
+      sendMixerControl({ pid, gain: clampInt(inp.value, 0, 200) / 100 });
+    });
+    els.mixerSources.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('[data-mixer-mute]') : null;
+      if (!btn) return;
+      const pid = Number(btn.dataset.mixerMute);
+      const src = ((state.mixer.data && state.mixer.data.sources) || []).find((s) => Number(s.pid) === pid);
+      if (!src) return;
+      sendMixerControl({ pid, muted: !src.muted });
+    });
+  }
+
   function panelsOpen() {
-    return !!(state.panels.settings || state.panels.help || state.panels.hub);
+    return !!(state.panels.settings || state.panels.help || state.panels.hub || state.panels.mixer);
   }
 
   function syncPanelButtons() {
     if (els.btnSettings) els.btnSettings.classList.toggle('active', state.panels.settings);
     if (els.btnHelp) els.btnHelp.classList.toggle('active', state.panels.help);
     if (els.btnHub) els.btnHub.classList.toggle('active', state.panels.hub);
+    if (els.btnMixer) els.btnMixer.classList.toggle('active', state.panels.mixer);
     // Touch controls must not stay tappable under / beside an open bottom sheet.
     document.body.classList.toggle('panel-open', panelsOpen());
   }
@@ -4432,7 +4673,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       els.panelSettings.hidden = name !== 'settings';
       els.panelHelp.hidden = name !== 'help';
       if (els.panelHub) els.panelHub.hidden = name !== 'hub';
+      if (els.panelMixer) els.panelMixer.hidden = name !== 'mixer';
       if (name === 'hub') openHub();
+      if (name === 'mixer') openMixer();
     }
     syncPanelButtons();
     if (!next) {
@@ -4447,9 +4690,12 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.panels.settings = false;
     state.panels.help = false;
     state.panels.hub = false;
+    state.panels.mixer = false;
+    stopMixerPolling();
     if (els.panelSettings) els.panelSettings.hidden = true;
     if (els.panelHelp) els.panelHelp.hidden = true;
     if (els.panelHub) els.panelHub.hidden = true;
+    if (els.panelMixer) els.panelMixer.hidden = true;
     if (els.btnSettings) syncPanelButtons();
     if (had && !keepFocusControl && !state.touchUi && state.screen === 'stream' && state.input.enabled && state.mouseMode === 'desktop' && !state.reconnecting) {
       try { els.canvas.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
@@ -4760,6 +5006,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     els.btnSettings.addEventListener('click', () => togglePanel('settings'));
     els.btnHelp.addEventListener('click', () => togglePanel('help'));
     if (els.btnHub) els.btnHub.addEventListener('click', () => togglePanel('hub'));
+    bindMixerEvents();
     els.closePanelButtons.forEach((b) => b.addEventListener('click', () => closePanels()));
     bindHubEvents();
 
@@ -4821,14 +5068,14 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     document.addEventListener('mousedown', (ev) => {
       if (!panelsOpen()) return;
       const t = ev.target;
-      if (t && t.closest && t.closest('#panel-settings, #panel-help, #panel-hub, #btn-settings, #btn-help, #btn-hub')) return;
+      if (t && t.closest && t.closest('#panel-settings, #panel-help, #panel-hub, #panel-mixer, #btn-settings, #btn-help, #btn-hub, #btn-mixer')) return;
       closePanels();
     }, true);
     // Mobile menu sheet: any press outside the sheet or its toggle closes it
     document.addEventListener('pointerdown', (ev) => {
       if (!state.mobileDockOpen) return;
       const t = ev.target;
-      if (t && t.closest && t.closest('#dock-wrap, #btn-mobile-menu, #panel-settings, #panel-help, #panel-hub')) return;
+      if (t && t.closest && t.closest('#dock-wrap, #btn-mobile-menu, #panel-settings, #panel-help, #panel-hub, #panel-mixer')) return;
       closeMobileDock();
     }, true);
 
@@ -4875,6 +5122,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     // Browsers require a user gesture before an AudioContext may start; resume on any
     // pointer press (capture phase so it fires even when overlays are clicked).
     window.addEventListener('pointerdown', () => { if (state.screen === 'stream') resumeAudio(); }, { capture: true, passive: true });
+    window.addEventListener('keydown', () => { if (state.screen === 'stream') resumeAudio(); }, { capture: true, passive: true });
 
     // Keyboard
     window.addEventListener('keydown', onKeyDown, true);

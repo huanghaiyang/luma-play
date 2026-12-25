@@ -1125,3 +1125,35 @@ body.is-touch .hub-edit-grid input, body.is-touch .hub-edit-grid select { font-s
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; }
 }
+/* process audio stems mixer */
+#panel-mixer { width: 420px; }
+.mixer-info {
+  margin: 10px 0 12px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.035); display: grid; gap: 5px; font-size: 11.5px; line-height: 1.55; color: #b9c2e2;
+}
+.mixer-info-line.warn { color: #ffd28a; }
+.mixer-info-line.ok { color: #93e9d0; }
+.mixer-sources { display: grid; gap: 8px; margin-bottom: 12px; }
+.mixer-row {
+  padding: 10px 12px; border-radius: 13px; border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.035); display: grid; gap: 8px;
+}
+.mixer-row-head { display: flex; align-items: baseline; gap: 8px; }
+.mixer-row-head b { font-size: 12.5px; color: #eef1ff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.mixer-meta { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+.mixer-state { font-size: 10.5px; color: #8de6c8; }
+.mixer-row-ctl { display: flex; align-items: center; gap: 8px; }
+.mixer-mute {
+  flex: none; height: 28px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--line-strong);
+  background: rgba(255, 255, 255, 0.05); color: #dfe5ff; font-size: 11.5px; cursor: pointer;
+}
+.mixer-mute.active { border-color: rgba(255, 107, 129, 0.6); background: rgba(255, 107, 129, 0.18); color: #ffc4cd; }
+.mixer-range { flex: 1; min-width: 0; accent-color: #7c5cff; }
+.mixer-meter { flex: none; width: 42px; height: 6px; border-radius: 99px; background: rgba(255, 255, 255, 0.1); overflow: hidden; }
+.mixer-meter i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, #2ee6d6, #7c5cff); transition: width 0.12s linear; }
+.mixer-actions { display: flex; gap: 8px; justify-content: flex-end; }
+.mixer-empty {
+  margin: 4px 0; padding: 12px; border-radius: 12px; border: 1px dashed var(--line-strong);
+  color: var(--muted); font-size: 11.5px; line-height: 1.6; text-align: center;
+}
+@media (max-width: 720px) { #panel-mixer { left: 8px; right: 8px; width: auto; } }

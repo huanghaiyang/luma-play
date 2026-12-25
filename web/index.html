@@ -275,6 +275,9 @@
           <button id="btn-hub" class="dock-btn" type="button" title="游戏库、采集目标、主机托管、录制回放与安全">
             <svg><use href="#i-monitor"/></svg><span>主机</span>
           </button>
+          <button id="btn-mixer" class="dock-btn" type="button" title="进程音频分轨：单独调节每个程序的音量或静音">
+            <svg><use href="#i-sliders"/></svg><span>声道</span>
+          </button>
           <button id="btn-settings" class="dock-btn" type="button" title="画质与鼠标灵敏度">
             <svg><use href="#i-sliders"/></svg><span>画质</span>
           </button>
@@ -387,6 +390,24 @@
         <div class="field-head"><label for="set-sens">鼠标灵敏度</label><span id="val-sens">1.00×</span></div>
         <input id="set-sens" type="range" min="0.3" max="3" step="0.05" value="1">
         <p class="field-hint">影响「鼠标锁定」相对移动与「触控板」滑动速度，不影响桌面鼠标。</p>
+      </div>
+    </aside>
+
+    <!-- 进程音频分轨面板 -->
+    <aside id="panel-mixer" class="side-panel glass-strong" hidden aria-label="进程音频分轨">
+      <div class="side-panel-head">
+        <div>
+          <span class="eyebrow-sm">AUDIO STEMS</span>
+          <h3>进程音频分轨</h3>
+        </div>
+        <button class="icon-btn sm" type="button" data-close-panel aria-label="关闭音频分轨"><svg><use href="#i-x"/></svg></button>
+      </div>
+      <p class="field-hint">主机按进程独立采集并混合音频（Windows 主机静音或音量为 0 时浏览器仍可发声）；这里的推子只改变发往浏览器的分轨音量，不修改 Windows 音量。</p>
+      <div id="mixer-host-info" class="mixer-info"></div>
+      <div id="mixer-sources" class="mixer-sources"></div>
+      <div class="mixer-actions">
+        <button id="btn-mixer-refresh" class="hub-btn" type="button">刷新声道</button>
+        <button id="btn-mixer-reset" class="hub-btn" type="button">重置全部声道</button>
       </div>
     </aside>
 

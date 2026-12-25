@@ -529,6 +529,60 @@ async function main() {
     check('hub "恢复默认封面" clears custom cover', !!cleared);
   }
 
+  // Process audio mixer panel: opens from dock, lists host stems, gain slider + reset talk to /api/audio.
+  await clickSelector('#btn-mixer');
+  const mixer = await waitFor(async () => {
+    const v = await evaluate(`(() => {
+      const p = document.querySelector('#panel-mixer');
+      const r = p ? p.getBoundingClientRect() : null;
+      return {
+        hidden: p ? p.hidden : true,
+        rect: r ? [r.x, r.y, r.width, r.height] : null,
+        host: document.querySelector('#mixer-host-info')?.innerText || '',
+        rows: [...document.querySelectorAll('#mixer-sources .mixer-row')].map((row) => ({
+          pid: Number(row.dataset.pid),
+          name: row.querySelector('.mixer-row-head b')?.textContent || '',
+          hasMute: !!row.querySelector('[data-mixer-mute]'),
+          hasRange: !!row.querySelector('input[data-mixer-gain]'),
+          gain: row.querySelector('input[data-mixer-gain]')?.value || '',
+        })),
+        empty: !!document.querySelector('#mixer-sources .mixer-empty'),
+      };
+    })()`);
+    return !v.hidden && /进程级音频分轨|默认输出设备回环/.test(v.host) && (v.rows.length > 0 || v.empty) ? v : null;
+  }, 6000, 'mixer panel populated').catch(() => null);
+  check('mixer panel opens with host audio mode + stem rows/empty hint', !!mixer && mixer.rect[2] > 300 && /48|44|96/.test(mixer.host), JSON.stringify(mixer));
+  const firstRow = mixer?.rows?.[0];
+  if (firstRow) {
+    const rowShapeOk = typeof firstRow.pid === 'number' && firstRow.name.length > 0 && firstRow.hasMute && firstRow.hasRange && /^\d+$/.test(firstRow.gain);
+    check('mixer row exposes process name + gain slider + mute button', rowShapeOk, JSON.stringify(firstRow));
+    await evaluate(`(() => {
+      const row = document.querySelector('#mixer-sources .mixer-row');
+      const inp = row?.querySelector('input[data-mixer-gain]');
+      if (!inp) return false;
+      inp.value = '50';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    const gainApplied = await waitFor(async () => {
+      const j = await (await fetch(`${apiBase}/api/audio?key=${encodeURIComponent(pairingKey)}`)).json().catch(() => null);
+      const row = (j?.sources || []).find((s) => s.pid === firstRow.pid);
+      return row && Math.abs(row.gain - 0.5) < 1e-3 ? row : null;
+    }, 4000, 'mixer gain sent to host').catch(() => null);
+    check('mixer gain slider updates host stem gain (50%)', !!gainApplied && Math.abs(gainApplied.gain - 0.5) < 1e-3, JSON.stringify(gainApplied || null));
+    await clickSelector('#btn-mixer-reset');
+    const resetOk = await waitFor(async () => {
+      const j = await (await fetch(`${apiBase}/api/audio?key=${encodeURIComponent(pairingKey)}`)).json().catch(() => null);
+      const rows = j?.sources || [];
+      return rows.every((s) => Math.abs(s.gain - 1) < 1e-3 && s.muted === false) ? rows : null;
+    }, 4000, 'mixer reset applied').catch(() => null);
+    check('mixer reset button restores host stem gain/mute', Array.isArray(resetOk), `sources=${resetOk?.length ?? 'null'}`);
+  }
+  await clickSelector('#btn-mixer');
+  const mixerClosed = await waitFor(async () => await evaluate(`document.querySelector('#panel-mixer')?.hidden === true`), 2000, 'mixer panel closes').catch(() => false);
+  check('mixer panel toggles closed from dock', !!mixerClosed);
+
   // Touch tuning sliders persist to localStorage + CSS variables (desktop preview still exposes them).
   const tt = await evaluate(`(() => {
     const s = document.querySelector('#hub-touch-scale');

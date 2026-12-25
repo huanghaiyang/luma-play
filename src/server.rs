@@ -49,6 +49,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/apple-touch-icon.png", get(apple_icon))
         .route("/api/connect", get(api_connect))
         .route("/api/status", get(api_status))
+        .route("/api/audio", get(api_audio).post(api_audio_control))
         .route("/api/games", get(api_games).post(api_add_game))
         .route("/api/games/{id}", patch(api_update_game).delete(api_delete_game))
         .route("/api/games/{id}/launch", post(api_launch_game))
@@ -213,6 +214,34 @@ async fn api_status(
         );
     }
     Json(v).into_response()
+}
+
+async fn api_audio(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    Json(state.audio.api_json()).into_response()
+}
+
+async fn api_audio_control(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    match state.audio.handle_control(&body) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad_request(e),
+    }
 }
 
 async fn api_games(

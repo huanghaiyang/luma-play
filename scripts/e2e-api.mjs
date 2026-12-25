@@ -950,6 +950,34 @@ async function main() {
   try { streamClient?.close(); } catch {}
   await sleep(150);
 
+  // ---- process-level audio stems: status, validation, gain/mute/reset ----
+  {
+    const unauth = await api('GET', '/api/audio', { auth: false });
+    check('GET /api/audio requires pairing key', unauth.status === 401, `status=${unauth.status}`);
+    const a = await api('GET', '/api/audio');
+    const j = a.json || {};
+    const ep = j.host_endpoint || {};
+    const validMode = ['starting', 'process', 'endpoint'].includes(j.mode);
+    check('GET /api/audio reports stem mixer state', a.status === 200 && j.ok === true && validMode && j.format === 's16le' && j.channels === 2 && (j.sample_rate === 48000 || j.sample_rate === 0) && typeof j.process_loopback === 'boolean' && typeof ep.muted === 'boolean' && typeof ep.volume === 'number' && Array.isArray(j.sources), JSON.stringify({ mode: j.mode, process: j.process_loopback, sr: j.sample_rate, ch: j.channels, host: ep, sources: (j.sources || []).length }));
+    const empty = await api('POST', '/api/audio', { body: {} });
+    check('POST /api/audio rejects body without target/gain', empty.status === 400 && empty.json?.ok === false && typeof empty.json?.error === 'string', JSON.stringify(empty.json));
+    const unknown = await api('POST', '/api/audio', { body: { pid: 999999, gain: 0.5 } });
+    check('POST /api/audio rejects unknown pid', unknown.status === 400 && unknown.json?.ok === false, JSON.stringify(unknown.json));
+    const reset = await api('POST', '/api/audio', { body: { reset: true } });
+    check('POST /api/audio reset returns ok state', reset.status === 200 && reset.json?.ok === true && Array.isArray(reset.json?.sources), JSON.stringify({ status: reset.status, sources: (reset.json?.sources || []).length }));
+    const first = (j.sources || [])[0];
+    if (first) {
+      const shapeOk = typeof first.pid === 'number' && typeof first.name === 'string' && typeof first.gain === 'number' && typeof first.muted === 'boolean' && typeof first.alive === 'boolean' && typeof first.peak === 'number';
+      check('audio source entry carries pid/name/gain/muted/alive/peak', shapeOk, JSON.stringify(first));
+      const ctrl = await api('POST', '/api/audio', { body: { pid: first.pid, gain: 0.5, muted: true } });
+      const row = (ctrl.json?.sources || []).find((s) => s.pid === first.pid);
+      check('POST /api/audio sets per-process gain + mute', ctrl.status === 200 && !!row && Math.abs(row.gain - 0.5) < 1e-3 && row.muted === true, JSON.stringify(row || null));
+      const back = await api('POST', '/api/audio', { body: { reset: true } });
+      const row2 = (back.json?.sources || []).find((s) => s.pid === first.pid);
+      check('POST /api/audio reset restores gain 1.0 + unmuted', back.status === 200 && (!row2 || (Math.abs(row2.gain - 1) < 1e-3 && row2.muted === false)), JSON.stringify(row2 || null));
+    }
+  }
+
   // ---- pairing code rotation (last: changes the host's code) ----
   {
     const oldKey = key;
