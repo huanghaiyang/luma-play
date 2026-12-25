@@ -561,6 +561,27 @@ async function main() {
   await clickSelector('#panel-help [data-close-panel]');
   await sleep(180);
 
+  // Host hub as a mobile bottom sheet with scrollable sections.
+  await clickSelector('#btn-mobile-menu');
+  await sleep(200);
+  await clickSelector('#btn-hub');
+  await sleep(350);
+  let hubMobile = null;
+  for (let i = 0; i < 20; i++) {
+    hubMobile = await evaluate(`(() => {
+      const p = document.querySelector('#panel-hub'); const b = p.getBoundingClientRect(); const cs = getComputedStyle(p);
+      const sc = p.querySelector('.hub-scroll');
+      return { hidden: p.hidden, display: cs.display, opacity: cs.opacity, visibility: cs.visibility, zIndex: cs.zIndex, rect: [b.x, b.y, b.width, b.height], inner: [innerWidth, innerHeight], targets: p.querySelectorAll('#hub-targets .hub-target').length, host: document.querySelector('#hub-host-state')?.textContent || '', dockOpen: document.body.classList.contains('mobile-dock-open'), scrollable: !!sc && sc.scrollHeight > sc.clientHeight, overflowX: p.scrollWidth - p.clientWidth, controlsDisplay: getComputedStyle(document.querySelector('#mobile-controls')).display, topEl: (() => { const t = document.elementFromPoint(b.left + b.width / 2, b.top + 30); return t ? (t.id || t.className || t.tagName) : null; })() };
+    })()`);
+    if (hubMobile.targets > 0 && /开机自启/.test(hubMobile.host)) break;
+    await sleep(150);
+  }
+  console.log('mobile hub:', JSON.stringify(hubMobile));
+  check('host hub opens as scrollable in-viewport bottom sheet', !hubMobile.hidden && hubMobile.display !== 'none' && hubMobile.targets > 0 && /开机自启/.test(hubMobile.host) && !hubMobile.dockOpen && hubMobile.controlsDisplay === 'none' && hubMobile.overflowX <= 1 && hubMobile.rect[0] >= 7 && hubMobile.rect[0] + hubMobile.rect[2] <= hubMobile.inner[0] - 7 && hubMobile.rect[1] >= 0 && hubMobile.rect[1] + hubMobile.rect[3] <= hubMobile.inner[1] + 1, JSON.stringify(hubMobile));
+  if (args['hub-shot']) { await evaluate(`(() => { try { document.getAnimations().forEach(a => a.finish()); } catch (_) {} })()`); await sleep(150); await captureShot(args['hub-shot']); }
+  await clickSelector('#panel-hub [data-close-panel]');
+  await sleep(180);
+
   // ------------------------------------------------------------------
   // 7. Portrait layout containment (virtual gamepad)
   // ------------------------------------------------------------------

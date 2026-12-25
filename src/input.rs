@@ -22,7 +22,7 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
     MOUSEEVENTF_XUP, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
@@ -44,6 +44,7 @@ mod tags {
     pub const GAMEPAD: u8 = 0x06;
     pub const FOCUS: u8 = 0x07;
     pub const RELEASE_ALL: u8 = 0x08;
+    pub const TEXT: u8 = 0x09;
 }
 
 /// Handles focus retries at most once per 250 ms for the same window. `ensure_foreground`
@@ -98,6 +99,14 @@ pub enum InputEvent {
         buttons: [f32; 17],
         triggers: [f32; 2],
     },
+    /// Unicode text to type into the focused window (IME-free chat / console input).
+    Text(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RumbleState {
+    pub left: f32,
+    pub right: f32,
 }
 
 struct InputState {
@@ -281,6 +290,18 @@ pub fn decode_binary_packet(bytes: &[u8]) -> Result<Vec<InputEvent>, &'static st
             }
             tags::FOCUS => events.push(InputEvent::Focus),
             tags::RELEASE_ALL => events.push(InputEvent::ReleaseAll),
+            tags::TEXT => {
+                let head = take(&mut i, 2)?;
+                let text_len = u16::from_le_bytes([head[0], head[1]]) as usize;
+                if text_len > 4096 {
+                    return Err("text record too long");
+                }
+                let text_bytes = take(&mut i, text_len)?;
+                let text = std::str::from_utf8(text_bytes).map_err(|_| "invalid utf-8 text")?;
+                if !text.is_empty() {
+                    events.push(InputEvent::Text(text.to_string()));
+                }
+            }
             _ => return Err("unknown input record tag"),
         }
     }
@@ -394,6 +415,7 @@ pub fn parse_json_input(value: &Value) -> Option<InputEvent> {
 pub struct InputController {
     state: Mutex<InputState>,
     gamepad: Mutex<GamepadRuntime>,
+    rumble_tx: tokio::sync::broadcast::Sender<RumbleState>,
     dry_run: bool,
     started: Instant,
     last_focus_ms: AtomicU64,
@@ -414,9 +436,11 @@ impl InputController {
     }
 
     fn with_dry_run(mode: GamepadMode, dry_run: bool) -> Self {
+        let (rumble_tx, _) = tokio::sync::broadcast::channel::<RumbleState>(32);
         Self {
             state: Mutex::new(InputState::new()),
             gamepad: Mutex::new(build_gamepad_runtime(mode)),
+            rumble_tx,
             dry_run,
             started: Instant::now(),
             last_focus_ms: AtomicU64::new(0),
@@ -429,6 +453,10 @@ impl InputController {
             input_events: AtomicU64::new(0),
             sendinput_batches: AtomicU64::new(0),
         }
+    }
+
+    pub fn subscribe_rumble(&self) -> tokio::sync::broadcast::Receiver<RumbleState> {
+        self.rumble_tx.subscribe()
     }
 
     pub fn backend(&self) -> GamepadBackend {
@@ -487,6 +515,54 @@ impl InputController {
                 },
             },
         });
+    }
+
+    fn push_unicode(&self, out: &mut Vec<INPUT>, unit: u16, up: bool) {
+        self.keys_injected.fetch_add(1, Ordering::Relaxed);
+        let mut flags = KEYEVENTF_UNICODE.0;
+        if up {
+            flags |= KEYEVENTF_KEYUP.0;
+        }
+        out.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYBD_EVENT_FLAGS(flags),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    }
+
+    /// Type arbitrary Unicode text into the focused window using `KEYEVENTF_UNICODE`.
+    /// Newlines / tabs are sent as real Enter / Tab scan codes so games and consoles
+    /// treat them as key presses rather than literal control characters.
+    pub fn inject_text(&self, text: &str) {
+        let mut out: Vec<INPUT> = Vec::new();
+        for ch in text.chars().take(2000) {
+            match ch {
+                '\r' => {}
+                '\n' => {
+                    self.push_key_scan(&mut out, 0x1C, false, false);
+                    self.push_key_scan(&mut out, 0x1C, false, true);
+                }
+                '\t' => {
+                    self.push_key_scan(&mut out, 0x0F, false, false);
+                    self.push_key_scan(&mut out, 0x0F, false, true);
+                }
+                _ => {
+                    let mut buf = [0u16; 2];
+                    for unit in ch.encode_utf16(&mut buf) {
+                        self.push_unicode(&mut out, *unit, false);
+                        self.push_unicode(&mut out, *unit, true);
+                    }
+                }
+            }
+        }
+        self.flush_inputs(&mut out);
     }
 
     fn send_key_code(&self, out: &mut Vec<INPUT>, code: &str, down: bool) {
@@ -621,6 +697,17 @@ impl InputController {
         self.handle_events(&events, geometry);
     }
 
+    /// Handle one Unicode text payload (clipboard paste / hub text box / `kind:"text"`).
+    /// Counts as one input packet + event so telemetry matches other input paths.
+    pub fn handle_text(&self, text: &str, geometry: &TargetGeometry) {
+        if text.is_empty() {
+            return;
+        }
+        self.input_packets.fetch_add(1, Ordering::Relaxed);
+        self.input_events.fetch_add(1, Ordering::Relaxed);
+        self.handle_events(&[InputEvent::Text(text.to_string())], geometry);
+    }
+
     /// Apply a decoded batch in order, coalescing all keyboard / mouse work into one
     /// `SendInput` submission at the end of the batch.
     pub fn handle_events(&self, events: &[InputEvent], geometry: &TargetGeometry) {
@@ -630,7 +717,7 @@ impl InputController {
         let needs_focus = events.iter().any(|e| {
             matches!(
                 e,
-                InputEvent::Key { down: true, .. } | InputEvent::MouseButton { down: true, .. } | InputEvent::Focus
+                InputEvent::Text(_) | InputEvent::Key { down: true, .. } | InputEvent::MouseButton { down: true, .. } | InputEvent::Focus
             )
         });
         if needs_focus {
@@ -689,6 +776,10 @@ impl InputController {
                     self.flush_inputs(&mut pending);
                     self.apply_gamepad(*connected, axes, buttons, triggers, geometry);
                 }
+                InputEvent::Text(text) => {
+                    self.flush_inputs(&mut pending);
+                    self.inject_text(text);
+                }
                 InputEvent::Focus => {}
             }
         }
@@ -728,17 +819,31 @@ impl InputController {
                 }
                 let report = build_x360_report(axes, buttons, triggers);
                 if !gp.vigem_attached {
+                    let mut attached_now = false;
                     if let Some(target) = gp.vigem.as_mut() {
                         match target.plugin() {
                             Ok(()) => {
                                 let _ = target.wait_ready();
-                                gp.vigem_attached = true;
+                                attached_now = true;
+                                // Forward rumble packets from the virtual controller to browsers.
+                                if let Ok(notif) = target.request_notification() {
+                                    let tx = self.rumble_tx.clone();
+                                    notif.spawn_thread(move |_, n: vigem_client::XNotification| {
+                                        let _ = tx.send(RumbleState {
+                                            left: n.large_motor as f32 / 255.0,
+                                            right: n.small_motor as f32 / 255.0,
+                                        });
+                                    });
+                                }
                             }
                             Err(e) => {
                                 gp.last_error = Some(format!("插入虚拟手柄失败：{:?}", e));
                                 return;
                             }
                         }
+                    }
+                    if attached_now {
+                        gp.vigem_attached = true;
                     }
                 }
                 if let Some(target) = gp.vigem.as_mut() {

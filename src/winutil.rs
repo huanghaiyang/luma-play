@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::core::{Owned, PCWSTR};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DeleteDC, DeleteObject, DIB_RGB_COLORS,
@@ -15,17 +15,25 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentThreadId, GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Shell::{
-    ShellExecuteW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    ShellExecuteExW, ShellExecuteW, SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHELLEXECUTEINFOW,
+    SEE_MASK_NOCLOSEPROCESS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, DestroyIcon, GetForegroundWindow, GetIconInfo, GetSystemMetrics, GetWindowRect,
-    GetWindowThreadProcessId, ICONINFO, IsIconic, IsWindow, SetForegroundWindow, ShowWindow,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE, SW_SHOWNORMAL,
+    GetWindowThreadProcessId, HWND_BROADCAST, ICONINFO, IsIconic, IsWindow, SendNotifyMessageW, SetForegroundWindow,
+    ShowWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    SW_SHOWNORMAL, WM_SYSCOMMAND,
 };
 use windows_capture::monitor::Monitor;
 use windows_capture::window::Window;
@@ -356,8 +364,9 @@ pub struct LaunchedProcess {
     pub exe_name: String,
 }
 
-/// Start a game executable, script or shortcut.
-pub fn launch_process(path: &str, args: &str, working_dir: &str) -> Result<LaunchedProcess, String> {
+/// Start a game executable, script or shortcut. With `run_as_admin` the launch goes
+/// through the shell `runas` verb so UAC / elevated games receive a proper token.
+pub fn launch_process(path: &str, args: &str, working_dir: &str, run_as_admin: bool) -> Result<LaunchedProcess, String> {
     let p = Path::new(path);
     if !p.exists() {
         return Err(format!("文件不存在：{}", path));
@@ -379,6 +388,36 @@ pub fn launch_process(path: &str, args: &str, working_dir: &str) -> Result<Launc
     } else {
         PathBuf::from(working_dir.trim())
     };
+
+    if run_as_admin {
+        let verb_w = wide("runas");
+        let file_w = wide(path);
+        let params_w = wide(args.trim());
+        let dir_w = wide(dir.to_string_lossy().as_ref());
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS,
+            lpVerb: pcwstr(&verb_w),
+            lpFile: pcwstr(&file_w),
+            lpParameters: if args.trim().is_empty() { PCWSTR::null() } else { pcwstr(&params_w) },
+            lpDirectory: pcwstr(&dir_w),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe {
+            ShellExecuteExW(&mut info).map_err(|e| format!("请求管理员权限启动失败：{e}"))?;
+        }
+        let pid = if !info.hProcess.is_invalid() {
+            let id = unsafe { GetProcessId(info.hProcess) };
+            unsafe {
+                let _ = CloseHandle(info.hProcess);
+            }
+            if id != 0 { Some(id) } else { None }
+        } else {
+            None
+        };
+        return Ok(LaunchedProcess { pid, exe_name });
+    }
 
     let direct = matches!(ext.as_str(), "exe" | "bat" | "cmd" | "com");
     if direct {
@@ -678,6 +717,152 @@ pub fn lan_ips() -> Vec<String> {
         ips.push("127.0.0.1".to_string());
     }
     ips
+}
+
+// ----------------------------------------------------------------------
+// Host power / clipboard / startup helpers
+// ----------------------------------------------------------------------
+
+static KEEP_AWAKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static KEEP_AWAKE_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+/// Keep the Windows host awake (no sleep, no display timeout) while a browser client is
+/// connected. Implemented on a dedicated thread because `SetThreadExecutionState` is
+/// per-thread; a 8 s refresh also covers callers that toggle the flag repeatedly.
+pub fn set_stream_keep_awake(active: bool) {
+    use std::sync::atomic::Ordering;
+    KEEP_AWAKE.store(active, Ordering::Relaxed);
+    KEEP_AWAKE_STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("luma-keep-awake".to_string())
+            .spawn(|| loop {
+                let active = KEEP_AWAKE.load(Ordering::Relaxed);
+                let flags = if active {
+                    ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                } else {
+                    ES_CONTINUOUS
+                };
+                unsafe {
+                    let _ = SetThreadExecutionState(flags);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(8));
+            });
+    });
+}
+
+pub fn stream_keep_awake_active() -> bool {
+    KEEP_AWAKE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Turn the local monitor off (browser "关闭主机屏幕"). Any injected input wakes it again.
+pub fn turn_off_monitor() {
+    unsafe {
+        let _ = SendNotifyMessageW(HWND_BROADCAST, WM_SYSCOMMAND, WPARAM(0xF170), LPARAM(2));
+    }
+}
+
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+pub fn startup_enabled() -> bool {
+    Command::new("reg")
+        .args(["query", RUN_KEY, "/v", "LumaPlay"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn set_startup_enabled(enabled: bool) -> Result<bool, String> {
+    let output = if enabled {
+        let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+        let mut cmd = Command::new("reg");
+        cmd.args(["add", RUN_KEY, "/v", "LumaPlay", "/t", "REG_SZ"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .raw_arg(format!("/d \"{}\" /f", exe.display()));
+        cmd.output().map_err(|e| format!("写入开机自启失败：{e}"))?
+    } else {
+        Command::new("reg")
+            .args(["delete", RUN_KEY, "/v", "LumaPlay", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("关闭开机自启失败：{e}"))?
+    };
+    if !output.status.success() {
+        let msg = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("系统命令返回错误：{}", msg.trim()));
+    }
+    Ok(startup_enabled())
+}
+
+/// Read Unicode text from the Windows clipboard (retries briefly if another app holds it).
+pub fn read_clipboard_text() -> Result<String, String> {
+    unsafe {
+        let mut opened = false;
+        for _ in 0..8 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if !opened {
+            return Err("无法打开 Windows 剪贴板（可能被其他程序占用）".to_string());
+        }
+        let result = (|| -> Result<String, String> {
+            let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).map_err(|_| "剪贴板中没有文本".to_string())?;
+            let hg = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hg) as *const u16;
+            if ptr.is_null() {
+                return Err("无法读取剪贴板内容".to_string());
+            }
+            let max_units = GlobalSize(hg) / 2;
+            let mut len = 0usize;
+            while len < max_units && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(hg);
+            Ok(text)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// Replace the Windows clipboard with `text` as CF_UNICODETEXT.
+pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+    let truncated: String = text.chars().take(200_000).collect();
+    let wide: Vec<u16> = truncated.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let mut opened = false;
+        for _ in 0..8 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if !opened {
+            return Err("无法打开 Windows 剪贴板（可能被其他程序占用）".to_string());
+        }
+        let result = (|| -> Result<(), String> {
+            EmptyClipboard().map_err(|e| format!("清空剪贴板失败：{e}"))?;
+            let bytes = wide.len() * 2;
+            let hg = GlobalAlloc(GMEM_MOVEABLE, bytes).map_err(|e| format!("分配剪贴板内存失败：{e}"))?;
+            let ptr = GlobalLock(hg) as *mut u16;
+            if ptr.is_null() {
+                return Err("锁定剪贴板内存失败".to_string());
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(hg);
+            SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(hg.0)))
+                .map(|_| ())
+                .map_err(|e| format!("写入剪贴板失败：{e}"))
+        })();
+        let _ = CloseClipboard();
+        result
+    }
 }
 
 #[cfg(test)]

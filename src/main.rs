@@ -9,6 +9,7 @@ mod keymap;
 mod library;
 mod models;
 mod protocol;
+mod recorder;
 mod server;
 mod winutil;
 

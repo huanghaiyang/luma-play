@@ -162,6 +162,8 @@ struct MixInfo {
     is_float: bool,
     is_pcm: bool,
     bits: u16,
+    /// `WAVEFORMATEXTENSIBLE.dwChannelMask` (0 for plain WAVEFORMATEX).
+    channel_mask: u32,
 }
 
 fn run_capture_session(shared: &Arc<Shared>) -> Result<(), String> {
@@ -183,11 +185,13 @@ fn run_capture_session(shared: &Arc<Shared>) -> Result<(), String> {
         let mut is_float = fmt_tag == WAVE_FORMAT_IEEE_FLOAT;
         let mut is_pcm = fmt_tag == WAVE_FORMAT_PCM;
         let mut bits = fmt.wBitsPerSample;
+        let mut channel_mask = 0u32;
         if fmt_tag == WAVE_FORMAT_EXTENSIBLE {
             let ext = ptr::read_unaligned(mix_ptr as *const WAVEFORMATEXTENSIBLE);
             let sub_format = ext.SubFormat;
             is_float = sub_format == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
             is_pcm = sub_format == KSDATAFORMAT_SUBTYPE_PCM;
+            channel_mask = ext.dwChannelMask;
             let valid_bits = ext.Samples.wValidBitsPerSample;
             if valid_bits != 0 {
                 bits = valid_bits;
@@ -200,6 +204,7 @@ fn run_capture_session(shared: &Arc<Shared>) -> Result<(), String> {
             is_float,
             is_pcm,
             bits,
+            channel_mask,
         };
         let init = client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
@@ -248,11 +253,13 @@ fn run_capture_session(shared: &Arc<Shared>) -> Result<(), String> {
         if changed {
             let _ = shared.tx.send(AudioEvent::Config(cfg));
             tracing::info!(
-                "WASAPI 音频回环已启用: {} Hz 立体声 s16le (混音格式 {}ch {}bit {})",
+                "WASAPI 音频回环已启用: {} Hz 立体声 s16le (混音格式 {}ch {}bit {}, mask=0x{:X}{})",
                 mix.sample_rate,
                 mix.channels,
                 mix.bits,
-                if mix.is_float { "float" } else { "pcm" }
+                if mix.is_float { "float" } else { "pcm" },
+                mix.channel_mask,
+                if mix.channels > 2 { "，多声道已下混为立体声" } else { "" }
             );
         }
         client.Start().map_err(|e| format!("IAudioClient::Start: {e}"))?;
@@ -299,45 +306,111 @@ fn f32_to_i16(v: f32) -> i16 {
     (s * 32767.0).round() as i16
 }
 
+/// Channel map for standard Windows speaker positions. Index order:
+/// `[FL, FR, FC, LFE, BL, BR, SL, SR]`.
+fn speaker_map(mix: &MixInfo) -> [Option<usize>; 8] {
+    let channels = mix.channels as usize;
+    let mut mask = mix.channel_mask;
+    if mask == 0 {
+        // Fallback for plain WAVEFORMATEX / drivers that omit the mask.
+        mask = match channels {
+            4 => 0x33,
+            6 => 0x3F,
+            8 => 0x63F,
+            _ => 0,
+        };
+    }
+    let mut map = [None; 8];
+    if mask == 0 {
+        if channels > 0 {
+            map[0] = Some(0);
+        }
+        if channels > 1 {
+            map[1] = Some(1);
+        }
+        return map;
+    }
+    // Bit positions 0..=10 map to FL, FR, FC, LFE, BL, BR, FLC, FRC, BC, SL, SR.
+    let slots: [(usize, usize); 8] = [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 9), (7, 10)];
+    let mut idx = 0usize;
+    for bit in 0..11u32 {
+        if mask & (1 << bit) == 0 {
+            continue;
+        }
+        if idx >= channels {
+            break;
+        }
+        for (target, mapped_bit) in slots.iter() {
+            if *mapped_bit == bit as usize {
+                map[*target] = Some(idx);
+            }
+        }
+        idx += 1;
+    }
+    if map[0].is_none() && channels > 0 {
+        map[0] = Some(0);
+    }
+    if map[1].is_none() && channels > 1 {
+        map[1] = Some(1);
+    }
+    map
+}
+
 #[inline]
-fn i32_to_i16(v: i32) -> i16 {
-    (v >> 16).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+fn read_sample_f32(base: *const u8, channel: usize, mix: &MixInfo) -> f32 {
+    unsafe {
+        if mix.is_float && mix.bits == 32 {
+            let v = ptr::read_unaligned(base.add(channel * 4) as *const f32);
+            if v.is_finite() { v } else { 0.0 }
+        } else if mix.is_pcm && mix.bits == 16 {
+            let v = ptr::read_unaligned(base.add(channel * 2) as *const i16);
+            v as f32 / 32768.0
+        } else {
+            let v = ptr::read_unaligned(base.add(channel * 4) as *const i32);
+            v as f32 / 2147483648.0
+        }
+    }
 }
 
 /// Convert one WASAPI packet to interleaved stereo i16le bytes.
-/// Handles mono (duplicated), stereo, and >2 channel layouts (front L/R taken from
-/// channels 0 and 1, which is the standard WAVEFORMATEXTENSIBLE front-left/right pair).
+/// Mono is duplicated; stereo passes through; 5.1 / 7.1 layouts are down-mixed with
+/// ITU-style coefficients (center -3 dB, surrounds -3 dB, LFE -6 dB, master -2 dB),
+/// using the endpoint's channel mask so side/rear surrounds land on the right side.
 fn convert_packet(mix: &MixInfo, data: *const u8, frames: usize, out: &mut Vec<u8>) {
     let channels = mix.channels as usize;
     let stride = mix.block_align.max(channels * ((mix.bits as usize + 7) / 8));
+    let map = speaker_map(mix);
+    let has_extra = mix.channels > 2
+        && (map[2].is_some() || map[3].is_some() || map[4].is_some() || map[5].is_some() || map[6].is_some() || map[7].is_some());
+    const HALF_SQRT2: f32 = 0.707_106_78;
+    const DOWNMIX_GAIN: f32 = 0.8;
     unsafe {
         for i in 0..frames {
             let base = data.add(i * stride);
-            let (l, r) = if mix.is_float && mix.bits == 32 {
-                let l = ptr::read_unaligned(base as *const f32);
-                let r = if channels > 1 {
-                    ptr::read_unaligned(base.add(4) as *const f32)
-                } else {
-                    l
-                };
+            let (l, r) = if !has_extra {
+                let l = read_sample_f32(base, 0, mix);
+                let r = if channels > 1 { read_sample_f32(base, 1, mix) } else { l };
                 (f32_to_i16(l), f32_to_i16(r))
-            } else if mix.is_pcm && mix.bits == 16 {
-                let l = ptr::read_unaligned(base as *const i16);
-                let r = if channels > 1 {
-                    ptr::read_unaligned(base.add(2) as *const i16)
-                } else {
-                    l
-                };
-                (l, r)
             } else {
-                // 32-bit PCM (wValidBitsPerSample may be 24 in a 32-bit container).
-                let l = ptr::read_unaligned(base as *const i32);
-                let r = if channels > 1 {
-                    ptr::read_unaligned(base.add(4) as *const i32)
-                } else {
-                    l
-                };
-                (i32_to_i16(l), i32_to_i16(r))
+                let mut l = map[0].map(|i| read_sample_f32(base, i, mix)).unwrap_or(0.0);
+                let mut r = map[1].map(|i| read_sample_f32(base, i, mix)).unwrap_or(0.0);
+                if let Some(i) = map[2] {
+                    let c = read_sample_f32(base, i, mix) * HALF_SQRT2;
+                    l += c;
+                    r += c;
+                }
+                if let Some(i) = map[3] {
+                    let c = read_sample_f32(base, i, mix) * 0.5;
+                    l += c;
+                    r += c;
+                }
+                for i in [map[4], map[6]].into_iter().flatten() {
+                    l += read_sample_f32(base, i, mix) * HALF_SQRT2;
+                }
+                for i in [map[5], map[7]].into_iter().flatten() {
+                    r += read_sample_f32(base, i, mix) * HALF_SQRT2;
+                }
+                (f32_to_i16(l * DOWNMIX_GAIN), f32_to_i16(r * DOWNMIX_GAIN))
             };
             out.extend_from_slice(&l.to_le_bytes());
             out.extend_from_slice(&r.to_le_bytes());
@@ -351,7 +424,7 @@ mod tests {
 
     #[test]
     fn converts_float32_stereo_to_i16le() {
-        let mix = MixInfo { sample_rate: 48000, channels: 2, block_align: 8, is_float: true, is_pcm: false, bits: 32 };
+        let mix = MixInfo { sample_rate: 48000, channels: 2, block_align: 8, is_float: true, is_pcm: false, bits: 32, channel_mask: 0x3 };
         let input: [f32; 4] = [0.0, 1.0, -1.0, 0.5];
         let mut out = Vec::new();
         convert_packet(&mix, input.as_ptr() as *const u8, 2, &mut out);
@@ -364,7 +437,7 @@ mod tests {
 
     #[test]
     fn mono_pcm16_is_duplicated_to_stereo() {
-        let mix = MixInfo { sample_rate: 44100, channels: 1, block_align: 2, is_float: false, is_pcm: true, bits: 16 };
+        let mix = MixInfo { sample_rate: 44100, channels: 1, block_align: 2, is_float: false, is_pcm: true, bits: 16, channel_mask: 0x4 };
         let input: [i16; 2] = [1000, -2000];
         let mut out = Vec::new();
         convert_packet(&mix, input.as_ptr() as *const u8, 2, &mut out);
@@ -373,5 +446,51 @@ mod tests {
         assert_eq!(i16::from_le_bytes([out[2], out[3]]), 1000);
         assert_eq!(i16::from_le_bytes([out[4], out[5]]), -2000);
         assert_eq!(i16::from_le_bytes([out[6], out[7]]), -2000);
+    }
+
+    #[test]
+    fn downmixes_5_1_float_to_stereo_with_center_and_lfe() {
+        // FL, FR, FC, LFE, BL, BR
+        let mix = MixInfo {
+            sample_rate: 48000,
+            channels: 6,
+            block_align: 24,
+            is_float: true,
+            is_pcm: false,
+            bits: 32,
+            channel_mask: 0x3F,
+        };
+        let input: [f32; 6] = [0.5, -0.5, 0.25, 0.25, 0.5, -0.25];
+        let mut out = Vec::new();
+        convert_packet(&mix, input.as_ptr() as *const u8, 1, &mut out);
+        let l = i16::from_le_bytes([out[0], out[1]]) as f32 / 32767.0;
+        let r = i16::from_le_bytes([out[2], out[3]]) as f32 / 32767.0;
+        // L = (FL + FC*0.7071 + LFE*0.5 + BL*0.7071) * 0.8
+        let expect_l = (0.5 + 0.25 * 0.707_106_78 + 0.25 * 0.5 + 0.5 * 0.707_106_78) * 0.8;
+        // R = (FR + FC*0.7071 + LFE*0.5 + BR*0.7071) * 0.8
+        let expect_r = (-0.5 + 0.25 * 0.707_106_78 + 0.25 * 0.5 - 0.25 * 0.707_106_78) * 0.8;
+        assert!((l - expect_l).abs() < 0.002, "L {l} vs {expect_l}");
+        assert!((r - expect_r).abs() < 0.002, "R {r} vs {expect_r}");
+    }
+
+    #[test]
+    fn downmix_uses_side_surrounds_for_7_1_mask() {
+        // FL, FR, FC, LFE, BL, BR, SL, SR
+        let mix = MixInfo {
+            sample_rate: 48000,
+            channels: 8,
+            block_align: 32,
+            is_float: true,
+            is_pcm: false,
+            bits: 32,
+            channel_mask: 0x63F,
+        };
+        let input: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, -0.25];
+        let mut out = Vec::new();
+        convert_packet(&mix, input.as_ptr() as *const u8, 1, &mut out);
+        let l = i16::from_le_bytes([out[0], out[1]]) as f32 / 32767.0;
+        let r = i16::from_le_bytes([out[2], out[3]]) as f32 / 32767.0;
+        assert!((l - 0.5 * 0.707_106_78 * 0.8).abs() < 0.002, "L {l}");
+        assert!((r + 0.25 * 0.707_106_78 * 0.8).abs() < 0.002, "R {r}");
     }
 }

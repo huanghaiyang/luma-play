@@ -12,6 +12,8 @@
   <meta name="format-detection" content="telephone=no">
   <title>LumaPlay · 局域网串流</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body>
@@ -221,6 +223,7 @@
         <span class="hud-chip game-chip" id="running-chip" hidden title="正在运行的游戏">
           <svg><use href="#i-play"/></svg><span id="running-name"></span>
         </span>
+        <span class="hud-chip spectate-chip" id="spectate-badge" hidden title="观战模式只接收画面与声音，不发送任何输入">只读观战</span>
       </div>
       <div class="hud-right">
         <div class="hud-stat" title="网络往返延迟"><span>延迟</span><b id="stat-latency">—</b></div>
@@ -269,6 +272,9 @@
                    aria-label="浏览器音量（不影响电脑音量）" title="浏览器音量（只影响本设备，不改变 Windows 主机音量）">
             <span id="audio-volume-val" class="volume-val">100%</span>
           </div>
+          <button id="btn-hub" class="dock-btn" type="button" title="游戏库、采集目标、主机托管、录制回放与安全">
+            <svg><use href="#i-monitor"/></svg><span>主机</span>
+          </button>
           <button id="btn-settings" class="dock-btn" type="button" title="画质与鼠标灵敏度">
             <svg><use href="#i-sliders"/></svg><span>画质</span>
           </button>
@@ -341,6 +347,7 @@
         <button type="button" class="preset" data-preset="smooth"><b>流畅</b><span>720p · 60 FPS</span></button>
         <button type="button" class="preset" data-preset="balanced"><b>均衡</b><span>1080p · 60 FPS</span></button>
         <button type="button" class="preset" data-preset="sharp"><b>清晰</b><span>1080p · 60 FPS · 高码率</span></button>
+        <button type="button" class="preset" data-preset="esports"><b>电竞 120</b><span>1080p · 120 FPS</span></button>
       </div>
 
       <div class="field">
@@ -358,13 +365,19 @@
 
       <div class="field">
         <div class="field-head"><label for="set-fps">目标帧率</label><span id="val-fps">60 FPS</span></div>
-        <input id="set-fps" type="range" min="15" max="60" step="5" value="60">
+        <input id="set-fps" type="range" min="15" max="120" step="5" value="60">
+        <p class="field-hint">120 FPS 需要显示器刷新率 ≥ 120 Hz，且浏览器/解码器跟得上；老旧设备建议 60 FPS。</p>
       </div>
 
       <div class="field">
         <div class="field-head"><label for="set-quality">H.264 画质 · 码率</label><span id="val-quality">85</span></div>
         <input id="set-quality" type="range" min="40" max="95" step="1" value="85">
       </div>
+
+      <label class="check-row" for="set-auto-bitrate">
+        <input id="set-auto-bitrate" type="checkbox" checked>
+        <span><b>自动码率（ABR）</b><small>网络拥塞或解码队列堆积时自动降低码率，链路空闲 5 秒后逐步恢复。关闭后固定按当前画质输出。</small></span>
+      </label>
 
       <div class="field-note" id="set-note">调整会立即应用到正在运行的串流。主机编码耗时：—</div>
 
@@ -374,6 +387,93 @@
         <div class="field-head"><label for="set-sens">鼠标灵敏度</label><span id="val-sens">1.00×</span></div>
         <input id="set-sens" type="range" min="0.3" max="3" step="0.05" value="1">
         <p class="field-hint">影响「鼠标锁定」相对移动与「触控板」滑动速度，不影响桌面鼠标。</p>
+      </div>
+    </aside>
+
+    <!-- 主机与游戏库面板 -->
+    <aside id="panel-hub" class="side-panel glass-strong hub-panel" hidden aria-label="主机、游戏库与录制">
+      <div class="side-panel-head">
+        <div>
+          <span class="eyebrow-sm">HOST HUB</span>
+          <h3>主机与游戏库</h3>
+        </div>
+        <button class="icon-btn sm" type="button" data-close-panel aria-label="关闭主机面板"><svg><use href="#i-x"/></svg></button>
+      </div>
+
+      <div class="hub-scroll">
+        <section class="hub-section">
+          <h4><svg><use href="#i-play"/></svg> 游戏库</h4>
+          <div id="hub-games" class="hub-list"></div>
+          <div class="hub-add-row">
+            <input id="hub-game-path" type="text" placeholder="D:\Games\Game\game.exe 或 .lnk" autocomplete="off" spellcheck="false">
+            <input id="hub-game-name" type="text" placeholder="显示名称（可选）" autocomplete="off">
+            <button type="button" class="hub-btn primary" data-hub="game-add">添加游戏</button>
+          </div>
+          <p class="field-hint">路径是 Windows 主机上的本地路径；封面、单个游戏的帧率/分辨率配置与管理员启动可在 Windows 启动器里继续设置。</p>
+        </section>
+
+        <section class="hub-section">
+          <h4><svg><use href="#i-monitor"/></svg> 采集目标 <button type="button" class="hub-link" data-hub="targets-refresh">刷新列表</button></h4>
+          <div id="hub-targets" class="hub-targets"></div>
+        </section>
+
+        <section class="hub-section">
+          <h4><svg><use href="#i-bolt"/></svg> 录制与回放</h4>
+          <div id="hub-rec-status" class="hub-rec-status">待机</div>
+          <div class="hub-btn-row">
+            <button id="hub-rec-start" type="button" class="hub-btn primary" data-hub="rec-start">开始录制</button>
+            <button id="hub-rec-stop" type="button" class="hub-btn" data-hub="rec-stop" disabled>停止并保存</button>
+            <button id="hub-rec-replay" type="button" class="hub-btn" data-hub="rec-replay">保存最近 30 秒</button>
+            <button type="button" class="hub-btn" data-hub="rec-refresh">刷新</button>
+          </div>
+          <div id="hub-rec-list" class="hub-list"></div>
+        </section>
+
+        <section class="hub-section">
+          <h4><svg><use href="#i-power"/></svg> 主机托管</h4>
+          <div id="hub-host-state" class="hub-note">正在读取…</div>
+          <div class="hub-btn-row">
+            <button id="hub-startup-btn" type="button" class="hub-btn" data-hub="startup-toggle">开启开机自启</button>
+            <button type="button" class="hub-btn" data-hub="monitor-off">关闭主机显示器</button>
+          </div>
+          <p class="field-hint">有浏览器连接时主机保持唤醒（不锁屏 / 不休眠）；关闭显示器后移动鼠标或按任意键即可唤醒。</p>
+        </section>
+
+        <section class="hub-section">
+          <h4><svg><use href="#i-shield"/></svg> 连接与安全</h4>
+          <div class="hub-inline"><span id="hub-client-count" class="hub-note">—</span>
+            <button type="button" class="hub-btn" data-hub="pair-rotate">轮换配对码</button>
+            <button type="button" class="hub-btn danger" data-hub="clients-kick-all">断开全部</button>
+          </div>
+          <div id="hub-pair-result" class="hub-pair-result" hidden></div>
+          <div id="hub-clients" class="hub-list"></div>
+          <p class="field-hint">只读观战：复制当前页面地址，在末尾追加 <code>&amp;spectate=1</code> 后分享给他人，对方只接收画面与声音，不能键鼠或手柄操作。</p>
+        </section>
+
+        <section class="hub-section">
+          <h4><svg><use href="#i-keyboard"/></svg> 文本与剪贴板</h4>
+          <textarea id="hub-text" class="hub-text" rows="3" placeholder="输入要发送到 Windows 主机的文字（支持中文 Unicode 注入，换行会按回车发送）" spellcheck="false"></textarea>
+          <div class="hub-btn-row">
+            <button type="button" class="hub-btn primary" data-hub="text-send">发送文字到主机</button>
+            <button type="button" class="hub-btn" data-hub="clip-read">读取主机剪贴板</button>
+            <button type="button" class="hub-btn" data-hub="clip-write">写入主机剪贴板</button>
+            <button type="button" class="hub-btn" data-hub="text-clear">清空</button>
+          </div>
+        </section>
+
+        <section class="hub-section">
+          <h4><svg><use href="#i-gamepad"/></svg> 手柄调校与震动</h4>
+          <div class="field">
+            <div class="field-head"><label for="hub-gp-dz">摇杆死区</label><span id="hub-gp-dz-val">0.08</span></div>
+            <input id="hub-gp-dz" type="range" min="0" max="0.4" step="0.01" value="0.08">
+          </div>
+          <div class="field">
+            <div class="field-head"><label for="hub-gp-sens">摇杆灵敏度</label><span id="hub-gp-sens-val">1.00×</span></div>
+            <input id="hub-gp-sens" type="range" min="0.4" max="2.5" step="0.05" value="1">
+          </div>
+          <label class="check-row" for="hub-gp-inv"><input id="hub-gp-inv" type="checkbox"><span><b>反转 Y 轴</b><small>反转左 / 右摇杆的上下方向。</small></span></label>
+          <label class="check-row" for="hub-gp-rumble"><input id="hub-gp-rumble" type="checkbox" checked><span><b>手柄震动反馈</b><small>把游戏发往虚拟 Xbox 360 手柄的震动转发到浏览器连接的真实手柄；手机端用短促触觉震动提示。</small></span></label>
+        </section>
       </div>
     </aside>
 

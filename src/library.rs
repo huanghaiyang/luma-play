@@ -9,7 +9,7 @@ use image::imageops::FilterType;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::models::{GameEntry, Settings};
+use crate::models::{GameEntry, GameProfile, Settings};
 use crate::winutil;
 
 pub fn now_ms() -> i64 {
@@ -154,6 +154,8 @@ pub fn add_game(
         last_played: None,
         play_count: 0,
         auto_capture: true,
+        run_as_admin: false,
+        profile: None,
     };
 
     // Try to use the executable's own icon as cover; fall back to a generated gradient card.
@@ -234,6 +236,37 @@ pub fn apply_game_patch(game: &mut GameEntry, patch: &Value) {
     if let Some(v) = patch.get("auto_capture").and_then(Value::as_bool) {
         game.auto_capture = v;
     }
+    if let Some(v) = patch.get("run_as_admin").and_then(Value::as_bool) {
+        game.run_as_admin = v;
+    }
+    if let Some(v) = patch.get("profile") {
+        if v.is_null() {
+            game.profile = None;
+        } else if let Some(obj) = v.as_object() {
+            let mut p = game.profile.unwrap_or_default();
+            for key in ["fps", "max_width", "quality"] {
+                if let Some(field) = obj.get(key) {
+                    if field.is_null() {
+                        match key {
+                            "fps" => p.fps = None,
+                            "max_width" => p.max_width = None,
+                            "quality" => p.quality = None,
+                            _ => {}
+                        }
+                    } else if let Some(n) = field.as_u64() {
+                        match key {
+                            "fps" => p.fps = Some(n as u32),
+                            "max_width" => p.max_width = Some(n as u32),
+                            "quality" => p.quality = Some(n as u8),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let p = p.sanitize();
+            game.profile = if p.is_empty() { None } else { Some(p) };
+        }
+    }
 }
 
 #[cfg(test)]
@@ -255,5 +288,39 @@ mod tests {
         let out = image::open(covers_dir(&dir).join(&name)).unwrap();
         assert_eq!((out.width(), out.height()), (960, 600));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn game_patch_handles_profile_and_admin_flag() {
+        let mut game = GameEntry {
+            id: "g1".into(),
+            name: "Test".into(),
+            path: "C:\\test.exe".into(),
+            args: String::new(),
+            working_dir: String::new(),
+            cover: None,
+            created_at: 0,
+            last_played: None,
+            play_count: 0,
+            auto_capture: true,
+            run_as_admin: false,
+            profile: None,
+        };
+        apply_game_patch(&mut game, &serde_json::json!({
+            "run_as_admin": true,
+            "profile": {"fps": 120, "max_width": 1280, "quality": 68}
+        }));
+        assert!(game.run_as_admin);
+        let p: GameProfile = game.profile.expect("profile set");
+        assert_eq!(p.fps, Some(120));
+        assert_eq!(p.max_width, Some(1280));
+        assert_eq!(p.quality, Some(68));
+        // Null clears the profile and out-of-range values are clamped.
+        apply_game_patch(&mut game, &serde_json::json!({"profile": {"fps": 999, "quality": null}}));
+        let p = game.profile.expect("profile kept");
+        assert_eq!(p.fps, Some(120));
+        assert_eq!(p.quality, None);
+        apply_game_patch(&mut game, &serde_json::json!({"profile": null}));
+        assert!(game.profile.is_none());
     }
 }

@@ -378,6 +378,173 @@ async function main() {
     const delMissing = await api('DELETE', `/api/games/${encodeURIComponent(created.id)}`);
     check('deleting unknown game returns 400', delMissing.status === 400 && delMissing.json?.ok === false);
   }
+
+  // ---- PWA assets ----
+  {
+    const man = await fetch(base + '/manifest.webmanifest');
+    const mj = await man.json().catch(() => null);
+    check('manifest.webmanifest served', man.status === 200 && mj?.short_name === 'LumaPlay' && mj?.display === 'standalone' && Array.isArray(mj?.icons) && mj.icons.length >= 2, JSON.stringify(mj?.icons || null));
+    const sw = await fetch(base + '/sw.js');
+    const swText = await sw.text();
+    const appJs = await (await fetch(base + '/assets/app.js')).text();
+    check('sw.js served with service-worker scope', sw.status === 200 && /serviceWorker/.test(appJs) && /sw\.js/.test(appJs) && /caches\.open/.test(swText) && /url\.pathname\.startsWith\('\/api\/'\)/.test(swText) && sw.headers.get('service-worker-allowed') === '/', `${swText.length} bytes`);
+    const icon = await fetch(base + '/icon-192.png');
+    const ib = Buffer.from(await icon.arrayBuffer());
+    check('PWA icons served', icon.status === 200 && ib.length > 1000 && ib[0] === 0x89 && ib.subarray(1, 4).toString('ascii') === 'PNG' && (await fetch(base + '/apple-touch-icon.png')).status === 200, `${ib.length} bytes`);
+  }
+
+  // ---- 120 FPS + ABR toggle & targets / host status ----
+  {
+    const baseline = (await api('GET', '/api/status')).json;
+    const liveBase = baseline?.config || { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true };
+    const set = await api('POST', '/api/config', { body: { fps: 120, max_width: 1920, quality: 70, auto_bitrate: false } });
+    const st = (await api('GET', '/api/status')).json;
+    check('config accepts 120 FPS + ABR off', set.status === 200 && set.json?.config?.fps === 120 && set.json?.config?.auto_bitrate === false && st?.capture?.fps_limit === 120 && st?.capture?.auto_bitrate === false, JSON.stringify(st?.capture && { fps_limit: st.capture.fps_limit, auto_bitrate: st.capture.auto_bitrate }));
+    const clamped = await api('POST', '/api/config', { body: { fps: 240 } });
+    check('config clamps fps to 120', clamped.json?.config?.fps === 120, JSON.stringify(clamped.json?.config));
+    await api('POST', '/api/config', { body: { fps: liveBase.fps, max_width: liveBase.max_width, quality: liveBase.quality, auto_bitrate: liveBase.auto_bitrate } });
+
+    const targets = await api('GET', '/api/targets');
+    const tj = targets.json;
+    check('GET /api/targets lists monitors & windows', targets.status === 200 && tj?.ok === true && Array.isArray(tj.monitors) && tj.monitors.length >= 1 && Array.isArray(tj.windows) && !!tj.current?.kind, `monitors=${tj?.monitors?.length} windows=${tj?.windows?.length}`);
+
+    const host = await api('GET', '/api/host/startup');
+    check('GET /api/host/startup reports enabled & keep_awake', host.status === 200 && typeof host.json?.enabled === 'boolean' && typeof host.json?.keep_awake === 'boolean', JSON.stringify(host.json));
+  }
+
+  // ---- recording + instant replay ----
+  // Keep one normal viewer connected: capture only produces frames while somebody is watching
+  // (which is always true in practice, since recordings are triggered from the browser hub).
+  let streamClient = null;
+  let streamFrames = 0;
+  {
+    const status = await api('GET', '/api/recording');
+    check('GET /api/recording returns status', status.status === 200 && status.json?.recording && Array.isArray(status.json?.items), JSON.stringify(status.json?.recording || null));
+    streamClient = new WebSocket(base.replace(/^http/, 'ws') + `/api/ws?key=${encodeURIComponent(key)}`);
+    streamClient.binaryType = 'arraybuffer';
+    streamClient.onmessage = (ev) => {
+      if (typeof ev.data === 'string') return;
+      const buf = Buffer.from(ev.data);
+      if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'LMF1') streamFrames++;
+    };
+    await waitUntil(() => streamFrames > 0, 8000, 'viewer frames for recording').catch(() => {});
+    check('viewer receives frames before recording', streamFrames > 0, `frames=${streamFrames}`);
+    const start = await api('POST', '/api/recording/start');
+    check('POST /api/recording/start begins recording', start.status === 200 && start.json?.recording?.recording === true, JSON.stringify(start.json?.recording || start.json));
+    const active = await waitUntil(async () => {
+      const r = (await api('GET', '/api/recording')).json?.recording;
+      return r?.frames > 0 && r?.bytes > 0 ? r : null;
+    }, 6000, 'recording frames').catch(() => null);
+    check('recording receives H.264 frames', !!active && active.recording === true && active.bytes > 0 && active.frames > 0, JSON.stringify(active || null));
+    await sleep(600);
+    const stop = await api('POST', '/api/recording/stop');
+    const savedName = stop.json?.recording?.last_saved;
+    check('POST /api/recording/stop saves an fMP4 file', stop.status === 200 && !!savedName && savedName.endsWith('.mp4'), String(savedName));
+    if (savedName) {
+      const list = (await api('GET', '/api/recordings')).json;
+      check('saved recording appears in /api/recordings', Array.isArray(list?.items) && list.items.some((x) => x.name === savedName));
+      const file = base + `/api/recordings/${encodeURIComponent(savedName)}?key=${encodeURIComponent(key)}`;
+      const res = await fetch(file);
+      const buf = Buffer.from(await res.arrayBuffer());
+      check('recording file is downloadable fMP4', res.status === 200 && /video\/mp4/.test(res.headers.get('content-type') || '') && buf.length > 1000 && buf.subarray(4, 8).toString('ascii') === 'ftyp' && buf.includes(Buffer.from('moov')) && buf.includes(Buffer.from('moof')), `${buf.length} bytes`);
+      if (args['data-dir']) {
+        const p = path.join(path.resolve(args['data-dir']), 'recordings', savedName);
+        check('recording file written to data-dir/recordings', fs.existsSync(p), p);
+      }
+      const del = await api('DELETE', `/api/recordings/${encodeURIComponent(savedName)}`);
+      check('DELETE /api/recordings removes file', del.status === 200 && del.json?.ok === true);
+      const missing = await fetch(file);
+      check('deleted recording returns 404', missing.status === 404);
+    }
+    let replay = null;
+    for (let i = 0; i < 8 && !replay; i++) {
+      const r = await api('POST', '/api/recording/replay');
+      if (r.status === 200 && r.json?.name) replay = r.json;
+      else await sleep(400);
+    }
+    check('POST /api/recording/replay saves recent 30s buffer', !!replay && replay.name.startsWith('replay_') && replay.name.endsWith('.mp4'), replay ? replay.name : 'no keyframe yet');
+    if (replay) {
+      const res = await fetch(base + `/api/recordings/${encodeURIComponent(replay.name)}?key=${encodeURIComponent(key)}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      check('replay file is playable fMP4', res.status === 200 && buf.length > 1000 && buf.subarray(4, 8).toString('ascii') === 'ftyp' && buf.includes(Buffer.from('moof')), `${buf.length} bytes`);
+      await api('DELETE', `/api/recordings/${encodeURIComponent(replay.name)}`);
+    }
+  }
+
+  // ---- Unicode text injection & clipboard (dry-run input counts only) ----
+  {
+    const before = (await api('GET', '/api/status')).json?.input_metrics || {};
+    const sent = await api('POST', '/api/text', { body: { text: '你好 LumaPlay\n中文输入测试' } });
+    const after = await waitUntil(async () => {
+      const m = (await api('GET', '/api/status')).json?.input_metrics || {};
+      return (m.input_events || 0) > (before.input_events || 0) ? m : null;
+    }, 3000, 'text injection event').catch(() => null);
+    check('POST /api/text injects Unicode text event', sent.status === 200 && sent.json?.ok === true && !!after && (after.keys_injected || 0) > (before.keys_injected || 0), `events ${before.input_events} -> ${after?.input_events} keys ${before.keys_injected} -> ${after?.keys_injected}`);
+
+    const clip = await api('GET', '/api/clipboard');
+    const clipOk = clip.status === 200 && typeof clip.json?.text === 'string';
+    check('GET /api/clipboard endpoint responds', clipOk || (clip.status === 400 && clip.json?.ok === false), clipOk ? `${clip.json.text.length} chars` : JSON.stringify(clip.json));
+    if (clipOk) {
+      const marker = `LumaPlay E2E 剪贴板 ${Date.now()}`;
+      const w = await api('POST', '/api/clipboard', { body: { text: marker } });
+      const r = await api('GET', '/api/clipboard');
+      const restored = await api('POST', '/api/clipboard', { body: { text: clip.json.text } });
+      check('POST /api/clipboard round-trips Unicode text', w.status === 200 && r.json?.text === marker && restored.status === 200, `len=${marker.length}`);
+    }
+  }
+
+  // ---- spectator mode + per-client registry / single disconnect ----
+  {
+    const before = (await api('GET', '/api/status')).json || {};
+    const ws = new WebSocket(base.replace(/^http/, 'ws') + `/api/ws?key=${encodeURIComponent(key)}&spectate=1`);
+    ws.binaryType = 'arraybuffer';
+    let hello = null, gotInit = false, closeInfo = null, clientRow = null;
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        const m = JSON.parse(ev.data);
+        if (m.type === 'hello') hello = m;
+      } else {
+        const buf = Buffer.from(ev.data);
+        if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'LMI1') gotInit = true;
+      }
+    };
+    ws.onclose = (ev) => { closeInfo = { code: ev.code, reason: ev.reason }; };
+    await waitUntil(() => hello, 4000, 'spectator hello').catch(() => {});
+    const clients = (await api('GET', '/api/clients')).json;
+    clientRow = (clients?.clients || []).find((c) => c.spectate === true);
+    check('GET /api/clients lists connected spectator', clients?.ok === true && !!clientRow && typeof clientRow.ip === 'string' && typeof clientRow.connected_at_ms === 'number', JSON.stringify(clientRow || null));
+    await waitUntil(() => gotInit, 5000, 'spectator receives stream init').catch(() => {});
+    check('spectator receives video stream', gotInit === true && hello?.ok !== false);
+    if (ws.readyState === WebSocket.OPEN) {
+      const keyRec = Buffer.concat([Buffer.from([1, 1, 6]), Buffer.from('KeyW', 'ascii')]);
+      ws.send(Buffer.concat([Buffer.from('LUI1', 'ascii'), keyRec]));
+      ws.send(JSON.stringify({ type: 'input', kind: 'key', action: 'down', code: 'KeyW' }));
+      ws.send(JSON.stringify({ type: 'config', fps: 15, max_width: 960, quality: 40, auto_bitrate: false }));
+      await sleep(450);
+    }
+    const after = (await api('GET', '/api/status')).json || {};
+    check('spectator cannot inject input or change config', (after.input_metrics?.input_events || 0) === (before.input_metrics?.input_events || 0) && after.config?.fps !== 15 && after.capture?.fps_limit !== 15, `events ${before.input_metrics?.input_events} -> ${after.input_metrics?.input_events}, fps ${after.config?.fps}`);
+    if (clientRow) {
+      const kick = await api('POST', `/api/clients/${clientRow.id}/disconnect`);
+      await waitUntil(() => closeInfo, 3000, 'single client kick').catch(() => {});
+      const listed = (await api('GET', '/api/clients')).json?.clients || [];
+      check('POST /api/clients/{id}/disconnect kicks only that client', kick.status === 200 && closeInfo?.code === 4001 && !listed.some((c) => c.id === clientRow.id), JSON.stringify(closeInfo));
+    }
+  }
+
+  try { streamClient?.close(); } catch {}
+  await sleep(150);
+
+  // ---- pairing code rotation (last: changes the host's code) ----
+  {
+    const oldKey = key;
+    const rot = await api('POST', '/api/pairing/rotate');
+    const nk = rot.json?.key;
+    check('POST /api/pairing/rotate issues a new code + URL', rot.status === 200 && !!nk && nk !== oldKey && nk.length === 6 && /key=/.test(rot.json?.url || ''), `${oldKey} -> ${nk}`);
+    const oldRes = await fetch(base + `/api/connect?key=${encodeURIComponent(oldKey)}`);
+    const newRes = await fetch(base + `/api/connect?key=${encodeURIComponent(nk || '')}`);
+    check('old pairing code is rejected after rotation', oldRes.status === 401 && newRes.status === 200, `old=${oldRes.status} new=${newRes.status}`);
+  }
 }
 
 function roundTripMarker() { return Date.now() & 0x7fffffff; }

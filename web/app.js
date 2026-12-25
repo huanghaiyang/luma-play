@@ -16,11 +16,14 @@
     audioMuted: 'lumaplay.audioMuted.v1',
     audioVolume: 'lumaplay.audioVolume.v1',
     touchMode: 'lumaplay.touchMode.v1',
+    gamepad: 'lumaplay.gamepad.v1',
+    touchScale: 'lumaplay.touchScale.v1',
   };
   const PRESETS = {
     smooth: { fps: 60, max_width: 1280, quality: 72 },
     balanced: { fps: 60, max_width: 1920, quality: 85 },
     sharp: { fps: 60, max_width: 1920, quality: 92 },
+    esports: { fps: 120, max_width: 1920, quality: 70 },
   };
   const WIDTH_OPTIONS = [0, 960, 1280, 1600, 1920, 2560, 3840];
   const MAGIC_INIT = 0x31494d4c; // "LMI1" little-endian: stream init segment
@@ -230,9 +233,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   function sanitizeServerConfig(cfg) {
     cfg = cfg || {};
     return {
-      fps: clampInt(cfg.fps ?? 60, 15, 60),
+      fps: clampInt(cfg.fps ?? 60, 15, 120),
       max_width: sanitizeWidth(cfg.max_width ?? 1920),
       quality: clampInt(cfg.quality ?? 85, 40, 95),
+      auto_bitrate: cfg.auto_bitrate !== false,
     };
   }
   function detectTouchUi() {
@@ -248,15 +252,16 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     return uaMobile && (navigator.maxTouchPoints || 0) > 0;
   }
   function loadSettings() {
-    const def = { fps: 60, max_width: 1920, quality: 85 };
+    const def = { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true };
     try {
       const raw = JSON.parse(localStorage.getItem(STORAGE.settings) || 'null');
       if (raw && typeof raw === 'object') {
         const parsedWidth = sanitizeWidth(raw.max_width ?? def.max_width);
         return {
-          fps: clampInt(raw.fps ?? def.fps, 15, 60),
+          fps: clampInt(raw.fps ?? def.fps, 15, 120),
           max_width: Number(raw.max_width) === 0 ? 0 : (parsedWidth || def.max_width),
           quality: clampInt(raw.quality ?? def.quality, 40, 95),
+          auto_bitrate: raw.auto_bitrate !== false,
         };
       }
     } catch (_) { /* ignore */ }
@@ -293,9 +298,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     capture: {
       state: 'idle', message: '', target_label: '', width: 0, height: 0,
       source_width: 0, source_height: 0, encode_ms: 0, frame_seq: 0, fps_limit: 60, encoder: '', convert: '',
-      bitrate_kbps: 0, adaptive_scale: 1, congestion_events: 0,
+      bitrate_kbps: 0, adaptive_scale: 1, congestion_events: 0, auto_bitrate: true,
     },
-    config: { fps: 60, max_width: 1920, quality: 85 },
+    config: { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true },
     gamepadInfo: { backend: 'off', label: '', reason: '', vigem_available: false },
     running: null,
     clients: 0,
@@ -304,11 +309,14 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     streamReady: false,
     fullscreen: false,
     mediaError: '',
-    settings: { fps: 60, max_width: 1920, quality: 85 },
+    settings: { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true },
     latencyMs: null,
     clockOffsetMs: null,
     mediaLatencyMs: null,
-    panels: { settings: false, help: false },
+    panels: { settings: false, help: false, hub: false },
+    spectate: false,
+    hub: { recording: null, recordings: [], clients: [], targets: null, games: [], startup: null, busy: false },
+    gamepadTune: { deadzone: 0.08, sensitivity: 1, invertY: false, rumble: true },
     touchUi: false,
     touchMode: 'gamepad',
     mobileDockOpen: false,
@@ -446,7 +454,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       'set-quality', 'set-sens', 'set-note', 'btn-mobile-menu', 'touch-mode', 'mobile-controls',
       'vg-layer', 'tp-layer', 'tp-surface', 'tp-hint', 'tp-btn-left', 'tp-btn-right',
       'tp-btn-keyboard', 'tp-btn-esc', 'mobile-key-input', 'vg-stick-left', 'vg-stick-right',
-      'vg-face', 'vg-dpad',
+      'vg-face', 'vg-dpad', 'set-auto-bitrate', 'btn-hub', 'panel-hub', 'spectate-badge',
+      'hub-host-state', 'hub-startup-btn', 'hub-pair-result', 'hub-clients', 'hub-client-count',
+      'hub-games', 'hub-game-path', 'hub-game-name', 'hub-targets', 'hub-rec-status',
+      'hub-rec-list', 'hub-rec-start', 'hub-rec-stop', 'hub-rec-replay', 'hub-text',
+      'hub-gp-dz', 'hub-gp-dz-val', 'hub-gp-sens', 'hub-gp-sens-val', 'hub-gp-inv', 'hub-gp-rumble',
     ];
     ids.forEach((id) => {
       const camel = id.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -558,11 +570,13 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   }
   // Legacy JSON input path (fallback when the dedicated binary input socket is down).
   function sendInput(obj) {
+    if (state.spectate) return false;
     state.input.jsonPackets++;
     return sendJson(Object.assign({ type: 'input' }, obj));
   }
   // Prefer the dedicated binary input WebSocket; fall back to JSON on the main socket.
   function sendInputRecord(obj, record) {
+    if (state.spectate) return false;
     if (record && inputWs && inputWs.readyState === WebSocket.OPEN) return queueInputBytes(record);
     return sendInput(obj);
   }
@@ -571,6 +585,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   // adds no measurable latency but lets the host inject them in one SendInput batch.
   function queueInputBytes(record) {
     const inp = state.input;
+    if (state.spectate) return false;
     if (!record || !inputWs || inputWs.readyState !== WebSocket.OPEN) return false;
     inp.outbox.push(record);
     if (inp.outbox.length >= 64) {
@@ -618,6 +633,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   // Dedicated input WebSocket: isolated from the video/audio stream socket so H.264
   // backpressure on the main socket can never queue keyboard / mouse / gamepad packets.
   function openInputSocket() {
+    if (state.spectate) return;
     if (!state.connected || state.reconnecting) return;
     if (inputWs && (inputWs.readyState === WebSocket.OPEN || inputWs.readyState === WebSocket.CONNECTING)) return;
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -706,6 +722,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       queue,
       ageMs,
       resync: !!urgent,
+      fps: Math.round((perf.fpsDisplay || 0) * 10) / 10,
+      targetFps: Number(state.capture.fps_limit) || Number(state.settings.fps) || 60,
+      bitrateMbps: Number((perf.mbpsDisplay || 0).toFixed(2)),
+      rtt: state.latencyMs != null ? Math.round(state.latencyMs) : null,
+      autoBitrate: state.settings.auto_bitrate !== false,
     });
   }
 
@@ -717,7 +738,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     closeInputSocket();
     const gen = ++wsGeneration;
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-    const url = `${scheme}://${location.host}/api/ws?key=${encodeURIComponent(state.key)}`;
+    const url = `${scheme}://${location.host}/api/ws?key=${encodeURIComponent(state.key)}${state.spectate ? '&spectate=1' : ''}`;
     let sock;
     try {
       sock = new WebSocket(url);
@@ -741,15 +762,20 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.lastNotice = '';
     state.panels.settings = false;
     state.panels.help = false;
+    state.panels.hub = false;
     els.panelSettings.hidden = true;
     els.panelHelp.hidden = true;
+    if (els.panelHub) els.panelHub.hidden = true;
     els.reconnectOverlay.hidden = true;
     clearTimeout(reconnectTimer);
 
     resetInputLocal();
     if (state.touchUi) { setMobileDock(false); blurMobileKeyboard(); }
     releasePointerLock();
-    openInputSocket();
+    releaseWakeLock();
+    if (!state.spectate) openInputSocket();
+    syncSpectateUi();
+    requestWakeLock();
     state.streamReady = false;
     state.mediaError = '';
     document.body.classList.remove('has-frame', 'pointer-locked', 'control-active');
@@ -760,7 +786,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
 
     showStreamScreen();
     // Apply this browser's saved stream preferences to the host.
-    sendJson({ type: 'config', fps: state.settings.fps, max_width: state.settings.max_width, quality: state.settings.quality });
+    sendJson({ type: 'config', fps: state.settings.fps, max_width: state.settings.max_width, quality: state.settings.quality, auto_bitrate: state.settings.auto_bitrate !== false });
     sendPing();
     refreshUi();
     if (isReconnect) toast('已重新连接到 Windows 主机');
@@ -816,6 +842,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.reconnectAttempt = 0;
     state.fatalClose = false;
     state.streamReady = false;
+    releaseWakeLock();
     state.screen = 'connect';
     document.body.classList.remove('has-frame', 'pointer-locked', 'control-active', 'is-fullscreen');
     els.screenStream.hidden = true;
@@ -908,6 +935,15 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       case 'audio_config':
         setupAudio(msg);
         break;
+      case 'rumble':
+        handleRumbleMessage(msg);
+        break;
+      case 'recording':
+        if (msg.recording) {
+          state.hub.recording = msg.recording;
+          renderHubRecordingStatus();
+        }
+        break;
       case 'stats':
         if (msg.capture) applyCapture(msg.capture);
         if (msg.clients != null) state.clients = msg.clients;
@@ -999,8 +1035,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.config = c;
     // If the user is not currently changing settings locally, follow the host's active config.
     if (!configSendTimer) {
-      if (c.fps !== state.settings.fps || c.max_width !== state.settings.max_width || c.quality !== state.settings.quality) {
-        state.settings = { fps: c.fps, max_width: c.max_width, quality: c.quality };
+      if (c.fps !== state.settings.fps || c.max_width !== state.settings.max_width || c.quality !== state.settings.quality || c.auto_bitrate !== state.settings.auto_bitrate) {
+        state.settings = { fps: c.fps, max_width: c.max_width, quality: c.quality, auto_bitrate: c.auto_bitrate };
         saveSettings();
         setSettingsForm(state.settings);
       }
@@ -2352,20 +2388,22 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   function controlShouldReceiveKeys() {
     if (state.screen !== 'stream' || !state.connected || state.reconnecting) return false;
     if (!state.input.enabled) return false;
+    if (state.spectate) return false;
     if (isTypingTarget(document.activeElement)) return false;
     if (state.input.pointerLocked) return true;
     if (state.touchUi) {
       // Hardware keyboards on tablets / phones (and the remote soft-keyboard bar)
-      if (state.panels.settings || state.panels.help) return false;
+      if (panelsOpen()) return false;
       return true;
     }
     if (state.mouseMode !== 'desktop') return false;
-    if (state.panels.settings || state.panels.help) return false;
+    if (panelsOpen()) return false;
     const ae = document.activeElement;
     return ae === els.canvas || ae === document.body || ae === null;
   }
 
   function activateControl(useFullscreen) {
+    if (state.spectate) { toast('观战模式：只接收画面与声音，不发送键鼠 / 手柄输入'); return; }
     if (state.screen !== 'stream' || !state.connected || state.reconnecting || !state.streamReady) return;
     resumeAudio();
     if (state.capture.state !== 'running') return;
@@ -2611,8 +2649,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   }
 
   function onCanvasMouseDown(ev) {
+    if (state.spectate) { resumeAudio(); return; }
     if (state.screen !== 'stream' || !state.connected || state.reconnecting) return;
-    if (state.panels.settings || state.panels.help) {
+    if (panelsOpen()) {
       closePanels(true);
       ev.preventDefault();
       return;
@@ -2705,7 +2744,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
 
   function onKeyDown(ev) {
     if (state.screen !== 'stream') return;
-    if (ev.code === 'Escape' && (state.panels.settings || state.panels.help)) {
+    if (ev.code === 'Escape' && panelsOpen()) {
       closePanels();
       ev.preventDefault();
       ev.stopPropagation();
@@ -3069,8 +3108,49 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   }
 
   // ------------------------------------------------------------
-  // Gamepad bridge (Gamepad API → host)
-  // ------------------------------------------------------------
+// Gamepad bridge (Gamepad API → host) + rumble feedback
+// ------------------------------------------------------------
+  const rumbleRuntime = { lastSentAt: 0, lastLeft: 0, lastRight: 0, packets: 0, active: false };
+
+  function handleRumbleMessage(msg) {
+    const tune = state.gamepadTune || { rumble: true };
+    const left = clamp(Number(msg.left) || 0, 0, 1);
+    const right = clamp(Number(msg.right) || 0, 0, 1);
+    state.rumble = { left, right };
+    if (tune.rumble === false) return;
+    if (left < 0.01 && right < 0.01 && !rumbleRuntime.active) return;
+    const now = nowMs();
+    if (now - rumbleRuntime.lastSentAt < 45) return;
+    rumbleRuntime.lastSentAt = now;
+    rumbleRuntime.lastLeft = left;
+    rumbleRuntime.lastRight = right;
+    rumbleRuntime.packets++;
+    rumbleRuntime.active = left >= 0.01 || right >= 0.01;
+    let pads = [];
+    try { pads = navigator.getGamepads ? Array.from(navigator.getGamepads() || []) : []; } catch (_) { pads = []; }
+    let delivered = false;
+    for (const pad of pads) {
+      if (!pad || !pad.connected || !pad.vibrationActuator) continue;
+      const actuator = pad.vibrationActuator;
+      if (typeof actuator.playEffect !== 'function') continue;
+      try {
+        const p = actuator.playEffect('dual-rumble', {
+          startDelay: 0,
+          duration: rumbleRuntime.active ? 140 : 20,
+          strongMagnitude: left,
+          weakMagnitude: right,
+        });
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+        delivered = true;
+      } catch (_) { /* ignore */ }
+    }
+    // Mobile browsers: a short haptic tick when the game asks for strong rumble.
+    if (!delivered && state.touchUi && typeof navigator.vibrate === 'function' && left + right > 0.55 && now - (rumbleRuntime.lastVibrateAt || 0) > 90) {
+      rumbleRuntime.lastVibrateAt = now;
+      try { navigator.vibrate(Math.round(12 + 34 * Math.max(left, right))); } catch (_) { /* ignore */ }
+    }
+  }
+
   function sendGamepadSnapshot(pad, t) {
     state.padLastSent = t;
     state.input.gamepadPackets++;
@@ -3084,7 +3164,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   // timer, 31 bytes per LUI1 gamepad record); unchanged state is refreshed at 20 Hz so
   // the host's stale-input housekeeping never neutralises a resting controller.
   function pollGamepad(now) {
-    if (state.screen !== 'stream' || !state.connected || state.reconnecting) return;
+    if (state.screen !== 'stream' || !state.connected || state.reconnecting || state.spectate) return;
     const t = (typeof now === 'number' && now > 0) ? now : nowMs();
     const vp = state.virtualPad;
     if (vp.holding || (vp.engaged && touchInputActive())) {
@@ -3118,11 +3198,19 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       }
       return;
     }
-    const axes = [0, 1, 2, 3].map((i) => {
-      const v = Number(pad.axes && pad.axes[i]);
+    const tune = state.gamepadTune || { deadzone: 0.08, sensitivity: 1, invertY: false };
+    const dz = clamp(Number(tune.deadzone) || 0, 0, 0.45);
+    const gain = clamp(Number(tune.sensitivity) || 1, 0.4, 2.5);
+    const shapeAxis = (raw, idx) => {
+      const v = Number(raw);
       if (!Number.isFinite(v)) return 0;
-      return Math.abs(v) < 0.035 ? 0 : clamp(v, -1, 1);
-    });
+      const a = Math.abs(v);
+      if (a <= dz) return 0;
+      let out = Math.sign(v) * clamp((a - dz) / (1 - dz), 0, 1) * gain;
+      if (tune.invertY && (idx === 1 || idx === 3)) out = -out;
+      return clamp(out, -1, 1);
+    };
+    const axes = [0, 1, 2, 3].map((i) => shapeAxis(pad.axes && pad.axes[i], i));
     const buttons = new Array(17).fill(0);
     const src = pad.buttons || [];
     for (let i = 0; i < 17; i++) {
@@ -3157,6 +3245,318 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   }
 
   // ------------------------------------------------------------
+  // Host hub: library, targets, security, recording, clipboard & gamepad tuning
+  // ------------------------------------------------------------
+  function escHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(0)} KB`;
+    return `${n} B`;
+  }
+  function fmtDuration(ms) {
+    const s = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const m = Math.floor(s / 60);
+    return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  }
+  function withKey(path) {
+    return `${path}${path.includes('?') ? '&' : '?'}key=${encodeURIComponent(state.key)}`;
+  }
+  async function apiFetch(path, opts = {}) {
+    const res = await fetch(withKey(path), Object.assign({ cache: 'no-store' }, opts));
+    let data = null;
+    try { data = await res.json(); } catch (_) { /* ignore */ }
+    if (!res.ok || (data && data.ok === false)) {
+      const err = new Error((data && data.error) || `请求失败（HTTP ${res.status}）`);
+      err.status = res.status;
+      throw err;
+    }
+    return data || {};
+  }
+  function apiPost(path, body) {
+    return apiFetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    });
+  }
+  function loadGamepadTune() {
+    const def = { deadzone: 0.08, sensitivity: 1, invertY: false, rumble: true };
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORAGE.gamepad) || 'null');
+      if (raw && typeof raw === 'object') {
+        return {
+          deadzone: clamp(Number(raw.deadzone) || 0, 0, 0.45),
+          sensitivity: clamp(Number(raw.sensitivity) || 1, 0.4, 2.5),
+          invertY: !!raw.invertY,
+          rumble: raw.rumble !== false,
+        };
+      }
+    } catch (_) { /* ignore */ }
+    return def;
+  }
+  function saveGamepadTune() {
+    try { localStorage.setItem(STORAGE.gamepad, JSON.stringify(state.gamepadTune)); } catch (_) { /* ignore */ }
+  }
+  function renderGamepadTune() {
+    const t = state.gamepadTune;
+    if (els.hubGpDz) { els.hubGpDz.value = String(t.deadzone); els.hubGpDzVal.textContent = t.deadzone.toFixed(2); }
+    if (els.hubGpSens) { els.hubGpSens.value = String(t.sensitivity); els.hubGpSensVal.textContent = `${t.sensitivity.toFixed(2)}×`; }
+    if (els.hubGpInv) els.hubGpInv.checked = !!t.invertY;
+    if (els.hubGpRumble) els.hubGpRumble.checked = t.rumble !== false;
+  }
+
+  function openHub() {
+    renderHub();
+    renderGamepadTune();
+    refreshHub().catch(() => {});
+  }
+
+  async function refreshHub() {
+    const get = (p) => apiFetch(p).catch(() => null);
+    const [clients, games, targets, rec, host] = await Promise.all([
+      get('/api/clients'), get('/api/games'), get('/api/targets'), get('/api/recording'), get('/api/host/startup'),
+    ]);
+    if (clients) state.hub.clients = clients.clients || [];
+    if (games) state.hub.games = games.games || [];
+    if (targets) state.hub.targets = targets;
+    if (rec) { state.hub.recording = rec.recording || null; state.hub.recordings = rec.items || []; }
+    if (host) state.hub.startup = host;
+    renderHub();
+  }
+
+  function renderHub() {
+    renderHubRecordingStatus();
+    renderHubRecordings();
+    renderHubClients();
+    renderHubGames();
+    renderHubTargets();
+    renderHubHost();
+  }
+
+  function renderHubHost() {
+    if (!els.hubHostState) return;
+    const h = state.hub.startup;
+    if (!h) { els.hubHostState.textContent = '正在读取主机托管状态…'; return; }
+    els.hubHostState.textContent = `开机自启：${h.enabled ? '已开启' : '未开启'} · 串流时保持主机唤醒：${h.keep_awake ? '已生效' : '待连接'}`;
+    if (els.hubStartupBtn) els.hubStartupBtn.textContent = h.enabled ? '关闭开机自启' : '开启开机自启';
+  }
+
+  function renderHubRecordingStatus() {
+    if (!els.hubRecStatus) return;
+    const r = state.hub.recording || {};
+    if (r.recording) {
+      els.hubRecStatus.textContent = r.preparing
+        ? '准备录制：等待下一个关键帧…'
+        : `● 录制中 ${fmtDuration(r.duration_ms)} · ${fmtBytes(r.bytes)} · ${r.frames || 0} 帧`;
+      els.hubRecStatus.classList.add('rec-live');
+    } else {
+      const err = r.last_error ? ` · ${r.last_error}` : '';
+      els.hubRecStatus.textContent = `待机 · 可回放最近 ${Math.max(0, Math.round((r.replay_ms || 0) / 1000))} 秒${err}`;
+      els.hubRecStatus.classList.remove('rec-live');
+    }
+    if (els.hubRecStart) els.hubRecStart.disabled = !!r.recording;
+    if (els.hubRecStop) els.hubRecStop.disabled = !r.recording;
+  }
+
+  function renderHubRecordings() {
+    if (!els.hubRecList) return;
+    const items = state.hub.recordings || [];
+    if (!items.length) {
+      els.hubRecList.innerHTML = '<p class="hub-empty">还没有录制或回放文件。点击「保存最近 30 秒」立即生成一段 fMP4 回放。</p>';
+      return;
+    }
+    els.hubRecList.innerHTML = items.map((it) => {
+      const when = it.modified_ms ? new Date(it.modified_ms).toLocaleString() : '';
+      const href = withKey(`/api/recordings/${encodeURIComponent(it.name)}`);
+      return `<div class="hub-row">
+        <div class="hub-row-main"><b>${escHtml(it.name)}</b><span>${escHtml(when)} · ${fmtBytes(it.bytes)}</span></div>
+        <div class="hub-row-actions">
+          <a class="mini-btn" href="${href}" target="_blank" rel="noopener">播放</a>
+          <a class="mini-btn" href="${href}" download="${escHtml(it.name)}">下载</a>
+          <button class="mini-btn danger" type="button" data-hub="rec-delete" data-name="${escHtml(it.name)}">删除</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  function renderHubClients() {
+    if (!els.hubClients) return;
+    const list = state.hub.clients || [];
+    if (els.hubClientCount) els.hubClientCount.textContent = `${list.length} 个浏览器在线`;
+    if (!list.length) {
+      els.hubClients.innerHTML = '<p class="hub-empty">当前没有已连接的浏览器。</p>';
+      return;
+    }
+    els.hubClients.innerHTML = list.map((c) => {
+      const ua = String(c.user_agent || '').replace(/\s+/g, ' ');
+      const shortUa = ua.length > 64 ? `${ua.slice(0, 64)}…` : ua || '未知浏览器';
+      return `<div class="hub-row">
+        <div class="hub-row-main"><b>${escHtml(c.ip)} ${c.spectate ? '<span class="hub-tag">观战</span>' : ''}</b><span title="${escHtml(ua)}">${escHtml(shortUa)}</span></div>
+        <div class="hub-row-actions"><button class="mini-btn danger" type="button" data-hub="client-kick" data-id="${c.id}">断开</button></div>
+      </div>`;
+    }).join('');
+    const n = list.length;
+    if (els.hubClientCount) els.hubClientCount.textContent = `${n} 个浏览器在线`;
+  }
+
+  function renderHubGames() {
+    if (!els.hubGames) return;
+    const games = state.hub.games || [];
+    if (!games.length) {
+      els.hubGames.innerHTML = '<p class="hub-empty">游戏库为空。在下方输入 Windows 主机上的 .exe / 快捷方式路径即可添加。</p>';
+      return;
+    }
+    const running = state.running;
+    els.hubGames.innerHTML = games.map((g) => {
+      const isRunning = !!(running && running.game_id === g.id);
+      const cover = g.cover ? `<img class="hub-cover" src="${withKey(`/api/games/${encodeURIComponent(g.id)}/cover`)}" alt="">` : `<div class="hub-cover hub-cover-fallback">${escHtml((g.name || '?').slice(0, 1).toUpperCase())}</div>`;
+      const prof = g.profile && Object.keys(g.profile).length
+        ? `<span class="hub-tag">${g.profile.fps ? `${g.profile.fps} FPS` : ''}${g.profile.fps && g.profile.max_width ? ' · ' : ''}${g.profile.max_width ? `${g.profile.max_width}px` : ''}</span>`
+        : '';
+      return `<div class="hub-game ${isRunning ? 'is-running' : ''}">
+        ${cover}
+        <div class="hub-row-main">
+          <b>${escHtml(g.name)} ${isRunning ? '<span class="hub-tag live">运行中</span>' : ''} ${g.run_as_admin ? '<span class="hub-tag">管理员</span>' : ''} ${prof}</b>
+          <span title="${escHtml(g.path)}">${escHtml(g.path)}</span>
+        </div>
+        <div class="hub-row-actions">
+          ${isRunning
+            ? `<button class="mini-btn danger" type="button" data-hub="game-stop">停止</button>`
+            : `<button class="mini-btn primary" type="button" data-hub="game-launch" data-id="${escHtml(g.id)}">启动</button>`}
+          <button class="mini-btn" type="button" data-hub="game-admin" data-id="${escHtml(g.id)}">${g.run_as_admin ? '取消管理员' : '管理员启动'}</button>
+        </div>
+      </div>`;
+    }).join('');
+  }
+
+  function renderHubTargets() {
+    if (!els.hubTargets) return;
+    const data = state.hub.targets;
+    if (!data) { els.hubTargets.innerHTML = '<p class="hub-empty">正在读取采集目标…</p>'; return; }
+    const cur = state.target || data.current;
+    const isCur = (kind, key, val) => !!(cur && cur.kind === kind && cur[key] === val);
+    const monitors = (data.monitors || []).map((m) => {
+      const active = isCur('monitor', 'device', m.device);
+      return `<button type="button" class="hub-target ${active ? 'active' : ''}" data-hub="target-monitor" data-device="${escHtml(m.device)}">
+        <b>${active ? '● ' : ''}${escHtml(m.label)}</b><span>显示器 · ${escHtml(m.device)}</span>
+      </button>`;
+    }).join('');
+    const windows = (data.windows || []).slice(0, 60).map((w) => {
+      const active = isCur('window', 'hwnd', w.hwnd);
+      return `<button type="button" class="hub-target ${active ? 'active' : ''}" data-hub="target-window" data-hwnd="${w.hwnd}" data-pid="${w.pid}" data-title="${escHtml(w.title)}">
+        <b>${active ? '● ' : ''}${escHtml(w.title)}</b><span>${escHtml(w.process_name || '窗口')} · ${w.width}×${w.height}</span>
+      </button>`;
+    }).join('');
+    els.hubTargets.innerHTML = `<div class="hub-target-group"><h5>显示器</h5>${monitors || '<p class="hub-empty">未发现显示器</p>'}</div>
+      <div class="hub-target-group"><h5>窗口（${(data.windows || []).length}）</h5>${windows || '<p class="hub-empty">没有可采集的窗口</p>'}</div>`;
+  }
+
+  async function hubAction(act, btn) {
+    try {
+      if (act === 'rec-start') { await apiPost('/api/recording/start'); toast('已开始录制，等待关键帧写入'); }
+      else if (act === 'rec-stop') { const r = await apiPost('/api/recording/stop'); toast(r.recording && r.recording.last_saved ? `录制已保存：${r.recording.last_saved}` : '录制已停止'); }
+      else if (act === 'rec-replay') { const r = await apiPost('/api/recording/replay'); toast(`已保存最近 30 秒回放：${r.name}`, 3200); }
+      else if (act === 'rec-delete') { await apiFetch(`/api/recordings/${encodeURIComponent(btn.dataset.name)}`, { method: 'DELETE' }); toast('已删除录制文件'); }
+      else if (act === 'rec-refresh' || act === 'targets-refresh' || act === 'hub-refresh') { await refreshHub(); return; }
+      else if (act === 'client-kick') { await apiPost(`/api/clients/${encodeURIComponent(btn.dataset.id)}/disconnect`); toast('已断开该浏览器'); }
+      else if (act === 'clients-kick-all') { await apiPost('/api/clients/disconnect'); toast('已断开全部浏览器连接', 2800); }
+      else if (act === 'pair-rotate') {
+        const r = await apiPost('/api/pairing/rotate');
+        if (r.key) {
+          state.key = r.key;
+          try { localStorage.setItem(STORAGE.lastKey, r.key); } catch (_) { /* ignore */ }
+          try { history.replaceState(null, '', `?key=${encodeURIComponent(r.key)}`); } catch (_) { /* ignore */ }
+          if (els.hubPairResult) {
+            els.hubPairResult.hidden = false;
+            els.hubPairResult.innerHTML = `新配对码：<b>${escHtml(r.key)}</b><br>新链接：<code>${escHtml(r.url || '')}</code>`;
+          }
+          toast('已生成新的配对码与连接链接', 3000);
+        }
+      }
+      else if (act === 'startup-toggle') {
+        const next = !(state.hub.startup && state.hub.startup.enabled);
+        const r = await apiPost('/api/host/startup', { enabled: next });
+        state.hub.startup = Object.assign({ keep_awake: false }, state.hub.startup, { enabled: !!r.enabled });
+        toast(r.enabled ? '已开启开机自启（当前用户登录后自动运行）' : '已关闭开机自启');
+      }
+      else if (act === 'monitor-off') { await apiPost('/api/host/monitor-off'); toast('已发送关闭显示器指令；移动鼠标或按任意键可唤醒', 3200); }
+      else if (act === 'target-monitor') {
+        await apiPost('/api/target', { kind: 'monitor', device: btn.dataset.device });
+        toast('已切换采集目标到显示器');
+      }
+      else if (act === 'target-window') {
+        await apiPost('/api/target', { kind: 'window', hwnd: Number(btn.dataset.hwnd), pid: Number(btn.dataset.pid), title: btn.dataset.title || '' });
+        toast('已切换采集目标到窗口');
+      }
+      else if (act === 'game-launch') {
+        await apiPost(`/api/games/${encodeURIComponent(btn.dataset.id)}/launch`);
+        toast('已向 Windows 主机发送启动指令', 2800);
+        setTimeout(() => { refreshHub().catch(() => {}); }, 900);
+        return;
+      }
+      else if (act === 'game-stop') { await apiPost('/api/games/current/stop'); toast('已请求停止正在运行的游戏'); }
+      else if (act === 'game-admin') {
+        const g = (state.hub.games || []).find((x) => x.id === btn.dataset.id);
+        if (!g) return;
+        await apiFetch(`/api/games/${encodeURIComponent(g.id)}`, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ run_as_admin: !g.run_as_admin }),
+        });
+        toast(!g.run_as_admin ? '已设为以管理员身份启动（每次启动会弹出 UAC）' : '已取消管理员启动');
+      }
+      else if (act === 'game-add') {
+        const path = (els.hubGamePath && els.hubGamePath.value || '').trim();
+        const name = (els.hubGameName && els.hubGameName.value || '').trim();
+        if (!path) { toast('请填写 Windows 主机上的游戏路径，例如 D:\\Games\\Game\\game.exe'); return; }
+        const r = await apiPost('/api/games', { path, name: name || undefined });
+        toast(r.added ? `已添加游戏：${r.game.name}` : `游戏已在库中：${r.game.name}`);
+        if (els.hubGamePath) els.hubGamePath.value = '';
+        if (els.hubGameName) els.hubGameName.value = '';
+      }
+      else if (act === 'text-send' || act === 'clip-write') {
+        const text = (els.hubText && els.hubText.value) || '';
+        if (!text) { toast('请先输入要发送的文字'); return; }
+        if (act === 'text-send') { await apiPost('/api/text', { text }); toast('已把文字输入到主机当前焦点窗口'); }
+        else { await apiPost('/api/clipboard', { text }); toast('已写入主机 Windows 剪贴板'); }
+      }
+      else if (act === 'clip-read') {
+        const r = await apiFetch('/api/clipboard');
+        if (els.hubText) els.hubText.value = r.text || '';
+        toast('已读取主机剪贴板');
+      }
+      else if (act === 'text-clear') { if (els.hubText) els.hubText.value = ''; return; }
+    } catch (e) {
+      toast(e.message || '操作失败', 3200);
+      return;
+    }
+    if (act.startsWith('rec-') || act.startsWith('target-') || act.startsWith('game-') || act.startsWith('client') || act.startsWith('startup')) {
+      refreshHub().catch(() => {});
+    }
+  }
+
+  function bindHubEvents() {
+    if (!els.panelHub) return;
+    els.panelHub.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('[data-hub]') : null;
+      if (!btn) return;
+      ev.preventDefault();
+      hubAction(btn.dataset.hub, btn);
+    });
+    const tuneInput = (el, apply) => {
+      if (!el) return;
+      el.addEventListener('input', () => { apply(el); saveGamepadTune(); renderGamepadTune(); });
+      el.addEventListener('change', () => { apply(el); saveGamepadTune(); renderGamepadTune(); });
+    };
+    tuneInput(els.hubGpDz, (el) => { state.gamepadTune.deadzone = clamp(parseFloat(el.value) || 0, 0, 0.45); });
+    tuneInput(els.hubGpSens, (el) => { state.gamepadTune.sensitivity = clamp(parseFloat(el.value) || 1, 0.4, 2.5); });
+    tuneInput(els.hubGpInv, (el) => { state.gamepadTune.invertY = !!el.checked; });
+    tuneInput(els.hubGpRumble, (el) => { state.gamepadTune.rumble = !!el.checked; });
+  }
+
+  // ------------------------------------------------------------
   // Settings / panels / stats UI
   // ------------------------------------------------------------
   function updateSettingsLabels() {
@@ -3185,16 +3585,18 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       best = WIDTH_OPTIONS.slice(1).reduce((a, b) => (Math.abs(b - s.max_width) < Math.abs(a - s.max_width) ? b : a), WIDTH_OPTIONS[1]);
     }
     els.setWidth.value = String(best);
-    els.setFps.value = String(clampInt(s.fps, 15, 60));
+    els.setFps.value = String(clampInt(s.fps, 15, 120));
     els.setQuality.value = String(clampInt(s.quality, 40, 95));
+    if (els.setAutoBitrate) els.setAutoBitrate.checked = s.auto_bitrate !== false;
     updateSettingsLabels();
   }
 
   function readSettingsForm() {
     return {
-      fps: clampInt(els.setFps.value, 15, 60),
+      fps: clampInt(els.setFps.value, 15, 120),
       max_width: sanitizeWidth(els.setWidth.value),
       quality: clampInt(els.setQuality.value, 40, 95),
+      auto_bitrate: els.setAutoBitrate ? !!els.setAutoBitrate.checked : true,
     };
   }
 
@@ -3205,7 +3607,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     clearTimeout(configSendTimer);
     configSendTimer = setTimeout(() => {
       configSendTimer = 0;
-      sendJson({ type: 'config', fps: state.settings.fps, max_width: state.settings.max_width, quality: state.settings.quality });
+      sendJson({ type: 'config', fps: state.settings.fps, max_width: state.settings.max_width, quality: state.settings.quality, auto_bitrate: state.settings.auto_bitrate !== false });
     }, 180);
     updateStatsUi();
   }
@@ -3213,18 +3615,25 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   function applyPreset(name) {
     const p = PRESETS[name];
     if (!p) return;
-    state.settings = { fps: p.fps, max_width: p.max_width, quality: p.quality };
+    state.settings = { fps: p.fps, max_width: p.max_width, quality: p.quality, auto_bitrate: true };
     saveSettings();
     setSettingsForm(state.settings);
     clearTimeout(configSendTimer);
     configSendTimer = 0;
-    sendJson({ type: 'config', fps: p.fps, max_width: p.max_width, quality: p.quality });
+    sendJson({ type: 'config', fps: p.fps, max_width: p.max_width, quality: p.quality, auto_bitrate: true });
     updateStatsUi();
   }
 
+  function panelsOpen() {
+    return !!(state.panels.settings || state.panels.help || state.panels.hub);
+  }
+
   function syncPanelButtons() {
-    els.btnSettings.classList.toggle('active', state.panels.settings);
-    els.btnHelp.classList.toggle('active', state.panels.help);
+    if (els.btnSettings) els.btnSettings.classList.toggle('active', state.panels.settings);
+    if (els.btnHelp) els.btnHelp.classList.toggle('active', state.panels.help);
+    if (els.btnHub) els.btnHub.classList.toggle('active', state.panels.hub);
+    // Touch controls must not stay tappable under / beside an open bottom sheet.
+    document.body.classList.toggle('panel-open', panelsOpen());
   }
 
   function togglePanel(name) {
@@ -3236,6 +3645,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       state.panels[name] = true;
       els.panelSettings.hidden = name !== 'settings';
       els.panelHelp.hidden = name !== 'help';
+      if (els.panelHub) els.panelHub.hidden = name !== 'hub';
+      if (name === 'hub') openHub();
     }
     syncPanelButtons();
     if (!next) {
@@ -3246,11 +3657,13 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   }
 
   function closePanels(keepFocusControl = false) {
-    const had = state.panels.settings || state.panels.help;
+    const had = panelsOpen();
     state.panels.settings = false;
     state.panels.help = false;
+    state.panels.hub = false;
     if (els.panelSettings) els.panelSettings.hidden = true;
     if (els.panelHelp) els.panelHelp.hidden = true;
+    if (els.panelHub) els.panelHub.hidden = true;
     if (els.btnSettings) syncPanelButtons();
     if (had && !keepFocusControl && !state.touchUi && state.screen === 'stream' && state.input.enabled && state.mouseMode === 'desktop' && !state.reconnecting) {
       try { els.canvas.focus({ preventScroll: true }); } catch (_) { /* ignore */ }
@@ -3365,8 +3778,15 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     }
   }
 
+  function syncSpectateUi() {
+    document.body.classList.toggle('is-spectating', !!state.spectate);
+    if (els.spectateBadge) els.spectateBadge.hidden = !state.spectate;
+    if (els.btnControl) els.btnControl.hidden = !!state.spectate;
+  }
+
   function updateControlUi() {
     const touch = state.touchUi;
+    if (els.btnControl) els.btnControl.hidden = !!state.spectate;
     const lockedMode = state.mouseMode === 'locked';
     els.modeButtons.forEach((b) => b.classList.toggle('active', b.dataset.mode === state.mouseMode));
     syncTouchModeUi();
@@ -3447,7 +3867,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         showStageStatus('loading', '正在接收主机画面…', '首帧即将到达 · 正在建立 H.264 低延迟串流');
       } else {
         els.stageStatus.hidden = true;
-        showControl = !state.input.enabled && state.connected && !state.reconnecting;
+        showControl = !state.spectate && !state.input.enabled && state.connected && !state.reconnecting;
       }
     } else if (st === 'starting' || st === 'idle') {
       showStageStatus('loading', st === 'starting' ? '正在切换采集目标…' : '正在启动画面采集…', c.message || '请稍候');
@@ -3531,7 +3951,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     els.modeButtons.forEach((b) => b.addEventListener('click', () => setMouseMode(b.dataset.mode)));
     els.btnSettings.addEventListener('click', () => togglePanel('settings'));
     els.btnHelp.addEventListener('click', () => togglePanel('help'));
+    if (els.btnHub) els.btnHub.addEventListener('click', () => togglePanel('hub'));
     els.closePanelButtons.forEach((b) => b.addEventListener('click', () => closePanels()));
+    bindHubEvents();
 
     // Mobile touch controls: virtual gamepad
     els.vgButtons.forEach((b) => {
@@ -3589,16 +4011,16 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
 
     // Panels: clicking outside closes them
     document.addEventListener('mousedown', (ev) => {
-      if (!(state.panels.settings || state.panels.help)) return;
+      if (!panelsOpen()) return;
       const t = ev.target;
-      if (t && t.closest && t.closest('#panel-settings, #panel-help, #btn-settings, #btn-help')) return;
+      if (t && t.closest && t.closest('#panel-settings, #panel-help, #panel-hub, #btn-settings, #btn-help, #btn-hub')) return;
       closePanels();
     }, true);
     // Mobile menu sheet: any press outside the sheet or its toggle closes it
     document.addEventListener('pointerdown', (ev) => {
       if (!state.mobileDockOpen) return;
       const t = ev.target;
-      if (t && t.closest && t.closest('#dock-wrap, #btn-mobile-menu, #panel-settings, #panel-help')) return;
+      if (t && t.closest && t.closest('#dock-wrap, #btn-mobile-menu, #panel-settings, #panel-help, #panel-hub')) return;
       closeMobileDock();
     }, true);
 
@@ -3608,6 +4030,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       el.addEventListener('change', scheduleConfigSend);
     });
     els.presetButtons.forEach((b) => b.addEventListener('click', () => applyPreset(b.dataset.preset)));
+    if (els.setAutoBitrate) els.setAutoBitrate.addEventListener('change', scheduleConfigSend);
     els.setSens.addEventListener('input', () => {
       state.sensitivity = clamp(parseFloat(els.setSens.value) || 1, 0.3, 3);
       els.valSens.textContent = `${state.sensitivity.toFixed(2)}×`;
@@ -3668,6 +4091,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       if (document.hidden && state.screen === 'stream') {
         releaseInputLocal();
         if (state.connected) sendReleaseAll();
+      } else if (!document.hidden && state.screen === 'stream' && state.connected) {
+        requestWakeLock();
       }
     });
     window.addEventListener('pagehide', () => {
@@ -3692,6 +4117,28 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   // ------------------------------------------------------------
   // Main loops & init
   // ------------------------------------------------------------
+  let wakeLock = null;
+  async function requestWakeLock() {
+    if (!('wakeLock' in navigator) || wakeLock || document.hidden) return;
+    if (state.screen !== 'stream' || !state.connected) return;
+    try {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } catch (_) { wakeLock = null; }
+  }
+  function releaseWakeLock() {
+    if (!wakeLock) return;
+    try { wakeLock.release(); } catch (_) { /* ignore */ }
+    wakeLock = null;
+  }
+  function registerPwa() {
+    if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+    // Only the HTTPS / localhost shell is cacheable; LAN HTTP still works normally without an SW.
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    });
+  }
+
   function frameLoop(now) {
     requestAnimationFrame(frameLoop);
     if (state.screen !== 'stream') return;
@@ -3701,6 +4148,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
 
   function init() {
     cacheEls();
+    registerPwa();
     updateConnectHost();
     bindVideoFrameStats();
 
@@ -3721,6 +4169,12 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
 
     state.settings = loadSettings();
     setSettingsForm(state.settings);
+    state.gamepadTune = loadGamepadTune();
+    renderGamepadTune();
+
+    const earlyParams = new URLSearchParams(location.search);
+    state.spectate = earlyParams.get('spectate') === '1' || earlyParams.get('spectate') === 'true';
+    syncSpectateUi();
 
     bindEvents();
     els.screenStream.hidden = true;
@@ -3729,6 +4183,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     refreshUi();
 
     const params = new URLSearchParams(location.search);
+    state.spectate = params.get('spectate') === '1' || params.get('spectate') === 'true';
+    syncSpectateUi();
     const urlKey = normalizeCode(params.get('key') || '');
     const lastKey = normalizeCode(localStorage.getItem(STORAGE.lastKey) || '');
     if (urlKey) {
@@ -3766,6 +4222,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         targetKbps: Number(state.capture.bitrate_kbps) || 0,
         adaptiveScale: Number(state.capture.adaptive_scale) || 1,
         congestionEvents: Number(state.capture.congestion_events) || 0,
+        autoBitrate: state.settings.auto_bitrate !== false,
+        spectate: !!state.spectate,
+        gamepadTune: Object.assign({}, state.gamepadTune),
+        rumble: { packets: rumbleRuntime.packets, active: !!rumbleRuntime.active, left: rumbleRuntime.lastLeft, right: rumbleRuntime.lastRight },
+        recording: state.hub.recording || null,
         resyncs: perf.resyncCount || 0,
         input: {
           queueMs: Math.round((Number(state.input.queueMs) || 0) * 100) / 100,

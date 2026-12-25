@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use tokio::sync::{broadcast, watch};
 use crate::capture::CaptureManager;
 use crate::input::InputController;
 use crate::library;
+use crate::recorder::Recorder;
 use crate::models::{
     CaptureTarget, EncoderConfig, GamepadBackend, GamepadMode, GameEntry, RunningGame, Settings,
 };
@@ -39,6 +40,15 @@ pub enum AuthError {
     RateLimited,
 }
 
+#[derive(Clone, Debug)]
+pub struct ClientInfo {
+    pub id: u64,
+    pub ip: String,
+    pub user_agent: String,
+    pub connected_at_ms: u64,
+    pub spectate: bool,
+}
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub settings: RwLock<Settings>,
@@ -48,7 +58,12 @@ pub struct AppState {
     pub capture: Arc<CaptureManager>,
     pub audio: Arc<crate::audio::AudioStream>,
     pub input: Arc<InputController>,
+    pub recorder: Arc<Recorder>,
     pub clients: AtomicUsize,
+    pub client_list: Mutex<HashMap<u64, ClientInfo>>,
+    next_client_id: AtomicU64,
+    /// Broadcasts a single client id to disconnect; handle_socket watches this alongside `kick_tx`.
+    pub kick_one_tx: broadcast::Sender<u64>,
     pub events: broadcast::Sender<String>,
     pub kick_tx: watch::Sender<u64>,
     pub running: RwLock<Option<RunningGame>>,
@@ -76,6 +91,7 @@ impl AppState {
         let games = library::load_games(&data_dir);
         let (events, _) = broadcast::channel::<String>(256);
         let (kick_tx, _) = watch::channel(0u64);
+        let (kick_one_tx, _) = broadcast::channel::<u64>(32);
 
         let default_target = winutil::primary_monitor_info()
             .map(|m| CaptureTarget::Monitor { device: m.id })
@@ -90,6 +106,11 @@ impl AppState {
         ));
         let input = Arc::new(InputController::new(settings.gamepad_mode));
         let audio = crate::audio::AudioStream::start();
+        let recorder = Recorder::start(
+            data_dir.join("recordings"),
+            events.clone(),
+            capture.subscribe_stream(),
+        );
 
         Arc::new(Self {
             data_dir,
@@ -104,7 +125,11 @@ impl AppState {
             capture,
             audio,
             input,
+            recorder,
             clients: AtomicUsize::new(0),
+            client_list: Mutex::new(HashMap::new()),
+            next_client_id: AtomicU64::new(1),
+            kick_one_tx,
             events,
             kick_tx,
             running: RwLock::new(None),
@@ -284,6 +309,50 @@ impl AppState {
         let _ = self.kick_tx.send(current.wrapping_add(1));
     }
 
+    pub fn register_client(&self, ip: String, user_agent: String, spectate: bool) -> u64 {
+        let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        self.client_list.lock().insert(
+            id,
+            ClientInfo {
+                id,
+                ip,
+                user_agent,
+                connected_at_ms: library::now_ms() as u64,
+                spectate,
+            },
+        );
+        id
+    }
+
+    pub fn unregister_client(&self, id: u64) {
+        self.client_list.lock().remove(&id);
+    }
+
+    pub fn clients_json(&self) -> Vec<Value> {
+        let mut list: Vec<ClientInfo> = self.client_list.lock().values().cloned().collect();
+        list.sort_by_key(|c| c.id);
+        list.into_iter()
+            .map(|c| {
+                serde_json::json!({
+                    "id": c.id,
+                    "ip": c.ip,
+                    "user_agent": c.user_agent,
+                    "connected_at_ms": c.connected_at_ms,
+                    "spectate": c.spectate,
+                })
+            })
+            .collect()
+    }
+
+    /// Disconnect one browser client (by id from `/api/clients`). Returns false if unknown.
+    pub fn disconnect_client(&self, id: u64) -> bool {
+        if !self.client_list.lock().contains_key(&id) {
+            return false;
+        }
+        let _ = self.kick_one_tx.send(id);
+        true
+    }
+
     // ------------------------------------------------------------------
     // Capture target control
     // ------------------------------------------------------------------
@@ -336,7 +405,28 @@ impl AppState {
         }
 
         let baseline = winutil::window_baseline();
-        let launched = winutil::launch_process(&game.path, &game.args, &game.working_dir)?;
+        let launched = winutil::launch_process(&game.path, &game.args, &game.working_dir, game.run_as_admin)?;
+        // Per-game profile: temporarily override the live stream settings for this session.
+        let mut restore_config: Option<EncoderConfig> = None;
+        if let Some(profile) = game.profile.as_ref() {
+            if !profile.is_empty() {
+                let before = self.capture.config();
+                let mut next = before;
+                if let Some(fps) = profile.fps {
+                    next.fps = fps;
+                }
+                if let Some(w) = profile.max_width {
+                    next.max_width = w;
+                }
+                if let Some(q) = profile.quality {
+                    next.quality = q;
+                }
+                let applied = self.set_live_config(next);
+                if applied != before {
+                    restore_config = Some(before);
+                }
+            }
+        }
         {
             let mut games = self.games.write();
             if let Some(g) = games.iter_mut().find(|g| g.id == id) {
@@ -360,7 +450,7 @@ impl AppState {
         let _ = std::thread::Builder::new()
             .name("luma-game-tracker".to_string())
             .spawn(move || {
-                state.track_running_game(running, auto_capture, baseline);
+                state.track_running_game(running, auto_capture, baseline, restore_config);
             });
         Ok(())
     }
@@ -370,10 +460,18 @@ impl AppState {
         running: RunningGame,
         auto_capture: bool,
         baseline: HashSet<i64>,
+        restore_config: Option<EncoderConfig>,
     ) {
         let mut target_hwnd: Option<i64> = None;
         let mut ticks: u32 = 0;
         let mut died_at: Option<u32> = None;
+        let mut restore_config = restore_config;
+        let restore_profile = |state: &AppState, restore: &mut Option<EncoderConfig>| {
+            if let Some(base) = restore.take() {
+                state.set_live_config(base);
+                tracing::info!("per-game stream profile restored");
+            }
+        };
         let restore_monitor_if_tracked = |target_hwnd: Option<i64>| {
             let is_tracked = match (self.capture.target(), target_hwnd) {
                 (Some(CaptureTarget::Window { hwnd, .. }), Some(tracked)) => hwnd == tracked,
@@ -400,6 +498,7 @@ impl AppState {
             if !still_current {
                 // The game was stopped through the UI/API before the tracker noticed the exit.
                 restore_monitor_if_tracked(target_hwnd);
+                restore_profile(&self, &mut restore_config);
                 break;
             }
 
@@ -476,6 +575,7 @@ impl AppState {
                     }
                 }
                 restore_monitor_if_tracked(target_hwnd);
+                restore_profile(&self, &mut restore_config);
                 break;
             }
         }

@@ -1596,8 +1596,8 @@ impl LauncherApp {
                     section_title(ui, "串流画质", Some("主机默认值；浏览器端也可以在「画质」面板里临时调整"));
                     settings_label_row(ui, "目标帧率", &format!("{} FPS", self.settings_draft.fps));
                     ui.spacing_mut().slider_width = (ui.available_width() - 6.0).max(120.0);
-                    ui.add(egui::Slider::new(&mut self.settings_draft.fps, 15..=60).show_value(false));
-                    quick_pick_row(ui, "常用", &[("30 FPS", 30), ("45 FPS", 45), ("60 FPS", 60)], self.settings_draft.fps, |v| {
+                    ui.add(egui::Slider::new(&mut self.settings_draft.fps, 15..=120).show_value(false));
+                    quick_pick_row(ui, "常用", &[("30 FPS", 30), ("60 FPS", 60), ("120 FPS", 120)], self.settings_draft.fps, |v| {
                         self.settings_draft.fps = v;
                     });
                     ui.add_space(10.0);

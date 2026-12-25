@@ -30,6 +30,36 @@ pub struct GameEntry {
     pub play_count: u32,
     #[serde(default = "default_true")]
     pub auto_capture: bool,
+    /// Launch through UAC (`runas`) so anti-cheat / elevated games start correctly.
+    #[serde(default)]
+    pub run_as_admin: bool,
+    /// Optional per-game streaming profile applied automatically when the game launches.
+    #[serde(default)]
+    pub profile: Option<GameProfile>,
+}
+
+/// Per-game stream overrides. Missing fields keep the current live configuration.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GameProfile {
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub max_width: Option<u32>,
+    #[serde(default)]
+    pub quality: Option<u8>,
+}
+
+impl GameProfile {
+    pub fn sanitize(mut self) -> Self {
+        self.fps = self.fps.map(|v| v.clamp(15, 120));
+        self.max_width = self.max_width.map(sanitize_width);
+        self.quality = self.quality.map(|v| v.clamp(40, 95));
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fps.is_none() && self.max_width.is_none() && self.quality.is_none()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -68,6 +98,8 @@ pub struct Settings {
     pub auto_capture_game: bool,
     pub minimize_on_launch: bool,
     pub gamepad_mode: GamepadMode,
+    #[serde(default = "default_true")]
+    pub auto_bitrate: bool,
 }
 
 impl Default for Settings {
@@ -81,6 +113,7 @@ impl Default for Settings {
             auto_capture_game: true,
             minimize_on_launch: true,
             gamepad_mode: GamepadMode::Auto,
+            auto_bitrate: true,
         }
     }
 }
@@ -90,7 +123,7 @@ impl Settings {
         if self.port == 0 {
             self.port = 8765;
         }
-        self.fps = self.fps.clamp(15, 60);
+        self.fps = self.fps.clamp(15, 120);
         self.stream_width = sanitize_width(self.stream_width);
         self.jpeg_quality = self.jpeg_quality.clamp(40, 95);
     }
@@ -109,6 +142,9 @@ pub struct EncoderConfig {
     pub fps: u32,
     pub max_width: u32,
     pub quality: u8,
+    /// Host-side adaptive bitrate (ABR). When disabled the configured CBR target is held.
+    #[serde(default = "default_true")]
+    pub auto_bitrate: bool,
 }
 
 impl Default for EncoderConfig {
@@ -117,6 +153,7 @@ impl Default for EncoderConfig {
             fps: 60,
             max_width: 1920,
             quality: 85,
+            auto_bitrate: true,
         }
     }
 }
@@ -127,11 +164,12 @@ impl EncoderConfig {
             fps: s.fps,
             max_width: s.stream_width,
             quality: s.jpeg_quality,
+            auto_bitrate: s.auto_bitrate,
         }
     }
 
     pub fn sanitize(mut self) -> Self {
-        self.fps = self.fps.clamp(15, 60);
+        self.fps = self.fps.clamp(15, 120);
         self.max_width = sanitize_width(self.max_width);
         self.quality = self.quality.clamp(40, 95);
         self

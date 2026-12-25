@@ -1,0 +1,20 @@
+{
+  "name": "LumaPlay · 局域网串流",
+  "short_name": "LumaPlay",
+  "description": "把 Windows 11 主机变成私人云游戏主机：仅用浏览器即可局域网串流游戏，支持键盘、鼠标、手柄与移动端触控。",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["fullscreen", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#070912",
+  "theme_color": "#070912",
+  "lang": "zh-CN",
+  "categories": ["games", "entertainment"],
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

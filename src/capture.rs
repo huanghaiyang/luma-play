@@ -145,6 +145,7 @@ impl CaptureSnapshot {
             "quality": cfg.quality,
             "adaptive_scale": (self.adaptive_scale * 100.0).round() / 100.0,
             "congestion_events": self.congestion_events,
+            "auto_bitrate": cfg.auto_bitrate,
         })
     }
 }
@@ -194,9 +195,9 @@ impl AdaptiveRate {
 
     fn tick(&mut self, now: Instant) -> f32 {
         if self.scale < 1.0 {
-            let quiet = self.last_congestion.map(|t| now.duration_since(t) >= Duration::from_secs(6)).unwrap_or(true);
+            let quiet = self.last_congestion.map(|t| now.duration_since(t) >= Duration::from_secs(5)).unwrap_or(true);
             if quiet && now.duration_since(self.last_step) >= Duration::from_millis(500) {
-                self.scale = (self.scale + 0.04).min(1.0);
+                self.scale = (self.scale + 0.05).min(1.0);
                 self.last_step = now;
             }
         }
@@ -281,6 +282,11 @@ impl CaptureShared {
     }
 
     fn adaptive_tick(&self) -> (f32, u64) {
+        let cfg = self.config_snapshot();
+        if !cfg.auto_bitrate {
+            let state = self.adaptive.lock();
+            return (1.0, state.congestion_events);
+        }
         let now = Instant::now();
         let mut state = self.adaptive.lock();
         let before = state.scale;
@@ -298,6 +304,9 @@ impl CaptureShared {
     /// A client's broadcast receiver lagged behind: the link cannot keep up with the
     /// configured bitrate. Step the encoder target down for all clients.
     fn note_congestion(&self) -> f32 {
+        if !self.config_snapshot().auto_bitrate {
+            return 1.0;
+        }
         let now = Instant::now();
         let mut state = self.adaptive.lock();
         let changed = state.note_congestion(now);
@@ -666,7 +675,7 @@ impl VideoFrameEncoder {
         if dw == 0 || dh == 0 || dw > u16::MAX as u32 || dh > u16::MAX as u32 {
             return Err(format!("不支持的画面尺寸 {}×{}", sw, sh));
         }
-        let fps = cfg.fps.clamp(15, 60);
+        let fps = cfg.fps.clamp(15, 120);
         let base_bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
         let bitrate = ((base_bitrate as f64 * bitrate_scale as f64).round() as u32).max(300_000);
         self.ensure_encoder(dw, dh, fps, bitrate, next_stream_id, force_reset)?;
@@ -721,7 +730,7 @@ impl VideoFrameEncoder {
         if dw == 0 || dh == 0 || dw > u16::MAX as u32 || dh > u16::MAX as u32 || nv12.len() < expected {
             return Err(format!("NV12 画面尺寸无效：{dw}×{dh}, {} bytes", nv12.len()));
         }
-        let fps = cfg.fps.clamp(15, 60);
+        let fps = cfg.fps.clamp(15, 120);
         let base_bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
         let bitrate = ((base_bitrate as f64 * bitrate_scale as f64).round() as u32).max(300_000);
         self.ensure_encoder(dw, dh, fps, bitrate, next_stream_id, force_reset)?;
@@ -811,7 +820,7 @@ impl EncodeWorker {
         // still rejecting 75 Hz+ sources that exceed the configured limit.
         if active {
             if let Some(last) = self.last_encode {
-                let interval = Duration::from_secs_f64(1.0 / cfg.fps.clamp(15, 60) as f64);
+                let interval = Duration::from_secs_f64(1.0 / cfg.fps.clamp(15, 120) as f64);
                 let tolerance = Duration::from_millis(3).min(interval.mul_f64(0.2));
                 if last.elapsed() + tolerance < interval {
                     return Some(data);
@@ -1605,6 +1614,7 @@ mod tests {
             fps: 60,
             max_width: 640,
             quality: 70,
+            auto_bitrate: true,
         };
         let next_id = AtomicU32::new(0);
         let mut enc = VideoFrameEncoder::new();

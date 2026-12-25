@@ -378,6 +378,49 @@ async function main() {
   await sleep(250);
   const help = await evaluate(`(() => { const p = document.querySelector('#panel-help'); return { hidden: p.hidden, backend: document.querySelector('#help-backend-label')?.textContent, rows: document.querySelectorAll('#mapping-grid > *').length }; })()`);
   check('help panel opens with mapping info', !help.hidden && help.rows > 0, JSON.stringify(help));
+  await clickSelector('#panel-help [data-close-panel]');
+  await sleep(150);
+
+  // Host hub panel: library, targets, recording, host controls, clients, text, gamepad tune.
+  await clickSelector('#btn-hub');
+  await sleep(300);
+  const hub = await waitFor(async () => {
+    const v = await evaluate(`(() => {
+      const p = document.querySelector('#panel-hub');
+      const r = p.getBoundingClientRect();
+      return {
+        hidden: p.hidden, rect: [r.x, r.y, r.width, r.height],
+        targets: document.querySelectorAll('#hub-targets .hub-target').length,
+        host: document.querySelector('#hub-host-state')?.textContent || '',
+        clients: document.querySelector('#hub-client-count')?.textContent || '',
+        rec: document.querySelector('#hub-rec-status')?.textContent || '',
+        gamesHtml: document.querySelector('#hub-games')?.innerHTML.length || 0,
+        hasRecStart: !!document.querySelector('#hub-rec-start'),
+        hasStartup: !!document.querySelector('#hub-startup-btn'),
+        hasGp: !!document.querySelector('#hub-gp-dz'),
+      };
+    })()`);
+    return v.targets > 0 && /开机自启/.test(v.host) ? v : null;
+  }, 5000, 'hub panel populated');
+  check('hub panel opens and loads targets/host/clients/recording', !hub.hidden && hub.rect[2] > 300 && hub.targets > 0 && hub.hasRecStart && hub.hasStartup && hub.hasGp && hub.clients.length > 0 && hub.rec.length > 0 && hub.gamesHtml > 0, JSON.stringify(hub));
+  const gp = await evaluate(`(() => {
+    const inp = document.querySelector('#hub-gp-dz');
+    inp.value = '0.2'; inp.dispatchEvent(new Event('input', { bubbles: true }));
+    const t = window.__lumaMetrics().gamepadTune;
+    const saved = JSON.parse(localStorage.getItem('lumaplay.gamepad.v1') || 'null');
+    const out = { tune: t, saved, label: document.querySelector('#hub-gp-dz-val')?.textContent };
+    inp.value = '0.08'; inp.dispatchEvent(new Event('input', { bubbles: true }));
+    return out;
+  })()`);
+  check('hub gamepad tuning updates live metrics + localStorage', Math.abs((gp.tune?.deadzone ?? -1) - 0.2) < 1e-6 && Math.abs((gp.saved?.deadzone ?? -1) - 0.2) < 1e-6 && gp.label === '0.20', JSON.stringify(gp));
+  if (args['hub-shot']) {
+    await evaluate(`(() => { try { document.getAnimations().forEach(a => a.finish()); } catch (_) {} })()`);
+    await sleep(150);
+    const hs = path.resolve(args['hub-shot']);
+    fs.mkdirSync(path.dirname(hs), { recursive: true });
+    await captureShot(hs);
+    console.log('saved screenshot:', hs);
+  }
 
   check('no browser JS errors', jsErrors.length === 0, jsErrors.slice(0, 4).join(' | '));
 }

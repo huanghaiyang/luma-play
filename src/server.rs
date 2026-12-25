@@ -29,6 +29,11 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 const FAVICON_SVG: &str = include_str!("../web/favicon.svg");
+const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
+const SW_JS: &str = include_str!("../web/sw.js");
+const ICON_192: &[u8] = include_bytes!("../web/icon-192.png");
+const ICON_512: &[u8] = include_bytes!("../web/icon-512.png");
+const APPLE_ICON: &[u8] = include_bytes!("../web/apple-touch-icon.png");
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -36,16 +41,36 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/assets/app.js", get(app_js))
         .route("/assets/style.css", get(style_css))
         .route("/favicon.svg", get(favicon))
+        .route("/manifest.webmanifest", get(manifest))
+        .route("/sw.js", get(service_worker))
+        .route("/icon-192.png", get(icon_192))
+        .route("/icon-512.png", get(icon_512))
+        .route("/apple-touch-icon.png", get(apple_icon))
         .route("/api/connect", get(api_connect))
         .route("/api/status", get(api_status))
         .route("/api/games", get(api_games).post(api_add_game))
         .route("/api/games/{id}", patch(api_update_game).delete(api_delete_game))
         .route("/api/games/{id}/launch", post(api_launch_game))
         .route("/api/games/{id}/stop", post(api_stop_game))
+        .route("/api/games/{id}/cover", get(api_game_cover))
+        .route("/api/targets", get(api_targets))
         .route("/api/target", post(api_set_target))
         .route("/api/config", post(api_set_config))
         .route("/api/capture", post(api_set_capture))
         .route("/api/clients/disconnect", post(api_kick_clients))
+        .route("/api/clients", get(api_clients))
+        .route("/api/clients/{id}/disconnect", post(api_kick_client))
+        .route("/api/pairing/rotate", post(api_rotate_pairing))
+        .route("/api/host/startup", get(api_startup_get).post(api_startup_set))
+        .route("/api/host/monitor-off", post(api_monitor_off))
+        .route("/api/recording", get(api_recording_status))
+        .route("/api/recording/start", post(api_recording_start))
+        .route("/api/recording/stop", post(api_recording_stop))
+        .route("/api/recording/replay", post(api_recording_replay))
+        .route("/api/recordings", get(api_recordings_list))
+        .route("/api/recordings/{name}", get(api_recording_file).delete(api_recording_delete))
+        .route("/api/clipboard", get(api_clipboard_get).post(api_clipboard_set))
+        .route("/api/text", post(api_send_text))
         .route("/api/ws", get(ws_handler))
         .route("/api/input", get(input_ws_handler))
         .with_state(state)
@@ -76,6 +101,31 @@ async fn favicon() -> Response {
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
     resp
+}
+fn bytes_response(body: &'static [u8], content_type: &'static str, cache: &'static str) -> Response {
+    let mut resp = body.into_response();
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    resp
+}
+async fn manifest() -> Response {
+    asset_response(MANIFEST, "application/manifest+json; charset=utf-8")
+}
+async fn service_worker() -> Response {
+    let mut resp = ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], SW_JS).into_response();
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut()
+        .insert("service-worker-allowed", HeaderValue::from_static("/"));
+    resp
+}
+async fn icon_192() -> Response {
+    bytes_response(ICON_192, "image/png", "public, max-age=86400")
+}
+async fn icon_512() -> Response {
+    bytes_response(ICON_512, "image/png", "public, max-age=86400")
+}
+async fn apple_icon() -> Response {
+    bytes_response(APPLE_ICON, "image/png", "public, max-age=86400")
 }
 
 // ----------------------------------------------------------------------
@@ -324,6 +374,355 @@ async fn api_kick_clients(
     Json(json!({"ok": true})).into_response()
 }
 
+async fn api_game_cover(
+    State(state): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    let cover = state
+        .games
+        .read()
+        .iter()
+        .find(|g| g.id == id)
+        .and_then(|g| g.cover.clone());
+    let Some(filename) = cover else {
+        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "没有封面"}))).into_response();
+    };
+    let path = crate::library::cover_path(&state.data_dir, &filename);
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "封面文件不存在"}))).into_response();
+    };
+    let ct = match path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        _ => "image/png",
+    };
+    let mut resp = bytes.into_response();
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+    resp
+}
+
+async fn api_targets(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    let current = state.capture.target();
+    let monitors: Vec<Value> = winutil::list_monitors()
+        .into_iter()
+        .map(|m| {
+            json!({
+                "kind": "monitor",
+                "device": m.id,
+                "label": m.label(),
+                "name": m.name,
+                "width": m.width,
+                "height": m.height,
+                "primary": m.primary,
+            })
+        })
+        .collect();
+    let mut windows: Vec<Value> = winutil::list_windows()
+        .into_iter()
+        .map(|w| {
+            json!({
+                "kind": "window",
+                "hwnd": w.hwnd,
+                "pid": w.pid,
+                "title": w.title,
+                "process_name": w.process_name,
+                "width": w.width,
+                "height": w.height,
+            })
+        })
+        .collect();
+    windows.truncate(80);
+    Json(json!({"ok": true, "current": current, "monitors": monitors, "windows": windows})).into_response()
+}
+
+async fn api_clients(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    Json(json!({"ok": true, "clients": state.clients_json()})).into_response()
+}
+
+async fn api_kick_client(
+    State(state): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    let Ok(id) = id.parse::<u64>() else {
+        return bad_request("无效的客户端编号");
+    };
+    if state.disconnect_client(id) {
+        Json(json!({"ok": true})).into_response()
+    } else {
+        (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "客户端不存在或已断开"}))).into_response()
+    }
+}
+
+async fn api_rotate_pairing(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    let key = state.refresh_pairing_code();
+    Json(json!({"ok": true, "key": key, "url": state.primary_url(), "urls": state.urls()})).into_response()
+}
+
+async fn api_startup_get(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    let enabled = tokio::task::spawn_blocking(winutil::startup_enabled).await.unwrap_or(false);
+    Json(json!({"ok": true, "enabled": enabled, "keep_awake": winutil::stream_keep_awake_active()})).into_response()
+}
+
+async fn api_startup_set(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    let enabled = body.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    match tokio::task::spawn_blocking(move || winutil::set_startup_enabled(enabled)).await {
+        Ok(Ok(now)) => Json(json!({"ok": true, "enabled": now})).into_response(),
+        Ok(Err(e)) => bad_request(e),
+        Err(e) => bad_request(format!("系统调用失败：{e}")),
+    }
+}
+
+async fn api_monitor_off(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    // Small delay lets the HTTP response reach the browser before the display sleeps.
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        winutil::turn_off_monitor();
+    });
+    Json(json!({"ok": true})).into_response()
+}
+
+async fn api_recording_status(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    Json(json!({
+        "ok": true,
+        "recording": state.recorder.status_json(),
+        "items": state.recorder.list_recordings(),
+    }))
+    .into_response()
+}
+
+async fn api_recording_start(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    match state.recorder.start_recording() {
+        Ok(rec) => Json(json!({"ok": true, "recording": rec})).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn api_recording_stop(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    match state.recorder.stop_recording() {
+        Ok(rec) => Json(json!({"ok": true, "recording": rec})).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn api_recording_replay(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    match state.recorder.save_replay() {
+        Ok(name) => Json(json!({
+            "ok": true,
+            "name": name,
+            "url": format!("/api/recordings/{name}"),
+            "recording": state.recorder.status_json(),
+        }))
+        .into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn api_recordings_list(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    Json(json!({"ok": true, "items": state.recorder.list_recordings(), "recording": state.recorder.status_json()}))
+        .into_response()
+}
+
+async fn api_recording_file(
+    State(state): State<Arc<AppState>>,
+    AxPath(name): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    let Some(path) = state.recorder.file_path(&name) else {
+        return bad_request("无效的文件名");
+    };
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "录制文件不存在"}))).into_response();
+    };
+    let mut resp = bytes.into_response();
+    resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    resp.headers_mut()
+        .insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn api_recording_delete(
+    State(state): State<Arc<AppState>>,
+    AxPath(name): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    match state.recorder.delete_recording(&name) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn api_clipboard_get(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    match tokio::task::spawn_blocking(winutil::read_clipboard_text).await {
+        Ok(Ok(text)) => Json(json!({"ok": true, "text": text})).into_response(),
+        Ok(Err(e)) => bad_request(e),
+        Err(e) => bad_request(format!("读取剪贴板失败：{e}")),
+    }
+}
+
+async fn api_clipboard_set(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    let text = body.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+    let text2 = text.clone();
+    match tokio::task::spawn_blocking(move || winutil::write_clipboard_text(&text2)).await {
+        Ok(Ok(())) => Json(json!({"ok": true, "length": text.chars().count()})).into_response(),
+        Ok(Err(e)) => bad_request(e),
+        Err(e) => bad_request(format!("写入剪贴板失败：{e}")),
+    }
+}
+
+async fn api_send_text(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    let text = body.get("text").and_then(Value::as_str).unwrap_or("");
+    if text.is_empty() {
+        return bad_request("缺少 text 字段");
+    }
+    let Some(geom) = state.capture.geometry_for_input() else {
+        return bad_request("当前没有可输入的采集目标");
+    };
+    state.input.handle_text(text, &geom);
+    Json(json!({"ok": true, "length": text.chars().count()})).into_response()
+}
+
 fn config_from_value(current: &EncoderConfig, v: &Value) -> EncoderConfig {
     let mut cfg = *current;
     if let Some(x) = v.get("fps").and_then(Value::as_u64) {
@@ -334,6 +733,9 @@ fn config_from_value(current: &EncoderConfig, v: &Value) -> EncoderConfig {
     }
     if let Some(x) = v.get("quality").and_then(Value::as_u64) {
         cfg.quality = x as u8;
+    }
+    if let Some(x) = v.get("auto_bitrate").and_then(Value::as_bool) {
+        cfg.auto_bitrate = x;
     }
     cfg.sanitize()
 }
@@ -352,9 +754,21 @@ async fn ws_handler(
     if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
         return resp;
     }
+    let spectate = q
+        .get("spectate")
+        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let ip = addr.ip().to_string();
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(160)
+        .collect::<String>();
     ws.max_message_size(16 * 1024 * 1024)
         .max_frame_size(16 * 1024 * 1024)
-        .on_upgrade(move |socket| handle_socket(socket, state))
+        .on_upgrade(move |socket| handle_socket(socket, state, ip, user_agent, spectate))
 }
 
 /// H.264 stream initialization message (little endian):
@@ -391,7 +805,7 @@ enum NextOut {
     Init(Arc<StreamInit>),
     Frame(Arc<EncodedFrame>),
     Audio(Arc<Vec<u8>>),
-    Kick,
+    Kick(String),
 }
 
 /// Send the cached init (if not already current) and a decodable keyframe-led GOP.
@@ -470,11 +884,26 @@ async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: Option<
             let age_ms = v.get("ageMs").and_then(Value::as_f64).unwrap_or(-1.0);
             let mode = v.get("mode").and_then(Value::as_str).unwrap_or("");
             let resync = v.get("resync").and_then(Value::as_bool).unwrap_or(false);
-            if resync || queue >= 8 || (mode == "webcodecs" && age_ms >= 150.0) {
+            let client_fps = v.get("fps").and_then(Value::as_f64).unwrap_or(0.0);
+            let target_fps = state.capture.config().fps as f64;
+            let starved_fps = client_fps > 1.0
+                && target_fps >= 30.0
+                && client_fps < target_fps * 0.62
+                && (queue >= 2 || age_ms >= 90.0);
+            if resync || queue >= 6 || (mode == "webcodecs" && age_ms >= 120.0) || starved_fps {
                 state.capture.note_congestion();
             }
         }
         "release_all" => state.input.release_all(),
+        "text" => {
+            if let Some(text) = v.get("text").and_then(Value::as_str) {
+                if !text.is_empty() {
+                    if let Some(geom) = state.capture.geometry_for_input() {
+                        state.input.handle_text(text, &geom);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -532,8 +961,13 @@ async fn handle_input_socket(socket: WebSocket, state: Arc<AppState>) {
     state.input.release_all();
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
+async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String, user_agent: String, spectate: bool) {
     let client_no = state.clients.fetch_add(1, Ordering::Relaxed) + 1;
+    if client_no == 1 {
+        winutil::set_stream_keep_awake(true);
+    }
+    let mut kick_one_rx = state.kick_one_tx.subscribe();
+    let client_id = state.register_client(ip, user_agent, spectate);
     state.broadcast_status();
 
     let (mut sender, mut receiver) = socket.split();
@@ -548,13 +982,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     // Greeting + cached init segment and GOP so the first frame renders immediately.
     let hello = protocol::hello_json(&state).to_string();
     if sender.send(Message::Text(hello.into())).await.is_err() {
-        cleanup_client(&state).await;
+        cleanup_client(&state, client_id).await;
         return;
     }
     // Late joiners need the current audio format before the first LMA1 packet.
     if let Some(cfg) = state.audio.config() {
         if sender.send(Message::Text(cfg.to_json().to_string().into())).await.is_err() {
-            cleanup_client(&state).await;
+            cleanup_client(&state, client_id).await;
             return;
         }
     }
@@ -568,7 +1002,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     if let Some(init) = backlog.init.as_ref() {
         last_stream_id = init.stream_id;
         if sender.send(init_message(init)).await.is_err() {
-            cleanup_client(&state).await;
+            cleanup_client(&state, client_id).await;
             return;
         }
         if state.capture.recently_active(Duration::from_millis(250)) {
@@ -578,7 +1012,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             match replay_backlog(&mut sender, backlog, &mut last_stream_id, &mut last_seq).await {
                 Ok(sent_key) => awaiting_key = !sent_key,
                 Err(()) => {
-                    cleanup_client(&state).await;
+                    cleanup_client(&state, client_id).await;
                     return;
                 }
             }
@@ -600,7 +1034,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     last_seq = 0;
                     awaiting_key = true;
                     if sender.send(init_message(&init)).await.is_err() {
-                        cleanup_client(&state).await;
+                        cleanup_client(&state, client_id).await;
                         return;
                     }
                 }
@@ -614,7 +1048,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     awaiting_key = false;
                     last_seq = frame.seq;
                     if sender.send(binary_message(&frame)).await.is_err() {
-                        cleanup_client(&state).await;
+                        cleanup_client(&state, client_id).await;
                         return;
                     }
                     break;
@@ -632,7 +1066,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             match replay_backlog(&mut sender, fresh, &mut last_stream_id, &mut last_seq).await {
                 Ok(sent_key) => awaiting_key = !sent_key,
                 Err(()) => {
-                    cleanup_client(&state).await;
+                    cleanup_client(&state, client_id).await;
                     return;
                 }
             }
@@ -703,7 +1137,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                 },
                 r = kick_rx.changed() => {
                     if r.is_err() { break; }
-                    NextOut::Kick
+                    NextOut::Kick("主机已断开连接".to_string())
+                },
+                r = kick_one_rx.recv() => match r {
+                    Ok(id) if id == client_id => NextOut::Kick("你已被主机移出串流".to_string()),
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => continue,
                 },
                 _ = stats_tick.tick() => NextOut::Text(protocol::stats_json(&state).to_string()),
             };
@@ -719,8 +1159,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                     buf.extend_from_slice(&pcm);
                     sender.send(Message::Binary(buf.into())).await.is_ok()
                 }
-                NextOut::Kick => {
-                    let msg = json!({"type": "notice", "message": "主机已断开连接", "fatal": true}).to_string();
+                NextOut::Kick(message) => {
+                    let msg = json!({"type": "notice", "message": message, "fatal": true}).to_string();
                     let _ = sender.send(Message::Text(msg.into())).await;
                     let _ = sender
                         .send(Message::Close(Some(CloseFrame {
@@ -746,11 +1186,31 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let reader = async {
         while let Some(msg) = receiver.next().await {
             match msg {
-                Ok(Message::Text(text)) => handle_client_text(&state, text.as_str(), Some(&reply_tx)).await,
+                Ok(Message::Text(text)) => {
+                    if spectate {
+                        // Spectators are read-only: only keepalive / keyframe requests are honoured.
+                        if let Ok(v) = serde_json::from_str::<Value>(text.as_str()) {
+                            match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                                "ping" => {
+                                    let msg = protocol::pong_message(v.get("t").cloned().unwrap_or(Value::Null)).to_string();
+                                    let _ = reply_tx.try_send(msg);
+                                }
+                                "keyframe" => state.capture.request_keyframe(),
+                                _ => {}
+                            }
+                        }
+                    } else {
+                        handle_client_text(&state, text.as_str(), Some(&reply_tx)).await;
+                    }
+                }
                 // Binary input packets are mainly used on the dedicated `/api/input`
                 // channel, but accepting `LUI1` here keeps the main socket a complete
                 // fallback (and lets single-socket clients batch input too).
-                Ok(Message::Binary(buf)) => handle_input_binary(&state, &buf),
+                Ok(Message::Binary(buf)) => {
+                    if !spectate {
+                        handle_input_binary(&state, &buf);
+                    }
+                }
                 Ok(Message::Close(_)) => break,
                 Ok(_) => {}
                 Err(_) => break,
@@ -763,15 +1223,17 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         _ = reader => {},
     }
 
-    cleanup_client(&state).await;
+    cleanup_client(&state, client_id).await;
     tracing::debug!("stream client #{client_no} disconnected");
 }
 
-async fn cleanup_client(state: &Arc<AppState>) {
+async fn cleanup_client(state: &Arc<AppState>, client_id: u64) {
     state.capture.on_client_disconnected();
+    state.unregister_client(client_id);
     let prev = state.clients.fetch_sub(1, Ordering::Relaxed);
     if prev <= 1 {
         state.clients.store(0, Ordering::Relaxed);
+        winutil::set_stream_keep_awake(false);
     }
     state.input.on_client_disconnect();
     state.broadcast_status();
@@ -842,6 +1304,27 @@ pub fn spawn_backend(state: Arc<AppState>, requested_port: u16, ready_tx: std::s
                     loop {
                         iv.tick().await;
                         house_state.input.housekeeping();
+                    }
+                });
+
+                // Forward Xbox controller rumble notifications to browsers.
+                let rumble_state = state.clone();
+                tokio::spawn(async move {
+                    let mut rx = rumble_state.input.subscribe_rumble();
+                    loop {
+                        match rx.recv().await {
+                            Ok(r) => {
+                                let msg = json!({
+                                    "type": "rumble",
+                                    "left": (r.left * 1000.0).round() / 1000.0,
+                                    "right": (r.right * 1000.0).round() / 1000.0,
+                                })
+                                .to_string();
+                                let _ = rumble_state.events.send(msg);
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
                     }
                 });
 
