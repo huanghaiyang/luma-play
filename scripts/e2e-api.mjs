@@ -10,7 +10,9 @@
 // Framework csc.exe (present on stock Windows 10/11). If unavailable it is skipped.
 
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
 
@@ -56,6 +58,32 @@ async function waitUntil(fn, timeoutMs, label) {
     await sleep(150);
   }
   throw new Error(`timeout waiting for ${label} (last=${JSON.stringify(last)})`);
+}
+
+// Opens a raw TCP WebSocket handshake and returns the socket without any JS WebSocket
+// close handshake, so tests can simulate an abrupt drop (Wi-Fi loss / sleep / crash).
+function rawWsHold(host, port, urlPath) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(port, host, () => {
+      const wsKey = crypto.randomBytes(16).toString('base64');
+      sock.write(
+        `GET ${urlPath} HTTP/1.1\r\nHost: ${host}:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+        `Sec-WebSocket-Key: ${wsKey}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+      );
+    });
+    let buf = '';
+    const onData = (d) => {
+      buf += d.toString('latin1');
+      if (buf.includes('\r\n\r\n')) {
+        sock.off('data', onData);
+        if (!/^HTTP\/1\.1 101/.test(buf)) reject(new Error(`upgrade failed: ${buf.split('\r\n')[0]}`));
+        else resolve(sock);
+      }
+    };
+    sock.on('data', onData);
+    sock.on('error', reject);
+    setTimeout(() => reject(new Error('raw ws handshake timeout')), 4000);
+  });
 }
 
 function buildFixture(fixtureDir) {
@@ -119,6 +147,12 @@ async function main() {
     const wrong = await fetch(base + '/api/connect?key=ZZZZZZ');
     const wj = await wrong.json().catch(() => null);
     check('wrong key rejected with 401 JSON', wrong.status === 401 && wj?.ok === false);
+    // Brute-force protection still blocks after 12 failures, but a valid pairing code from
+    // the same IP must never be collateral-damaged by stale tabs retrying an old code.
+    for (let i = 0; i < 11; i++) await fetch(base + `/api/connect?key=BAD${i}X`);
+    const limited = await fetch(base + '/api/connect?key=BADFINAL');
+    const goodDuringLimit = await fetch(base + `/api/connect?key=${encodeURIComponent(key)}`);
+    check('valid key still accepted while same IP is rate-limited', limited.status === 429 && goodDuringLimit.status === 200, `limited=${limited.status} good=${goodDuringLimit.status}`);
   }
 
   const status0 = (await api('GET', '/api/status')).json;
@@ -588,7 +622,144 @@ async function main() {
       await waitUntil(() => closeInfo, 3000, 'single client kick').catch(() => {});
       const listed = (await api('GET', '/api/clients')).json?.clients || [];
       check('POST /api/clients/{id}/disconnect kicks only that client', kick.status === 200 && closeInfo?.code === 4001 && !listed.some((c) => c.id === clientRow.id), JSON.stringify(closeInfo));
+      const kickHist = await waitUntil(async () => {
+        const c = (await api('GET', '/api/clients')).json;
+        return (c?.history || []).find((r) => r.id === clientRow.id && r.end_reason === 'kicked') || null;
+      }, 3000, 'kicked history record').catch(() => null);
+      check('kicked client recorded in history with reason + close code', !!kickHist && kickHist.ws_close_code === 4001 && typeof kickHist.duration_ms === 'number' && kickHist.duration_ms >= 0, JSON.stringify(kickHist ? { id: kickHist.id, reason: kickHist.end_reason, code: kickHist.ws_close_code, dur: kickHist.duration_ms } : null));
     }
+  }
+
+  // ---- connection history, live client status, input channel linkage, reconnect churn ----
+  {
+    const openMain = async (tab) => {
+      const ws = new WebSocket(base.replace(/^http/, 'ws') + `/api/ws?key=${encodeURIComponent(key)}&tab=${encodeURIComponent(tab)}`);
+      ws.binaryType = 'arraybuffer';
+      let hello = null;
+      ws.onmessage = (ev) => {
+        if (typeof ev.data === 'string') {
+          try { const m = JSON.parse(ev.data); if (m.type === 'hello') hello = m; } catch (_) { /* ignore */ }
+        }
+      };
+      await waitUntil(() => hello, 4000, `hello ${tab}`);
+      return { ws, hello };
+    };
+    const tab = `e2e-hist-${Date.now()}`;
+    const a = await openMain(tab);
+    const idA = a.hello.client_id;
+    check('hello carries server-assigned client_id', typeof idA === 'number' && idA > 0, `id=${idA}`);
+    const inputUrl = base.replace(/^http/, 'ws') + `/api/input?key=${encodeURIComponent(key)}&client=${idA}&tab=${encodeURIComponent(tab)}`;
+    const inA = new WebSocket(inputUrl);
+    await new Promise((resolve, reject) => { inA.onopen = resolve; inA.onerror = () => reject(new Error('input open failed')); });
+    await sleep(200);
+    a.ws.send(JSON.stringify({ type: 'feedback', rtt: 12.5, fps: 60, targetFps: 60, bitrateMbps: 9.5, queue: 0, ageMs: 20, mode: 'webcodecs', autoBitrate: true, resync: false }));
+    const keyRec = Buffer.concat([Buffer.from([1, 1, 6]), Buffer.from('KeyW', 'ascii')]);
+    inA.send(Buffer.concat([Buffer.from('LUI1', 'ascii'), keyRec]));
+    const live = await waitUntil(async () => {
+      const c = (await api('GET', '/api/clients')).json;
+      const row = (c?.clients || []).find((x) => x.id === idA);
+      return row && row.input_connected && row.metrics && row.metrics.rtt_ms === 12.5 && row.input_packets >= 1 ? c : null;
+    }, 3000, 'live client status with metrics + input').catch(() => null);
+    const rowA = (live?.clients || []).find((x) => x.id === idA);
+    check('GET /api/clients exposes live input channel + client telemetry', !!rowA && rowA.input_connected === true && rowA.metrics.rtt_ms === 12.5 && rowA.metrics.fps === 60 && rowA.metrics.bitrate_mbps === 9.5 && rowA.input_packets >= 1 && rowA.bytes_sent > 0 && typeof rowA.frames_sent === 'number', JSON.stringify(rowA ? { input: rowA.input_connected, metrics: rowA.metrics, frames: rowA.frames_sent, bytes: rowA.bytes_sent, inputPackets: rowA.input_packets } : null));
+    check('GET /api/clients includes history array + summary', !!live && Array.isArray(live.history) && live.history.length >= 1 && !!live.summary && live.summary.online >= 1 && typeof live.summary.recent_abnormal === 'number', JSON.stringify(live?.summary || null));
+
+    // A second input socket replaces the first; the stale socket closing late must not
+    // mark the active channel down nor count as an input drop.
+    const inB = new WebSocket(inputUrl);
+    await new Promise((resolve, reject) => { inB.onopen = resolve; inB.onerror = () => reject(new Error('input B open failed')); });
+    await sleep(150);
+    inA.close();
+    await sleep(300);
+    const afterStale = (await api('GET', '/api/clients')).json;
+    const rowStale = (afterStale?.clients || []).find((x) => x.id === idA);
+    check('stale input socket close does not drop active channel or count a drop', !!rowStale && rowStale.input_connected === true && rowStale.input_drops === 0 && rowStale.input_connects === 2, JSON.stringify(rowStale ? { connected: rowStale.input_connected, drops: rowStale.input_drops, connects: rowStale.input_connects } : null));
+
+    // Server heartbeat (protocol Ping + JSON keepalive every 5 s) must keep the session alive.
+    await sleep(6200);
+    check('connection survives > one heartbeat interval', a.ws.readyState === WebSocket.OPEN, `readyState=${a.ws.readyState}`);
+    const livePing = (await api('GET', '/api/clients')).json;
+    const rowPing = (livePing?.clients || []).find((x) => x.id === idA);
+    check('client counters stay fresh during heartbeat wait', !!rowPing && rowPing.input_connected === true && rowPing.idle_ms < 10000 && rowPing.frames_sent > 0, JSON.stringify(rowPing ? { idle: rowPing.idle_ms, frames: rowPing.frames_sent, inputDrops: rowPing.input_drops } : null));
+
+    inB.close();
+    await sleep(150);
+    a.ws.close(1000, 'e2e normal close');
+    const hA = await waitUntil(async () => {
+      const c = (await api('GET', '/api/clients')).json;
+      return (c?.history || []).find((r) => r.id === idA && r.end_reason === 'client_close') || null;
+    }, 3000, 'client_close history').catch(() => null);
+    check('normal browser close recorded as client_close with counters', !!hA && hA.ws_close_code === 1000 && hA.frames_sent > 0 && hA.bytes_sent > 0 && hA.input_connects === 2 && hA.input_drops === 0 && hA.metrics && hA.metrics.rtt_ms === 12.5 && typeof hA.duration_ms === 'number', JSON.stringify(hA ? { reason: hA.end_reason, code: hA.ws_close_code, drops: hA.input_drops, connects: hA.input_connects, dur: hA.duration_ms, frames: hA.frames_sent, rtt: hA.metrics?.rtt_ms } : null));
+
+    // Reconnect the same tab: new client id, reconnect_count >= 1; then send the browser's
+    // own close report for the previous session and verify it attaches to history.
+    const b = await openMain(tab);
+    const idB = b.hello.client_id;
+    const liveB = await waitUntil(async () => {
+      const c = (await api('GET', '/api/clients')).json;
+      const row = (c?.clients || []).find((x) => x.id === idB);
+      return row && row.reconnect_count >= 1 ? c : null;
+    }, 3000, 'reconnect count').catch(() => null);
+    const rowB = (liveB?.clients || []).find((x) => x.id === idB);
+    check('same tab reconnect creates new session flagged as reconnect', idB > idA && !!rowB && rowB.reconnect_count >= 1, JSON.stringify(rowB ? { id: idB, reconnects: rowB.reconnect_count } : null));
+    b.ws.send(JSON.stringify({ type: 'client_report', session_id: idA, code: 1006, reason: 'e2e simulated drop', was_clean: false, at_ms: Date.now(), last_rx_age_ms: 7300, hidden: false, online: true, visibility: 'visible', effective_type: '4g' }));
+    const repHist = await waitUntil(async () => {
+      const c = (await api('GET', '/api/clients')).json;
+      const rec = (c?.history || []).find((r) => r.id === idA);
+      return rec && rec.client_report && rec.client_report.code === 1006 ? c : null;
+    }, 3000, 'client_report attached to previous session').catch(() => null);
+    const repRec = (repHist?.history || []).find((r) => r.id === idA);
+    check('client-observed close report attaches to previous session history', !!repRec && repRec.client_report.was_clean === false && repRec.client_report.last_rx_age_ms === 7300 && repRec.client_report.effective_type === '4g', JSON.stringify(repRec?.client_report || null));
+
+    // Raw TCP drop without a WebSocket Close frame -> abnormal classification.
+    const rawTab = `raw-drop-${Date.now()}`;
+    const port = Number(new URL(base).port || '80');
+    const sock = await rawWsHold('127.0.0.1', port, `/api/ws?key=${encodeURIComponent(key)}&tab=${rawTab}`);
+    const rawRow = await waitUntil(async () => {
+      const c = (await api('GET', '/api/clients')).json;
+      return (c?.clients || []).find((x) => x.tab_id === rawTab) || null;
+    }, 3000, 'raw client registered');
+    // Let the handshake finish so this tests a mid-session abrupt TCP drop rather than
+    // a failed handshake write.
+    await waitUntil(async () => {
+      const c = (await api('GET', '/api/clients')).json;
+      const row = (c?.clients || []).find((x) => x.id === rawRow.id);
+      return row && row.frames_sent > 0 ? row : null;
+    }, 3000, 'raw client streaming').catch(() => {});
+    sock.destroy();
+    const rawHist = await waitUntil(async () => {
+      const c = (await api('GET', '/api/clients')).json;
+      return (c?.history || []).find((r) => r.id === rawRow.id) || null;
+    }, 4000, 'raw drop history').catch(() => null);
+    check('abrupt TCP drop classified as abnormal reason', !!rawHist && ['connection_lost', 'read_error'].includes(rawHist.end_reason), JSON.stringify(rawHist ? { id: rawHist.id, reason: rawHist.end_reason, detail: rawHist.end_detail } : null));
+
+    b.ws.close(1000, 'e2e done');
+    await waitUntil(async () => {
+      const c = (await api('GET', '/api/clients')).json;
+      return (c?.clients || []).find((x) => x.id === idB) == null && (c?.history || []).find((r) => r.id === idB);
+    }, 3000, 'second session closed').catch(() => {});
+
+    // Rapid reconnect churn: 10 cycles in one tab must all finalize without leaking
+    // online entries, and reconnect_count tracks the burst.
+    const cycleIds = [];
+    for (let i = 0; i < 10; i++) {
+      const c = await openMain(`${tab}-churn`);
+      cycleIds.push(c.hello.client_id);
+      c.ws.close(1000, 'churn');
+    }
+    const churnDone = await waitUntil(async () => {
+      const c = (await api('GET', '/api/clients')).json;
+      const hist = c?.history || [];
+      return cycleIds.every((id) => hist.some((r) => r.id === id)) ? c : null;
+    }, 6000, 'churn histories').catch(() => null);
+    const leaked = (churnDone?.clients || []).filter((x) => cycleIds.includes(x.id));
+    const churnRecords = (churnDone?.history || []).filter((r) => cycleIds.includes(r.id));
+    const maxReconnect = Math.max(0, ...churnRecords.map((r) => Number(r.reconnect_count) || 0));
+    check('10 rapid reconnect cycles finalize without leaking online clients', !!churnDone && leaked.length === 0 && churnRecords.length === 10 && maxReconnect >= 2, `hist=${churnRecords.length} maxReconnect=${maxReconnect} leaked=${leaked.length}`);
+
+    const clear = await api('POST', '/api/clients/history/clear');
+    const afterClear = (await api('GET', '/api/clients')).json;
+    check('POST /api/clients/history/clear empties history', clear.status === 200 && clear.json?.ok === true && Array.isArray(afterClear?.history) && afterClear.history.length === 0 && afterClear?.summary?.history_total === 0 && afterClear?.summary?.recent_disconnects === 0, JSON.stringify(afterClear?.summary || null));
   }
 
   try { streamClient?.close(); } catch {}

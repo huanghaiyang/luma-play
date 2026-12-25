@@ -1089,6 +1089,14 @@ impl LauncherApp {
         let mut pending_toast: Option<(String, ToastKind)> = None;
         let mut new_code: Option<String> = None;
         let mut kicked = false;
+        let mut disconnect_id: Option<u64> = None;
+        let online_rows = self.state.clients_json();
+        let history_rows = self.state.clients_history_json(5);
+        let summary = self.state.clients_summary();
+        let online_count = online_rows.len();
+        let recent_disconnects = summary["recent_disconnects"].as_u64().unwrap_or(0);
+        let recent_abnormal = summary["recent_abnormal"].as_u64().unwrap_or(0);
+        let recent_reconnects = summary["recent_reconnects"].as_u64().unwrap_or(0);
         card_box(ui, width, |ui| {
             section_title(ui, "配对与连接", Some("二维码与配对码会在刷新后立即变化"));
             ui.horizontal(|ui| {
@@ -1215,6 +1223,160 @@ impl LauncherApp {
                     .size(11.0)
                     .color(C_MUTED_2),
             );
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("在线客户端（{online_count}）")).size(12.0).color(C_MUTED));
+                ui.label(
+                    RichText::new(format!(
+                        "近 10 分钟断开 {recent_disconnects} 次 · 异常 {recent_abnormal} · 自动重连 {recent_reconnects}"
+                    ))
+                    .size(10.5)
+                    .color(if recent_abnormal >= 3 { C_WARN } else { C_MUTED_2 }),
+                );
+            });
+            if online_rows.is_empty() {
+                ui.label(RichText::new("暂无设备连接，等待浏览器扫码或输入配对码。").size(11.0).color(C_MUTED_2));
+            }
+            for c in &online_rows {
+                let ip = c["ip"].as_str().unwrap_or("未知地址").to_string();
+                let spectate = c["spectate"].as_bool().unwrap_or(false);
+                let input_ok = c["input_connected"].as_bool().unwrap_or(false);
+                let input_drops = c["input_drops"].as_u64().unwrap_or(0);
+                let reconnects = c["reconnect_count"].as_u64().unwrap_or(0);
+                let duration = c["duration_ms"].as_u64().unwrap_or(0);
+                let bytes = c["bytes_sent"].as_u64().unwrap_or(0);
+                let frames = c["frames_sent"].as_u64().unwrap_or(0);
+                let m = &c["metrics"];
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(rtt) = m["rtt_ms"].as_f64() {
+                    parts.push(format!("RTT {:.0} ms", rtt));
+                }
+                if let Some(fps) = m["fps"].as_f64() {
+                    parts.push(format!("{:.0} fps", fps));
+                }
+                if let Some(mbps) = m["bitrate_mbps"].as_f64() {
+                    parts.push(format!("{:.1} Mbps", mbps));
+                }
+                parts.push(format!("已发 {:.1} MB / {} 帧", bytes as f64 / (1024.0 * 1024.0), frames));
+                let metrics_line = parts.join(" · ");
+                Frame::NONE
+                    .fill(C_INPUT)
+                    .corner_radius(rounded(9))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&ip).size(12.0).strong().color(C_TEXT));
+                                    if spectate {
+                                        ui.label(RichText::new("观战").size(10.0).color(C_ACCENT_LIGHT));
+                                    } else if input_ok {
+                                        ui.label(RichText::new("输入通道正常").size(10.0).color(C_OK));
+                                    } else {
+                                        ui.label(RichText::new("输入回退主通道").size(10.0).color(C_WARN));
+                                    }
+                                    if input_drops > 0 {
+                                        ui.label(RichText::new(format!("输入中断 {input_drops} 次")).size(10.0).color(C_WARN));
+                                    }
+                                    if reconnects > 0 {
+                                        ui.label(RichText::new(format!("10 分钟内重连 {reconnects} 次")).size(10.0).color(C_WARN));
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(short_ua(c["user_agent"].as_str().unwrap_or(""), 46))
+                                        .size(10.5)
+                                        .color(C_MUTED_2),
+                                );
+                                ui.label(
+                                    RichText::new(format!("已连接 {} · {metrics_line}", format_duration_ms(duration)))
+                                        .size(10.5)
+                                        .color(C_MUTED),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if small_button(ui, "断开").clicked() {
+                                    if let Some(id) = c["id"].as_u64() {
+                                        disconnect_id = Some(id);
+                                    }
+                                }
+                            });
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("最近断开记录").size(12.0).color(C_MUTED));
+            if history_rows.is_empty() {
+                ui.label(RichText::new("还没有断开记录。").size(11.0).color(C_MUTED_2));
+            }
+            for r in &history_rows {
+                let reason = r["end_reason"].as_str().unwrap_or("");
+                let (label, tone) = client_end_reason_label(reason);
+                let ip = r["ip"].as_str().unwrap_or("未知地址");
+                let ua = short_ua(r["user_agent"].as_str().unwrap_or(""), 38);
+                let dur_ms = r["duration_ms"].as_u64().unwrap_or(0);
+                let ended = format_local_clock(r["disconnected_at_ms"].as_u64().unwrap_or(0));
+                let detail = r["end_detail"].as_str().unwrap_or("");
+                let mut tags: Vec<String> = Vec::new();
+                if r["spectate"].as_bool().unwrap_or(false) {
+                    tags.push("观战".to_string());
+                }
+                let reconnects = r["reconnect_count"].as_u64().unwrap_or(0);
+                if reconnects > 0 {
+                    tags.push(format!("重连 {reconnects} 次"));
+                }
+                let input_drops = r["input_drops"].as_u64().unwrap_or(0);
+                if input_drops > 0 {
+                    tags.push(format!("输入中断 {input_drops} 次"));
+                }
+                let rep = &r["client_report"];
+                let mut rep_text = String::new();
+                if rep.is_object() {
+                    let mut bits: Vec<String> = Vec::new();
+                    if let Some(code) = rep["code"].as_u64() {
+                        bits.push(format!("客户端关闭码 {code}"));
+                    }
+                    if rep["was_clean"].as_bool() == Some(false) {
+                        bits.push("非正常关闭".to_string());
+                    }
+                    if let Some(age) = rep["last_rx_age_ms"].as_u64() {
+                        bits.push(format!("断开前 {} 秒无主机数据", age / 1000));
+                    }
+                    if rep["hidden"].as_bool().unwrap_or(false) {
+                        bits.push("页面在后台".to_string());
+                    }
+                    if rep["online"].as_bool() == Some(false) {
+                        bits.push("浏览器离线".to_string());
+                    }
+                    if bits.is_empty() {
+                        rep_text = "客户端已上报关闭观察".to_string();
+                    } else {
+                        rep_text = format!("客户端观察：{}", bits.join(" · "));
+                    }
+                }
+                Frame::NONE
+                    .fill(C_INPUT)
+                    .corner_radius(rounded(9))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(label).size(11.0).color(tone));
+                            ui.label(RichText::new(format!("{ip} · {ua}")).size(11.0).color(C_TEXT));
+                            ui.label(RichText::new(format!("在线 {}", format_duration_ms(dur_ms))).size(10.5).color(C_MUTED));
+                            ui.label(RichText::new(format!("{ended} 断开")).size(10.5).color(C_MUTED_2));
+                            for tag in tags {
+                                ui.label(RichText::new(tag).size(10.0).color(C_WARN));
+                            }
+                        });
+                        if !detail.is_empty() {
+                            ui.label(RichText::new(detail.chars().take(120).collect::<String>()).size(10.0).color(C_MUTED_2));
+                        }
+                        if !rep_text.is_empty() {
+                            ui.label(RichText::new(rep_text).size(10.0).color(C_MUTED_2));
+                        }
+                    });
+                ui.add_space(4.0);
+            }
         });
 
         if let Some((msg, kind)) = pending_toast {
@@ -1227,6 +1389,11 @@ impl LauncherApp {
         if kicked {
             self.state.kick_all_clients();
             self.toast("已断开所有浏览器客户端", ToastKind::Info);
+        }
+        if let Some(id) = disconnect_id {
+            if self.state.disconnect_client(id) {
+                self.toast(format!("已断开客户端 #{id}"), ToastKind::Info);
+            }
         }
     }
 
@@ -2749,5 +2916,58 @@ fn format_elapsed(started_ms: i64) -> String {
         format!("{} 分钟", diff / 60)
     } else {
         format!("{} 小时 {} 分钟", diff / 3600, (diff % 3600) / 60)
+    }
+}
+
+fn format_duration_ms(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s} 秒")
+    } else if s < 3600 {
+        format!("{} 分 {} 秒", s / 60, s % 60)
+    } else {
+        format!("{} 小时 {} 分", s / 3600, (s % 3600) / 60)
+    }
+}
+
+/// Human label + tone colour for a persisted connection `end_reason`.
+fn client_end_reason_label(reason: &str) -> (&'static str, Color32) {
+    match reason {
+        "client_close" | "client_disconnect" => ("浏览器正常关闭", C_MUTED),
+        "kicked" => ("主机移出", C_WARN),
+        "kick_all" => ("主机断开全部", C_WARN),
+        "host_shutdown" | "server_shutdown" => ("主机停止/重启", C_WARN),
+        "connection_lost" => ("连接突然丢失", C_DANGER),
+        "read_error" => ("读取错误", C_DANGER),
+        "write_error" => ("发送失败", C_DANGER),
+        "write_timeout" => ("发送阻塞超时", C_DANGER),
+        "idle_timeout" => ("心跳超时", C_DANGER),
+        "handshake_error" => ("握手发送失败", C_DANGER),
+        "handshake_timeout" => ("握手发送超时", C_DANGER),
+        _ => ("连接结束", C_MUTED_2),
+    }
+}
+
+fn format_local_clock(ms: u64) -> String {
+    // Keep the GUI lightweight: show HH:MM:SS derived from UTC+8 (the local timezone on
+    // the Windows host this app targets), falling back to a raw timestamp if out of range.
+    let secs = (ms / 1000) as i64 + 8 * 3600;
+    let day = secs.div_euclid(86400);
+    let tod = secs.rem_euclid(86400);
+    let _ = day;
+    format!("{:02}:{:02}:{:02}", tod / 3600, (tod % 3600) / 60, tod % 60)
+}
+
+fn short_ua(ua: &str, max: usize) -> String {
+    let cleaned = ua.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return "未知浏览器".to_string();
+    }
+    if cleaned.chars().count() > max {
+        let mut s: String = cleaned.chars().take(max).collect();
+        s.push('…');
+        s
+    } else {
+        cleaned
     }
 }

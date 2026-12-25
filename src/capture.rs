@@ -213,6 +213,9 @@ pub struct CaptureShared {
     next_stream_id: AtomicU32,
     restart_encoder: AtomicBool,
     force_keyframe: AtomicBool,
+    /// Rate-limits keyframe requests so a congested client cannot turn every frame into
+    /// an IDR (which would spike bitrate and make congestion worse).
+    last_keyframe_request: Mutex<Option<Instant>>,
     frame_seq: AtomicU64,
     snapshot: RwLock<CaptureSnapshot>,
     geometry: RwLock<Option<TargetGeometry>>,
@@ -336,8 +339,20 @@ impl CaptureShared {
         }
     }
 
-    /// Ask the encode worker to emit an IDR on its next encoded frame.
+    /// Ask the encode worker to emit an IDR on its next encoded frame. Requests are
+    /// coalesced within a 400 ms window to avoid an IDR storm when several lagged
+    /// subscriptions or clients ask at once.
     fn request_keyframe(&self) {
+        let now = Instant::now();
+        {
+            let mut last = self.last_keyframe_request.lock();
+            if let Some(t) = *last {
+                if now.duration_since(t) < Duration::from_millis(400) {
+                    return;
+                }
+            }
+            *last = Some(now);
+        }
         self.force_keyframe.store(true, Ordering::Relaxed);
     }
 }
@@ -1267,6 +1282,7 @@ impl CaptureManager {
             next_stream_id: AtomicU32::new(0),
             restart_encoder: AtomicBool::new(false),
             force_keyframe: AtomicBool::new(false),
+            last_keyframe_request: Mutex::new(None),
             frame_seq: AtomicU64::new(0),
             snapshot: RwLock::new(CaptureSnapshot::default()),
             geometry: RwLock::new(None),

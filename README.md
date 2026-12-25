@@ -24,6 +24,7 @@
   - **自动码率（ABR）**：浏览器通过反馈通道上报实际 FPS、目标 FPS、实时码率、RTT 与自动码率开关；主机在解码队列堆积、FPS 饥饿或网络拥塞时按比例下调编码码率与自适应缩放（最小 50%，带冷却与防抖），链路恢复空闲后逐步回升至当前画质目标码率，可在「画质」中随时关闭改为固定码率。帧率上限支持 15–120 FPS（实际帧率仍受显示器刷新率、源窗口合成帧率与浏览器解码能力限制）。
   - **主机系统声音回传（WASAPI Loopback → 浏览器 WebAudio）**：主机用 WASAPI 共享模式回环捕获默认播放设备的混音（事件驱动，每音频周期约 512 帧 / 10.7 ms 回调一次），按输出声道布局把 5.1 / 7.1 等多声道下混为 48 kHz 立体声 16-bit PCM（`s16le`，含标准声道映射与中置 / 环绕权重），通过 WebSocket `LMA1` 二进制消息实时推送，不做音频压缩以换取最低延迟（实测约 1.55 Mbps，占 1080p60 视频码率约一成）。浏览器优先用 WebAudio `AudioWorklet` 自适应抖动缓冲播放（预缓冲 30 ms、目标 +20 ms 上限裁剪、抖动时目标 +10 ms 最高 90 ms、15 秒稳定后每次回落 5 ms）；**AudioWorklet 不可用时（例如通过 `http://192.168.x.x` 局域网地址访问，属于非安全上下文，浏览器不暴露 `AudioWorkletNode`，或旧版 Safari / iOS）自动回退到 `ScriptProcessorNode` 兼容播放器**，沿用相同的自适应抖动缓冲策略（预缓冲 40 ms、上限 140 ms）。音频输出经 `GainNode` 接到扬声器，底部控制栏新增 **浏览器独立音量滑块（0–100%，带百分比与 `localStorage` 持久化）**，只调节本设备浏览器的输出增益，不改变 Windows 主机系统音量；「音频开 / 已静音」开关与音量相互独立（静音时增益为 0，取消静音恢复原音量）。首次点击画面或按钮即可按浏览器自动播放策略恢复声音；主机无可用音频端点时静默降级，不影响画面与控制。
   - HUD 显示端到端延迟（主机采集回读 + 编码 + 网络 + 浏览器解码上屏，使用 `ping/pong` 服务端时间戳做时钟对齐）、真实上屏 FPS 与实时码率；`window.__lumaMetrics().audio` 提供音频缓冲深度（`bufferMs`）、目标缓冲（`targetMs`）、欠载次数与已播放帧数等诊断数据。
+  - **连接可靠性、心跳与自动重连**：主 WebSocket 每 5 秒由主机发送协议级 Ping（浏览器网络栈自动回 Pong，后台标签页也不受 JS 定时器节流影响），25 秒无任何响应判为半开连接并回收；每次发送有 10 秒硬超时，避免 Wi-Fi 停滞时写任务永久卡住；专用输入 WebSocket 同样有心跳 + 5 秒 JSON keepalive。浏览器端监测「最后一次收到主机数据」的时长，超过 7 秒即判定假死并本地重建连接（不等待操作系统 TCP 超时），输入通道 12 秒无 keepalive 也立即降级到主连接并重连。重连采用 450 ms 起步、上限 5 秒的退避，最长重试约 2 分钟（短时 Wi-Fi 漫游不再直接掉回配对页）；每次异常断开会把浏览器观察到的关闭码 / 无数据时长暂存，并在下一次连接成功时上报给主机写入该会话的历史记录。关键帧请求在 400 ms 窗口内合并，防止拥塞时每一帧都变成 IDR 加剧卡顿；认证限流不再连带拒绝同一 IP 上携带正确配对码的设备。
   - 断线自动重连；WebCodecs 不可用时自动回退 MSE；浏览器完全不支持 H.264 解码时给出明确提示。
   - **移动端浏览器（手机 / 平板）**：
     - 自动识别触控设备（`(pointer: coarse) & (hover: none)`、iPadOS 桌面模式或移动 UA + 触控点；也可用 `?touch=1` / `?touch=0` 强制开关）：配对页把连接面板置顶、触控目标 ≥44px、输入框 16px+ 防 iOS 自动缩放、适配刘海 / 安全区，横竖屏与窄屏均无横向溢出。
@@ -39,7 +40,7 @@
   - **采集目标**：列出主机显示器和可见窗口（含进程名与分辨率），点击即可切换采集目标或切回当前窗口，无需回到 Windows 桌面。
   - **录制与即时回放**：主机后台录制器持续保留最近 30 秒 H.264 码流环形缓冲（从最近关键帧起），点击「开始录制 / 停止并保存」生成 fMP4 文件，或一键「保存最近 30 秒」生成回放；列表支持浏览器内播放与删除；`GET /api/recordings/{name}` 支持标准 HTTP Range（`bytes=a-b`、`bytes=a-`、`bytes=-n`），返回 `206 Partial Content` + `Content-Range` / `Content-Length`，非法或越界范围返回 `416` + `Content-Range: bytes */总长`，方便浏览器 `<video>` 拖动进度与分段缓冲。录制/回放文件保存在 `data/recordings/`（仅视频轨，无音频；只在有浏览器连接、采集产生帧时写入）。
   - **主机托管**：串流期间保持主机唤醒（阻止息屏/睡眠）、一键关闭主机显示器（移动鼠标或按任意键唤醒）、查看/切换当前用户的开机自启（写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`）。
-  - **连接与安全**：查看在线浏览器（IP、User-Agent、连接时间、是否观战），单独断开某个客户端或断开全部；一键轮换 6 位配对码并生成新链接（旧配对码立即失效，新链接自动写入当前页面地址与本地存储）。**只读观战**：在分享地址末尾加 `&spectate=1`，观战端只接收画面、声音与状态，不能发送键鼠、手柄、配置或关键帧请求。
+  - **连接与安全**：查看在线浏览器（IP、User-Agent、连接时长、是否观战、实时 RTT / FPS / 码率 / 已发送帧数与字节数、近 10 分钟重连次数、独立输入通道在线 / 回退状态），单独断开某个客户端或断开全部；下方「连接记录」保留最近 50 条会话（持久化到 `data/connection_history.json`，最多 200 条），显示每条会话的在线时长、断开原因（浏览器正常关闭、主机移出、连接突然丢失、读取/写入错误、发送阻塞超时、心跳超时、握手失败等）、服务端错误细节、断开时的遥测数据，以及浏览器在下一次重连时上报的客户端侧关闭码 / 断前无数据时长 / 后台或离线状态；支持一键清空记录。原生启动器的「配对与连接」卡片同样展示在线客户端详情、最近断开记录，并支持逐个断开。一键轮换 6 位配对码并生成新链接（旧配对码立即失效，新链接自动写入当前页面地址与本地存储）。**只读观战**：在分享地址末尾加 `&spectate=1`，观战端只接收画面、声音与状态，不能发送键鼠、手柄、配置或关键帧请求。
   - **文本与剪贴板**：向主机输入任意 Unicode 文本（中文、换行、Tab 等经 `KEYEVENTF_UNICODE` / 扫描码注入，移动端也可用 Hub 文本框发送中文）；读取主机剪贴板文本或把文本写入主机剪贴板。
   - **手柄调校与震动**：浏览器端可调摇杆死区（0–0.4）、灵敏度（0.4–2.5×）、反转 Y 轴，开关手柄震动反馈并持久化到 `localStorage`；主机通过 ViGEm 的 XInput 震动通知接收游戏发往虚拟手柄的左右马达强度，经 WebSocket `rumble` 消息转发给浏览器，浏览器调用 `Gamepad.vibrationActuator.playEffect('dual-rumble')` 驱动真实手柄（移动端无真实手柄时用 `navigator.vibrate` 短促提示）。
 - **输入注入**
@@ -181,7 +182,8 @@ web/
   manifest.webmanifest / sw.js / icon-192.png / icon-512.png / apple-touch-icon.png  PWA 清单、Service Worker 与图标
   favicon.svg  站点图标
 scripts/
-  e2e-api.mjs      REST + WebSocket + 启动/自动切换窗口 + 录制回放/观战/文本剪贴板/配对轮换端到端测试
+  e2e-api.mjs      REST + WebSocket + 启动/自动切换窗口 + 录制回放/观战/文本剪贴板/配对轮换 + 连接历史/重连/客户端上报端到端测试
+  e2e-stability.mjs 连接稳定性专项：半开连接心跳超时回收、15 次快速重连、历史落盘、异常后恢复（约 35 秒）
   e2e-browser.mjs  Edge/Chrome CDP 浏览器端到端测试（真实键鼠事件 + 虚拟手柄 + Hub 面板）
   e2e-mobile.mjs   Edge CDP 移动端仿真 E2E（390×844 竖屏 / 844×390 横屏触控、虚拟手柄、触控板、软键盘、底部 sheet、Hub）
 ```
@@ -203,7 +205,7 @@ scripts/
   - **浏览器播放（AudioWorklet 自适应抖动缓冲 + ScriptProcessor 回退）**：`web/app.js` 收到 `audio_config` 后创建与主机同采样率的 `AudioContext({latencyHint:"interactive"})`，并先建立一个 `GainNode`（本地音量）连接 `destination`。安全上下文（HTTPS / `localhost`）优先把内联 `AudioWorkletProcessor` 通过 Blob URL 加载为 `luma-pcm-player` 节点；**通过 `http://<局域网 IP>` 访问时 `AudioWorkletNode` 不存在（非安全上下文限制），或者 `addModule` 失败 / 旧浏览器不支持时，自动回退到 `ScriptProcessorNode(1024, 1, 2)` + `ConstantSourceNode` 静音驱动**，在 JS 侧复用同一套自适应抖动缓冲逻辑（默认预缓冲 40 ms、裁剪上限 140 ms，可用相同欠载/稳定策略调整）。每条 `LMA1` 包转成 `Float32Array` 后送入当前播放器。Worklet 先等缓冲达到 `targetMs`（默认 30 ms）才开始出声，播放中若积压超过「目标 + 20 ms」则丢弃最旧分块；中途饥饿时暂停并等待重新预缓冲，若下一个包在 120 ms 内到达判定为网络抖动，将目标缓冲 +10 ms（上限 90 ms），连续 15 秒稳定后每次 -5 ms 回落到 25 ms 下限；长时间静音后恢复不算欠载、不抬高延迟。**浏览器端独立音量**：底部「音频」按钮右侧的 0–100% 滑块只改变本地 `GainNode.gain`（静音时增益平滑归 0，取消静音恢复原值），音量与静音状态分别持久化到 `localStorage`（`lumaplay.audioVolume.v1` / `lumaplay.audioMuted.v1`），完全不影响 Windows 主机系统音量；移动端菜单 sheet 中同样显示该滑块。主机无音频端点或浏览器缺少 WebAudio 时静默降级，不影响画面与控制。
   - **实测（同机 localhost，host 循环播放 440 Hz 测试音，Edge 132 headless）**：WASAPI 事件驱动每包 512 帧 / 2048 字节，平均到达间隔 10.6 ms、最大 12 ms，PCM 带宽约 1.55 Mbps；浏览器 `contextState=running`、`sampleRate=48000`，稳态 `bufferMs≈32–43 ms`、`underruns=0`（启动首次预缓冲有 1 次后自适应到 40 ms 目标并保持稳定）、`playedFrames` 每秒增长约 4.8 万（严格实时播放）；**强制 AudioWorklet 不可用时回退 `engine=script` 同样正常出声**（`bufferMs≈40 ms`、`playedFrames` 持续增长，`__lumaMetrics().audio.engine` 可区分 `worklet` / `script`）。浏览器音量滑块设置 50% 时 `GainNode.gain≈0.5`，静音时归 0 且音量值保持 50%，取消静音恢复 0.5；按「WASAPI 周期 10.7 ms + 局域网 ~1 ms + 抖动缓冲 30–40 ms」估算，端到端音频延迟约 45–55 ms，且暂停/恢复声音不会累积缓冲。
 - **输入低延迟管线（键盘 / 鼠标 / 手柄）**：
-  - **独立输入通道**：浏览器在主串流 WebSocket 之外再建立一条专用 WebSocket `/api/input?key=<配对码>`（同样走配对码鉴权、`TCP_NODELAY`、单帧上限 64 KB）。键盘、鼠标、手柄二进制包不再与 H.264 视频帧、WASAPI 音频共用同一条连接，不会排在视频发送缓冲之后；即使视频端拥塞，输入读取也不会被阻塞。输入通道断开时服务端立即释放所有按住的键鼠，浏览器自动降级为主 WebSocket 上的 JSON 输入并按 150 ms → 2 s 退避重连。
+  - **独立输入通道**：浏览器在主串流 WebSocket 之外再建立一条专用 WebSocket `/api/input?key=<配对码>&client=<会话编号>&tab=<标签页编号>`（同样走配对码鉴权、`TCP_NODELAY`、单帧上限 64 KB）。键盘、鼠标、手柄二进制包不再与 H.264 视频帧、WASAPI 音频共用同一条连接，不会排在视频发送缓冲之后；即使视频端拥塞，输入读取也不会被阻塞。服务端每 5 秒在该连接发送协议 Ping + `{"type":"input_keepalive"}` JSON（局域网路由器/Wi-Fi 省电不会因空闲踢掉控制通道，浏览器也能据此发现半开输入连接并在 12 秒内降级到主连接后重连）。输入通道异常断开时服务端释放所有按住的键鼠并计入 `input_drops`；**旧输入连接在半开状态下延迟关闭时（编号不是当前活动连接）不会误释放新连接按住的按键**。浏览器自动降级为主 WebSocket 上的 JSON 输入并按 150 ms → 2 s 退避重连。
   - **LUI1 紧凑二进制协议**：每次 WebSocket 二进制消息 = 4 字节魔数 `LUI1` + 一条或多条记录：键盘 `tag 0x01 + flags + len + KeyboardEvent.code`（约 11 字节，替代约 70 字节 JSON）、相对鼠标 `0x02 + dx f32 + dy f32`（13 字节）、绝对鼠标 `0x03 + x u16 + y u16`（9 字节）、鼠标按键 `0x04 + button + action`（7 字节）、滚轮 `0x05 + dx i16 + dy i16`（9 字节）、手柄 `0x06 + flags + 4×i16 摇杆 + 2×u16 扳机 + 17×u8 按键`（35 字节，替代约 250 字节 JSON）、`0x07 focus`、`0x08 release_all`。同一 JS 任务内产生的多条记录（例如 keydown + mousedown）在微任务中合并成一条 WebSocket 帧，不额外增加定时延迟；主机解码后以一次 `SendInput` 原子注入整批键鼠事件（E2E 验证 7 个键鼠事件仅 1 次 `SendInput`）。主 WebSocket 也接受 `LUI1`；旧 JSON 输入路径保持兼容。
   - **浏览器采集优化**：Chromium 优先监听 `pointerrawupdate` 获取逐样本鼠标位移（`mousemove` 作为 Safari/合成事件回退并做 80 ms 去重）；鼠标移动合并周期由 4 ms 缩短到 2 ms；手柄在动画帧之外增加 4 ms 高速轮询定时器，状态变化立即发送、静止时每 50 ms 保活一次，避免等待下一渲染帧；手柄摇杆/扳机/按键分别按 i16/u16/u8 量化，精度约 0.003%/0.4%。
   - **移动端触控输入**：触控设备不依赖 Pointer Lock，虚拟手柄直接写入同一份 `gamepad` 状态并走 LUI1 二进制通道（虚拟手柄活跃时物理手柄轮询让位，松手发送中性快照保活）；触控板相对位移与滚轮合并进鼠标发送周期，轻点 / 双指轻点的鼠标按下与抬起在同一微任务合并为单条 LUI1 帧；软键盘按字符映射生成 `Shift` + 扫描码并在同一任务合并发送。`window.__lumaMetrics().touch` 暴露 `ui / mode / dockOpen / virtualPadPackets / trackpadMoves / trackpadClicks / softKeys` 等诊断字段。
@@ -213,7 +215,7 @@ scripts/
   - `GET /api/connect`、`GET /api/status`
   - `GET/POST /api/games`、`PATCH/DELETE /api/games/{id}`、`POST /api/games/{id}/launch`、`POST /api/games/{id}/stop`、`GET /api/games/{id}/cover`（返回已保存的封面图）、`POST /api/games/{id}/cover`（请求体为原始图片二进制，≤10 MB，裁切保存为 960×600 JPEG）、`DELETE /api/games/{id}/cover`（恢复默认封面并删除自定义封面文件）；`PATCH` 支持 `name` / `args` / `cwd` / `auto_capture` / `run_as_admin` / `profile`（`fps` / `max_width` / `quality` / `auto_bitrate`，均可为 `null` 表示跟随全局）
   - `POST /api/target`、`GET /api/targets`（当前目标 + 显示器与可见窗口列表）、`POST /api/config`（含 `fps` 最高 120 与 `auto_bitrate`）、`POST /api/capture`
-  - `GET /api/clients`、`POST /api/clients/{id}/disconnect`（单独踢出，未知 / 已断开返回 404）、`POST /api/clients/disconnect`（断开全部）、`POST /api/pairing/rotate`（轮换配对码，返回新 `key` / `url` / `urls`，旧码立即失效）
+  - `GET /api/clients` 返回 `{ok, clients, history, summary}`：`clients` 为在线客户端（`id/session_id/ip/user_agent/connected_at_ms/duration_ms/spectate/reconnect_count/last_activity_ms/idle_ms/input_connected/input_connects/input_drops/input_last_drop/frames_sent/bytes_sent/input_packets/metrics{...}`）；`history` 为最近 50 条已结束会话（`end_reason/end_detail/ws_close_code/duration_ms/frames_sent/bytes_sent/input_* /metrics/client_report/...`，按时间倒序）；`summary` 为 `{online, history_total, recent_window_ms, recent_disconnects, recent_reconnects, recent_abnormal, abnormal_total}`（近 10 分钟窗口）。`POST /api/clients/history/clear` 清空历史；`POST /api/clients/{id}/disconnect`（单独踢出，未知 / 已断开返回 404）、`POST /api/clients/disconnect`（断开全部）、`POST /api/pairing/rotate`（轮换配对码，返回新 `key` / `url` / `urls`，旧码立即失效）
   - `GET /api/host/startup`、`POST /api/host/startup`（`{enabled}` 切换开机自启）、`POST /api/host/monitor-off`（关闭显示器）
   - `GET /api/recording`（录制/环形缓冲状态 + 文件列表）、`POST /api/recording/start`、`POST /api/recording/stop`、`POST /api/recording/replay`（保存最近 30 秒）、`GET /api/recordings`、`GET /api/recordings/{name}`（`video/mp4`，文件名白名单校验，支持 `Range` 返回 206 / 416）、`DELETE /api/recordings/{name}`
   - `GET /api/clipboard`、`POST /api/clipboard`（`{text}`）、`POST /api/text`（`{text}`，Unicode 文本注入）
@@ -234,18 +236,21 @@ $env:LUMAPLAY_DRY_RUN_INPUT = "1"
 # 从控制台输出获取配对码，另开终端：
 node scripts/e2e-api.mjs --url http://127.0.0.1:18765 --key <配对码> --data-dir target\e2e-data --fixture-dir target\e2e-fixtures
 
-# 浏览器 E2E（自动启动本机 Edge headless，通过 CDP 注入真实键鼠事件与虚拟手柄；默认验证 WebCodecs 路径、AudioWorklet 音频初始化、浏览器独立音量滑块 / GainNode / 静音开关、独立二进制输入通道、主机中心 Hub 面板与手柄调校；当前 21 项）
+# 连接稳定性专项（约 35 秒：半开连接 25 秒心跳超时回收、15 次快速重连、历史落盘、异常后恢复）
+node scripts/e2e-stability.mjs --url http://127.0.0.1:18765 --key <配对码> --data-dir target\e2e-data
+
+# 浏览器 E2E（自动启动本机 Edge headless，通过 CDP 注入真实键鼠事件与虚拟手柄；默认验证 WebCodecs 路径、AudioWorklet 音频初始化、浏览器独立音量滑块 / GainNode / 静音开关、独立二进制输入通道、主机中心 Hub 面板 / 实时客户端状态 / 连接记录与手柄调校；当前 28 项）
 node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --shot target\web-stream.png --panel-shot target\web-panel.png --hub-shot target\web-hub.png
-# 模拟局域网 HTTP（非安全上下文）：隐藏 AudioWorkletNode，验证 ScriptProcessor 回退仍能初始化和播放 PCM（21 项）
+# 模拟局域网 HTTP（非安全上下文）：隐藏 AudioWorkletNode，验证 ScriptProcessor 回退仍能初始化和播放 PCM
 node scripts/e2e-browser.mjs --audio-fallback --debug-port 9334 --url "http://127.0.0.1:18765/?key=<配对码>" --shot target\web-stream-fallback.png
 # 强制 MSE 回退路径回归（在 URL 后附加 &mse=1）
 node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>&mse=1" --shot target\web-stream-mse.png --panel-shot target\web-panel-mse.png
 
-# 移动端浏览器 E2E（Edge CDP 移动仿真：390×844 竖屏 + 844×390 横屏触控；含 Hub 底部 sheet；当前 38 项）
+# 移动端浏览器 E2E（Edge CDP 移动仿真：390×844 竖屏 + 844×390 横屏触控；含 Hub 底部 sheet；当前 41 项）
 node scripts/e2e-mobile.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --shot target\mobile-gamepad.png --connect-shot target\mobile-connect.png --dock-shot target\mobile-dock.png --trackpad-shot target\mobile-trackpad.png --panel-shot target\mobile-panel.png --portrait-shot target\mobile-portrait.png --hub-shot target\mobile-hub.png
 ```
 
-- 当前测试基线：`cargo test` **25 项**单元测试全部通过（LUI1 二进制编解码与文本标签、单批 `SendInput`、手柄键鼠映射批处理与畸形包安全测试、H.264 SPS VUI 改写与 `colr` 封装、5.1 / 7.1 下混与声道映射、游戏配置 / `auto_bitrate` 与管理员启动字段补丁、封面上传解码裁切 960×600 与非法图片拒绝、HTTP Range 解析 206/416 边界、图标提取等）；`scripts/e2e-api.mjs` **90 项**（含 120 FPS / ABR 配置、采集目标列表、单游戏 profile / 封面上传与恢复默认、录制 / 回放 fMP4 落盘与下载、Range 206 分段 / 后缀 / 416 拒绝、文本注入、剪贴板往返、观战隔离、单客户端踢出、配对码轮换、PWA 资源）；`scripts/e2e-browser.mjs` **27 项**（桌面串流、AudioWorklet 与 `--audio-fallback` 两种音频路径、浏览器音量和静音开关、二进制输入通道、Hub 面板加载与手柄调校持久化、Hub 游戏编辑器保存单游戏 profile、通过文件输入上传封面 / 恢复默认封面、卡片版本戳封面 URL 与 profile 标签、触控调校滑杆持久化与 CSS 变量）；`scripts/e2e-mobile.mjs` **41 项**（触控自动识别、配对页移动适配、横 / 竖屏布局、虚拟手柄多点触控与主机 `gamepad_packets` / LUI1 通道、移动底部菜单与浏览器音量滑块、触控板拖拽 / 单击 / 双指右击 / 滚轮 / 按住左键 / Esc、软键盘字符 diff 与主机 `keys_injected`、设置 / 帮助 / Hub 底部 sheet 与面板打开时隐藏触控层、触控控件缩放 0.9× / 不透明度 0.6 实时生效并保持视口内、恢复默认、无 JS 错误）。
+- 当前测试基线：`cargo test` **25 项**单元测试全部通过（LUI1 二进制编解码与文本标签、单批 `SendInput`、手柄键鼠映射批处理与畸形包安全测试、H.264 SPS VUI 改写与 `colr` 封装、5.1 / 7.1 下混与声道映射、游戏配置 / `auto_bitrate` 与管理员启动字段补丁、封面上传解码裁切 960×600 与非法图片拒绝、HTTP Range 解析 206/416 边界、图标提取等）；`scripts/e2e-api.mjs` **104 项**（含 120 FPS / ABR 配置、采集目标列表、单游戏 profile / 封面上传与恢复默认、录制 / 回放 fMP4 落盘与下载、Range 206 分段 / 后缀 / 416 拒绝、文本注入、剪贴板往返、观战隔离、单客户端踢出与历史原因、`hello.client_id`、在线遥测与独立输入通道、旧输入连接延迟关闭不误释放、6 秒心跳保活、同标签页重连计数、客户端断开上报关联历史、裸 TCP 异常断开分类、10 次快速重连不泄漏、清空历史、限流下正确配对码仍可连接、配对码轮换、PWA 资源）；`scripts/e2e-browser.mjs` **28 项**（桌面串流、AudioWorklet 与 `--audio-fallback` 两种音频路径、浏览器音量和静音开关、二进制输入通道、Hub 面板加载与手柄调校持久化、Hub 实时输入通道 / 遥测 / 连接记录区、Hub 游戏编辑器保存单游戏 profile、通过文件输入上传封面 / 恢复默认封面、卡片版本戳封面 URL 与 profile 标签、触控调校滑杆持久化与 CSS 变量）；`scripts/e2e-mobile.mjs` **41 项**（触控自动识别、配对页移动适配、横 / 竖屏布局、虚拟手柄多点触控与主机 `gamepad_packets` / LUI1 通道、移动底部菜单与浏览器音量滑块、触控板拖拽 / 单击 / 双指右击 / 滚轮 / 按住左键 / Esc、软键盘字符 diff 与主机 `keys_injected`、设置 / 帮助 / Hub 底部 sheet 与面板打开时隐藏触控层、触控控件缩放 0.9× / 不透明度 0.6 实时生效并保持视口内、恢复默认、无 JS 错误）；`scripts/e2e-stability.mjs` **7 项**（静默半开 TCP 连接 25 秒被 `idle_timeout` 回收、15 次快速重连全部落盘且无在线泄漏、历史文件持久化含 `idle_timeout`、异常断开后新客户端仍正常串流）。
 
 - `scripts/e2e-api.mjs` 会用系统自带的 `csc.exe` 编译一个 900×620 的 WinForms 测试窗口（`LumaPlayTestGame.exe`）用于验证启动、运行状态与自动切换采集窗口；若 `csc.exe` 不存在会自动跳过启动相关用例。
 - `scripts/e2e-browser.mjs` 仅依赖 Node 22 原生 WebSocket（无 npm 依赖），使用 Edge（或 `--browser` 指定 Chrome）无头模式；在无桌面会话 / 远程会话中桌面画面可能为黑屏，此时 canvas 与统计仍应正常工作。
@@ -255,6 +260,13 @@ node scripts/e2e-mobile.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --sh
 
 ## 常见问题与已知限制
 
+- **客户端频繁断连 / 画面或控制突然卡住**：先打开主机中心 Hub（或原生启动器「配对与连接」），查看「在线客户端」与「连接记录」判断是主连接还是输入通道中断：
+  - `idle_timeout`（心跳超时（半开连接））：通常是 Mac 休眠、Wi-Fi 切换 / 漫游或路由器 NAT 超时导致 TCP 半开，主机已在新版本中 25 秒内识别并回收；
+  - `connection_lost` / `read_error`：浏览器或网络路径直接断开（未发送 WebSocket Close 帧），历史里的「客户端观察」可看到关闭码（如 1006 网络异常中断）、断开前多久没收到主机数据、页面是否在后台、浏览器是否离线、Wi-Fi 制式（`effective_type`）；
+  - `write_timeout` / `write_error`：主机向该客户端发送阻塞超过 10 秒或链路断开（通常是 Wi-Fi 信号弱 / 握手失败 / 客户端设备睡眠）；建议让 Mac 使用 5 GHz Wi-Fi、关闭 Wi-Fi 低功耗 / 睡眠，或改用有线网络；
+  - `input_drops`：独立输入通道异常中断次数；新版本输入通道每 5 秒有心跳保活，浏览器 12 秒收不到 keepalive 会自动切回主连接并重连，不会再把按键发给死连接；
+  - `client_close` / `kicked` / `kick_all`：主动关闭或主机踢出，属于正常操作。
+  若浏览器端卡住超过 7 秒无任何主机数据，客户端 watchdog 会主动重建连接并按 450 ms→5 秒退避重试约 2 分钟；Host Hub「连接记录」中带「本地心跳触发重连」的记录即由此触发。仍反复出现 `read_error` / `connection_lost` 时优先排查 Wi-Fi 信号、AP 漫游、Mac 睡眠与第三方安全软件。
 - **Mac 浏览器打不开页面**：确认 Mac 与 Windows 在同一局域网；Windows 防火墙允许 `LumaPlay.exe` 或放行 TCP 端口（默认 8765）。可在管理员 PowerShell 中执行：
   `New-NetFirewallRule -DisplayName "LumaPlay" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow -Profile Private`
 - **画面卡顿 / 帧率低**：先在浏览器「画质」或启动器设置中降低分辨率、帧率或 H.264 画质（码率目标）；优先使用有线网络或 5GHz Wi-Fi。主机端已默认开启 1920px / 60 FPS / H.264 画质 85、TCP_NODELAY 与高优先级采集/编码线程；H.264 使用 2 秒 GOP、按需 IDR 与拥塞自适应降码率，断流后会自动从最近关键帧重同步。若画面动态很大导致带宽占满，可降低 H.264 画质档位（40–95 对应约 0.045–0.130 bit/pixel/frame，1080p60 约 1.5–60 Mbps）。
@@ -276,7 +288,7 @@ node scripts/e2e-mobile.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --sh
   - 浏览器端优先使用 WebCodecs H.264 解码（`VideoDecoder`，Chrome / Edge 94+ / Safari 16.4+ 等）；不支持时自动回退 MSE H.264（`MediaSource.isTypeSupported('video/mp4; codecs="avc1.xxyyzz"')`）。可用 `?mse=1` 强制走 MSE 做对比；老旧或缺少 H.264 解码器的浏览器会显示错误提示而不能播放。
   - 封面导入与单游戏配置也可在原生启动器或直接调用 `PATCH /api/games/{id}` / `POST /api/games/{id}/cover` 完成；浏览器 Hub 与两者能力对齐。
   - 需要 Windows 10 1903+ / Windows 11 的 Windows Graphics Capture 能力。
-- **数据目录**：调试构建默认 `./data`，发布构建默认在 `<exe 所在目录>/data`；可用 `--data-dir` 或 `LUMAPLAY_DATA_DIR` 覆盖。删除 `data/` 即重置全部设置与游戏库。
+- **数据目录**：调试构建默认 `./data`，发布构建默认在 `<exe 所在目录>/data`；可用 `--data-dir` 或 `LUMAPLAY_DATA_DIR` 覆盖。`data/connection_history.json` 持久化最近 200 条客户端连接记录（含断开原因、遥测与客户端上报），删除该文件只会清空历史而不影响设置与游戏库；删除整个 `data/` 即重置全部设置与游戏库。
 
 ---
 

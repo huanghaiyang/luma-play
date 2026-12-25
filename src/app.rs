@@ -1,6 +1,6 @@
 //! Shared application state and game-launch orchestration.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
@@ -40,14 +41,131 @@ pub enum AuthError {
     RateLimited,
 }
 
+/// Live telemetry reported by a browser through `feedback` messages.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ClientMetrics {
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub target_fps: Option<f64>,
+    #[serde(default)]
+    pub bitrate_mbps: Option<f64>,
+    #[serde(default)]
+    pub queue: Option<u64>,
+    #[serde(default)]
+    pub age_ms: Option<f64>,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub auto_bitrate: Option<bool>,
+    #[serde(default)]
+    pub resync: Option<bool>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+/// What the browser itself observed when its previous socket closed. Reported on the next
+/// successful connection (so it still arrives even if the network was down at close time).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ClientReport {
+    #[serde(default)]
+    pub code: Option<u16>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub was_clean: bool,
+    #[serde(default)]
+    pub at_ms: u64,
+    #[serde(default)]
+    pub last_rx_age_ms: Option<u64>,
+    #[serde(default)]
+    pub hidden: Option<bool>,
+    #[serde(default)]
+    pub online: Option<bool>,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub rtt_ms: Option<f64>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default)]
+    pub bitrate_mbps: Option<f64>,
+    #[serde(default)]
+    pub input_transport: Option<String>,
+    #[serde(default)]
+    pub downlink_mbps: Option<f64>,
+    #[serde(default)]
+    pub effective_type: Option<String>,
+}
+
+/// One finished browser connection, persisted to `data/connection_history.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConnectionRecord {
+    pub id: u64,
+    #[serde(default)]
+    pub tab_id: String,
+    pub ip: String,
+    pub user_agent: String,
+    #[serde(default)]
+    pub spectate: bool,
+    #[serde(default)]
+    pub reconnect_count: u32,
+    pub connected_at_ms: u64,
+    pub disconnected_at_ms: u64,
+    pub duration_ms: u64,
+    /// Stable cause code, e.g. `client_close`, `kicked`, `kick_all`, `read_error`,
+    /// `connection_lost`, `write_error`, `write_timeout`, `idle_timeout`, `handshake_error`.
+    pub end_reason: String,
+    #[serde(default)]
+    pub end_detail: String,
+    #[serde(default)]
+    pub ws_close_code: Option<u16>,
+    #[serde(default)]
+    pub frames_sent: u64,
+    #[serde(default)]
+    pub bytes_sent: u64,
+    #[serde(default)]
+    pub input_packets: u64,
+    #[serde(default)]
+    pub input_connects: u32,
+    #[serde(default)]
+    pub input_drops: u32,
+    #[serde(default)]
+    pub input_last_drop: String,
+    #[serde(default)]
+    pub metrics: ClientMetrics,
+    #[serde(default)]
+    pub client_report: Option<ClientReport>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientInfo {
     pub id: u64,
+    pub tab_id: String,
     pub ip: String,
     pub user_agent: String,
     pub connected_at_ms: u64,
     pub spectate: bool,
+    pub reconnect_count: u32,
+    pub last_activity_ms: u64,
+    pub input_connected: bool,
+    pub input_connected_at_ms: u64,
+    pub input_socket_gen: u64,
+    pub input_connects: u32,
+    pub input_drops: u32,
+    pub input_last_drop: String,
+    pub frames_sent: u64,
+    pub bytes_sent: u64,
+    pub input_packets: u64,
+    pub keyframe_requests: u64,
+    pub metrics: ClientMetrics,
+    pub last_client_report: Option<ClientReport>,
 }
+
+const MAX_CONNECTION_HISTORY: usize = 200;
+const RECONNECT_WINDOW_MS: u64 = 10 * 60 * 1000;
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -62,6 +180,12 @@ pub struct AppState {
     pub clients: AtomicUsize,
     pub client_list: Mutex<HashMap<u64, ClientInfo>>,
     next_client_id: AtomicU64,
+    next_input_gen: AtomicU64,
+    latest_input_gen: AtomicU64,
+    /// Finished connection records, oldest first (capped at MAX_CONNECTION_HISTORY).
+    pub connection_history: Mutex<VecDeque<ConnectionRecord>>,
+    /// Client reports that arrived before the server noticed the old socket had died.
+    pending_reports: Mutex<HashMap<u64, ClientReport>>,
     /// Broadcasts a single client id to disconnect; handle_socket watches this alongside `kick_tx`.
     pub kick_one_tx: broadcast::Sender<u64>,
     pub events: broadcast::Sender<String>,
@@ -86,6 +210,15 @@ pub fn new_pairing_code() -> String {
 impl AppState {
     pub fn new(data_dir: PathBuf, cli_port_override: Option<u16>) -> Arc<Self> {
         let _ = std::fs::create_dir_all(data_dir.join("covers"));
+        let history_path = data_dir.join("connection_history.json");
+        let mut history: VecDeque<ConnectionRecord> = std::fs::read(&history_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<ConnectionRecord>>(&b).ok())
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default();
+        while history.len() > MAX_CONNECTION_HISTORY {
+            history.pop_front();
+        }
         let mut settings = library::load_settings(&data_dir);
         settings.sanitize();
         let games = library::load_games(&data_dir);
@@ -129,6 +262,10 @@ impl AppState {
             clients: AtomicUsize::new(0),
             client_list: Mutex::new(HashMap::new()),
             next_client_id: AtomicU64::new(1),
+            next_input_gen: AtomicU64::new(1),
+            latest_input_gen: AtomicU64::new(0),
+            connection_history: Mutex::new(history),
+            pending_reports: Mutex::new(HashMap::new()),
             kick_one_tx,
             events,
             kick_tx,
@@ -150,19 +287,22 @@ impl AppState {
 
     pub fn verify_key(&self, key: &str, ip: IpAddr) -> Result<(), AuthError> {
         let now = Instant::now();
+        let normalized = key.trim().to_ascii_uppercase();
+        let expected = self.pairing_code.read().clone();
         {
             let mut map = self.auth_failures.lock();
             map.retain(|_, (_, t)| now.duration_since(*t) < Duration::from_secs(60));
+            // The current pairing code is always accepted (and clears the IP's failure
+            // streak). A stale browser tab retrying an old code from the same NAT must not
+            // rate-limit the legitimate device that has the correct code.
+            if normalized == expected {
+                map.remove(&ip);
+                return Ok(());
+            }
             if let Some((count, _)) = map.get(&ip) {
                 if *count >= 12 {
                     return Err(AuthError::RateLimited);
                 }
-            }
-            let normalized = key.trim().to_ascii_uppercase();
-            let expected = self.pairing_code.read().clone();
-            if normalized == expected {
-                map.remove(&ip);
-                return Ok(());
             }
             let entry = map.entry(ip).or_insert((0, now));
             entry.0 += 1;
@@ -327,39 +467,346 @@ impl AppState {
         let _ = self.kick_tx.send(current.wrapping_add(1));
     }
 
-    pub fn register_client(&self, ip: String, user_agent: String, spectate: bool) -> u64 {
+    pub fn register_client(&self, ip: String, user_agent: String, spectate: bool, tab_id: String) -> u64 {
         let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let now = library::now_ms() as u64;
+        // Count how many times this browser tab reconnected within the recent window.
+        let reconnect_count = {
+            let hist = self.connection_history.lock();
+            hist.iter()
+                .filter(|r| {
+                    now.saturating_sub(r.disconnected_at_ms) <= RECONNECT_WINDOW_MS
+                        && if !tab_id.is_empty() {
+                            r.tab_id == tab_id
+                        } else {
+                            r.ip == ip && r.user_agent == user_agent
+                        }
+                })
+                .count() as u32
+        };
         self.client_list.lock().insert(
             id,
             ClientInfo {
                 id,
-                ip,
+                tab_id: tab_id.clone(),
+                ip: ip.clone(),
                 user_agent,
-                connected_at_ms: library::now_ms() as u64,
+                connected_at_ms: now,
                 spectate,
+                reconnect_count,
+                last_activity_ms: now,
+                input_connected: false,
+                input_connected_at_ms: 0,
+                input_socket_gen: 0,
+                input_connects: 0,
+                input_drops: 0,
+                input_last_drop: String::new(),
+                frames_sent: 0,
+                bytes_sent: 0,
+                input_packets: 0,
+                keyframe_requests: 0,
+                metrics: ClientMetrics::default(),
+                last_client_report: None,
             },
+        );
+        tracing::info!(
+            "client #{id} connected from {ip} spectate={spectate} tab={} reconnects_10m={reconnect_count}",
+            if tab_id.is_empty() { "-" } else { tab_id.as_str() }
         );
         id
     }
 
-    pub fn unregister_client(&self, id: u64) {
-        self.client_list.lock().remove(&id);
+    /// Marks any inbound traffic / protocol pong from the browser as liveness.
+    pub fn mark_client_activity(&self, id: u64) {
+        if let Some(info) = self.client_list.lock().get_mut(&id) {
+            info.last_activity_ms = library::now_ms() as u64;
+        }
+    }
+
+    pub fn record_client_output(&self, id: u64, frame: bool, bytes: u64) {
+        if let Some(info) = self.client_list.lock().get_mut(&id) {
+            info.bytes_sent += bytes;
+            if frame {
+                info.frames_sent += 1;
+            }
+        }
+    }
+
+    pub fn record_client_input(&self, id: u64) {
+        if let Some(info) = self.client_list.lock().get_mut(&id) {
+            info.input_packets += 1;
+        }
+    }
+
+    pub fn record_keyframe_request(&self, id: u64) {
+        if let Some(info) = self.client_list.lock().get_mut(&id) {
+            info.keyframe_requests += 1;
+        }
+    }
+
+    pub fn update_client_feedback(&self, id: u64, v: &Value) {
+        let mut map = self.client_list.lock();
+        let Some(info) = map.get_mut(&id) else { return };
+        let m = &mut info.metrics;
+        if let Some(x) = v.get("rtt").and_then(Value::as_f64) {
+            m.rtt_ms = Some(x);
+        }
+        if let Some(x) = v.get("fps").and_then(Value::as_f64) {
+            m.fps = Some(x);
+        }
+        if let Some(x) = v.get("targetFps").and_then(Value::as_f64) {
+            m.target_fps = Some(x);
+        }
+        if let Some(x) = v.get("bitrateMbps").and_then(Value::as_f64) {
+            m.bitrate_mbps = Some(x);
+        }
+        if let Some(x) = v.get("queue").and_then(Value::as_u64) {
+            m.queue = Some(x);
+        }
+        if let Some(x) = v.get("ageMs").and_then(Value::as_f64) {
+            m.age_ms = Some(x);
+        }
+        if let Some(x) = v.get("mode").and_then(Value::as_str) {
+            m.mode = x.chars().take(24).collect();
+        }
+        if let Some(x) = v.get("autoBitrate").and_then(Value::as_bool) {
+            m.auto_bitrate = Some(x);
+        }
+        if let Some(x) = v.get("resync").and_then(Value::as_bool) {
+            m.resync = Some(x);
+        }
+        m.updated_at_ms = library::now_ms() as u64;
+    }
+
+    /// Assigns a generation number to a new `/api/input` socket and links it to the stream
+    /// client so the Hub can show whether the low-latency input channel is up.
+    pub fn begin_input_socket(&self, client_id: Option<u64>) -> u64 {
+        let epoch = self.next_input_gen.fetch_add(1, Ordering::Relaxed);
+        self.latest_input_gen.store(epoch, Ordering::Relaxed);
+        if let Some(id) = client_id {
+            if let Some(info) = self.client_list.lock().get_mut(&id) {
+                info.input_connected = true;
+                info.input_connected_at_ms = library::now_ms() as u64;
+                info.input_socket_gen = epoch;
+                info.input_connects += 1;
+                info.last_activity_ms = info.input_connected_at_ms;
+            }
+        }
+        epoch
+    }
+
+    /// Finalizes an input socket. Returns true only when this socket was the client's active
+    /// input channel and therefore its held keys/mouse/buttons must be released. A stale
+    /// half-open socket closing late must not release input held by a newer reconnected one.
+    pub fn finish_input_socket(&self, epoch: u64, client_id: Option<u64>, reason: &str) -> bool {
+        let release = if let Some(id) = client_id {
+            let mut map = self.client_list.lock();
+            match map.get_mut(&id) {
+                Some(info) if info.input_socket_gen == epoch => {
+                    info.input_connected = false;
+                    // A deliberate close (main session ending / host kick) is not an input
+                    // drop. Only abnormal losses (read/write error, half-open timeout, lost)
+                    // are counted and surfaced in Hub / history.
+                    let normal = matches!(reason, "input_client_close" | "input_kicked" | "input_server_shutdown");
+                    if !normal {
+                        info.input_drops += 1;
+                        info.input_last_drop = reason.chars().take(64).collect();
+                    }
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            self.latest_input_gen.load(Ordering::Relaxed) == epoch
+        };
+        tracing::info!(
+            "input socket gen={epoch} client={} closed: reason={reason} release={release}",
+            client_id.map(|v| v.to_string()).unwrap_or_else(|| "-".to_string())
+        );
+        release
+    }
+
+    /// Stores a client-observed close report against its session record. If the server has not
+    /// yet noticed the old socket died, the report is held until that session is finalized.
+    pub fn record_client_report(&self, session_id: u64, report: ClientReport) {
+        let mut updated = false;
+        {
+            let mut hist = self.connection_history.lock();
+            if let Some(rec) = hist.iter_mut().rev().find(|r| r.id == session_id) {
+                rec.client_report = Some(report.clone());
+                updated = true;
+            }
+        }
+        if let Some(info) = self.client_list.lock().get_mut(&session_id) {
+            info.last_client_report = Some(report.clone());
+            updated = true;
+        }
+        if updated {
+            let recs: Vec<ConnectionRecord> = self.connection_history.lock().iter().cloned().collect();
+            self.save_history(&recs);
+            return;
+        }
+        let mut pending = self.pending_reports.lock();
+        if pending.len() >= 64 {
+            pending.clear();
+        }
+        pending.insert(session_id, report);
+    }
+
+    fn save_history(&self, records: &[ConnectionRecord]) {
+        let path = self.data_dir.join("connection_history.json");
+        let tmp = path.with_extension("json.tmp");
+        match serde_json::to_vec_pretty(records) {
+            Ok(data) => {
+                if let Err(e) = std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, &path)) {
+                    tracing::warn!("failed to persist connection history: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("failed to serialize connection history: {e}"),
+        }
+    }
+
+    /// Removes the online entry, appends a completed record to history and persists it.
+    pub fn finish_client(
+        &self,
+        id: u64,
+        end_reason: &str,
+        end_detail: String,
+        ws_close_code: Option<u16>,
+    ) -> Option<ConnectionRecord> {
+        let info = self.client_list.lock().remove(&id)?;
+        let now = library::now_ms() as u64;
+        let client_report = self.pending_reports.lock().remove(&id).or(info.last_client_report);
+        let record = ConnectionRecord {
+            id,
+            tab_id: info.tab_id,
+            ip: info.ip,
+            user_agent: info.user_agent,
+            spectate: info.spectate,
+            reconnect_count: info.reconnect_count,
+            connected_at_ms: info.connected_at_ms,
+            disconnected_at_ms: now,
+            duration_ms: now.saturating_sub(info.connected_at_ms),
+            end_reason: end_reason.to_string(),
+            end_detail: end_detail.chars().take(300).collect(),
+            ws_close_code,
+            frames_sent: info.frames_sent,
+            bytes_sent: info.bytes_sent,
+            input_packets: info.input_packets,
+            input_connects: info.input_connects,
+            input_drops: info.input_drops,
+            input_last_drop: info.input_last_drop,
+            metrics: info.metrics,
+            client_report,
+        };
+        let snapshot = {
+            let mut hist = self.connection_history.lock();
+            hist.push_back(record.clone());
+            while hist.len() > MAX_CONNECTION_HISTORY {
+                hist.pop_front();
+            }
+            hist.iter().cloned().collect::<Vec<_>>()
+        };
+        self.save_history(&snapshot);
+        tracing::info!(
+            "client #{} disconnected: reason={} detail={} duration={}ms frames={} bytes={} input_drops={} reconnects_10m={}",
+            record.id,
+            record.end_reason,
+            if record.end_detail.is_empty() { "-" } else { record.end_detail.as_str() },
+            record.duration_ms,
+            record.frames_sent,
+            record.bytes_sent,
+            record.input_drops,
+            record.reconnect_count
+        );
+        Some(record)
     }
 
     pub fn clients_json(&self) -> Vec<Value> {
+        let now = library::now_ms() as u64;
         let mut list: Vec<ClientInfo> = self.client_list.lock().values().cloned().collect();
         list.sort_by_key(|c| c.id);
         list.into_iter()
             .map(|c| {
+                let metrics = serde_json::to_value(&c.metrics).unwrap_or(Value::Null);
                 serde_json::json!({
                     "id": c.id,
+                    "session_id": c.id,
+                    "tab_id": c.tab_id,
                     "ip": c.ip,
                     "user_agent": c.user_agent,
                     "connected_at_ms": c.connected_at_ms,
+                    "duration_ms": now.saturating_sub(c.connected_at_ms),
                     "spectate": c.spectate,
+                    "reconnect_count": c.reconnect_count,
+                    "last_activity_ms": c.last_activity_ms,
+                    "idle_ms": now.saturating_sub(c.last_activity_ms),
+                    "input_connected": c.input_connected,
+                    "input_connected_at_ms": c.input_connected_at_ms,
+                    "input_connects": c.input_connects,
+                    "input_drops": c.input_drops,
+                    "input_last_drop": c.input_last_drop,
+                    "frames_sent": c.frames_sent,
+                    "bytes_sent": c.bytes_sent,
+                    "input_packets": c.input_packets,
+                    "keyframe_requests": c.keyframe_requests,
+                    "metrics": metrics,
+                    "client_report": c.last_client_report,
                 })
             })
             .collect()
+    }
+
+    pub fn clients_history_json(&self, limit: usize) -> Vec<Value> {
+        let hist = self.connection_history.lock();
+        hist.iter()
+            .rev()
+            .take(limit)
+            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+            .collect()
+    }
+
+    pub fn clients_summary(&self) -> Value {
+        let online = self.client_list.lock().len();
+        let now = library::now_ms() as u64;
+        let hist = self.connection_history.lock();
+        let mut recent_disconnects = 0u32;
+        let mut recent_reconnects = 0u32;
+        let mut recent_abnormal = 0u32;
+        let mut abnormal_total = 0u32;
+        for rec in hist.iter() {
+            let normal = matches!(
+                rec.end_reason.as_str(),
+                "client_close" | "client_disconnect" | "kicked" | "kick_all" | "host_shutdown"
+            );
+            if !normal {
+                abnormal_total += 1;
+            }
+            if now.saturating_sub(rec.disconnected_at_ms) <= RECONNECT_WINDOW_MS {
+                recent_disconnects += 1;
+                if rec.reconnect_count > 0 {
+                    recent_reconnects += 1;
+                }
+                if !normal {
+                    recent_abnormal += 1;
+                }
+            }
+        }
+        serde_json::json!({
+            "online": online,
+            "history_total": hist.len(),
+            "recent_window_ms": RECONNECT_WINDOW_MS,
+            "recent_disconnects": recent_disconnects,
+            "recent_reconnects": recent_reconnects,
+            "recent_abnormal": recent_abnormal,
+            "abnormal_total": abnormal_total,
+        })
+    }
+
+    pub fn clear_client_history(&self) {
+        self.connection_history.lock().clear();
+        self.pending_reports.lock().clear();
+        self.save_history(&[]);
     }
 
     /// Disconnect one browser client (by id from `/api/clients`). Returns false if unknown.

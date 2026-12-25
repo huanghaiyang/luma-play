@@ -425,6 +425,21 @@ async function main() {
     return v.targets > 0 && /开机自启/.test(v.host) ? v : null;
   }, 5000, 'hub panel populated');
   check('hub panel opens and loads targets/host/clients/recording', !hub.hidden && hub.rect[2] > 300 && hub.targets > 0 && hub.hasRecStart && hub.hasStartup && hub.hasGp && hub.clients.length > 0 && hub.rec.length > 0 && hub.gamesHtml > 0, JSON.stringify(hub));
+  const clientStatus = await waitFor(async () => {
+    const v = await evaluate(`(() => {
+      const txt = document.querySelector('#hub-clients')?.textContent || '';
+      const sum = document.querySelector('#hub-client-summary')?.textContent || '';
+      const panel = document.querySelector('#panel-hub')?.textContent || '';
+      return {
+        txt, sum,
+        hasHistoryTitle: /连接记录（含断开原因）/.test(panel),
+        hasHistoryBox: !!document.querySelector('#hub-client-history'),
+        hasClear: !!document.querySelector('[data-hub="clients-history-clear"]'),
+      };
+    })()`);
+    return /输入通道正常/.test(v.txt) && /RTT/.test(v.txt) && /已连接/.test(v.txt) && /近 10 分钟断开/.test(v.sum) && v.hasHistoryTitle && v.hasHistoryBox && v.hasClear ? v : null;
+  }, 6000, 'hub live client status + history section').catch(() => null);
+  check('hub shows live input channel / telemetry + connection history section', !!clientStatus, JSON.stringify(clientStatus));
   const gp = await evaluate(`(() => {
     const inp = document.querySelector('#hub-gp-dz');
     inp.value = '0.2'; inp.dispatchEvent(new Event('input', { bubbles: true }));

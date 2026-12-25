@@ -1026,6 +1026,16 @@ body.is-spectating .audio-ctl { opacity: 1; }
 .hub-cover-fallback { display: grid; place-items: center; font-weight: 700; color: #cfc8ff; background: linear-gradient(135deg, rgba(124, 92, 255, 0.42), rgba(46, 230, 214, 0.28)); }
 .hub-tag { display: inline-block; margin-left: 4px; padding: 1px 5px; border-radius: 5px; font-size: 10px; font-weight: 500; color: #cfc8ff; background: rgba(124, 92, 255, 0.2); vertical-align: middle; }
 .hub-tag.live { color: #9ff3d7; background: rgba(62, 230, 168, 0.16); }
+.hub-tag.warn { color: #ffd79a; background: rgba(255, 184, 76, 0.16); }
+.hub-tag.bad { color: #ffb3c0; background: rgba(255, 92, 122, 0.18); }
+.hub-row-main .hub-line { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.5; color: #aeb8d8; }
+.hub-row.history-row { align-items: flex-start; }
+.hub-row.history-row .hub-row-main span { white-space: normal; overflow: visible; text-overflow: clip; }
+.hub-row.hub-client-row { align-items: flex-start; }
+.hub-summary { margin-top: 6px; }
+.hub-summary.warn { color: #ffd79a; }
+.hub-subhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 12px; font-size: 11.5px; color: var(--muted); }
+.hub-history { max-height: 260px; }
 .hub-empty { margin: 4px 0; font-size: 11.5px; color: var(--muted-2); line-height: 1.6; }
 .hub-note { font-size: 12px; color: #c5cdea; line-height: 1.55; }
 .hub-inline { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }

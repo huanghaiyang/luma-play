@@ -280,6 +280,40 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   }
   function nowMs() { return performance.now(); }
 
+  // Stable per-tab id so the host can group reconnects of the same browser tab even
+  // across page reloads within this tab.
+  function getTabId() {
+    const k = 'lumaplay.tabId.v1';
+    try {
+      let v = sessionStorage.getItem(k);
+      if (!v) {
+        v = (typeof crypto !== 'undefined' && crypto.randomUUID)
+          ? crypto.randomUUID()
+          : `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+        sessionStorage.setItem(k, v);
+      }
+      return v;
+    } catch (_) {
+      return 'tab';
+    }
+  }
+  function describeCloseCode(code) {
+    const c = Number(code);
+    switch (c) {
+      case 1000: return '正常关闭';
+      case 1001: return '页面离开';
+      case 1005: return '未收到关闭码';
+      case 1006: return '网络异常中断';
+      case 1011: return '主机内部错误';
+      case 1012: return '主机重启';
+      case 1013: return '主机繁忙';
+      case 1015: return 'TLS 握手失败';
+      case 4001: return '被主机移出';
+      case 4002: return '心跳超时';
+      default: return c ? `关闭码 ${c}` : '连接中断';
+    }
+  }
+
   // ------------------------------------------------------------
   // Application state
   // ------------------------------------------------------------
@@ -293,6 +327,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     fatalClose: false,
     lastNotice: '',
     helloSent: false,
+    clientId: null,
+    lastServerMessageAt: 0,
+    pendingReports: [],
+    lastCloseInfo: null,
+    reconnectReason: '',
     host: '',
     version: '',
     target: null,
@@ -316,7 +355,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     mediaLatencyMs: null,
     panels: { settings: false, help: false, hub: false },
     spectate: false,
-    hub: { recording: null, recordings: [], clients: [], targets: null, games: [], startup: null, busy: false, editingId: null, coverBust: {} },
+    hub: { recording: null, recordings: [], clients: [], history: [], summary: null, targets: null, games: [], startup: null, busy: false, editingId: null, coverBust: {} },
     gamepadTune: { deadzone: 0.08, sensitivity: 1, invertY: false, rumble: true },
     touchTune: { scale: 1, opacity: 1 },
     touchUi: false,
@@ -414,6 +453,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   let inputWsGeneration = 0;
   let inputReconnectTimer = 0;
   let inputReconnectAttempt = 0;
+  let inputLastSeenAt = 0;
+  let streamLastForcedReconnectAt = 0;
+  const STREAM_SILENCE_MS = 7000;
+  const INPUT_SILENCE_MS = 12000;
   let media = null; // active MSE session (see createMediaSession)
   let mediaGeneration = 0;
   let resyncTimer = 0;
@@ -458,6 +501,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       'tp-btn-keyboard', 'tp-btn-esc', 'mobile-key-input', 'vg-stick-left', 'vg-stick-right',
       'vg-face', 'vg-dpad', 'set-auto-bitrate', 'btn-hub', 'panel-hub', 'spectate-badge',
       'hub-host-state', 'hub-startup-btn', 'hub-pair-result', 'hub-clients', 'hub-client-count',
+      'hub-client-summary', 'hub-client-history',
       'hub-games', 'hub-game-path', 'hub-game-name', 'hub-targets', 'hub-rec-status',
       'hub-rec-list', 'hub-rec-start', 'hub-rec-stop', 'hub-rec-replay', 'hub-text',
       'hub-gp-dz', 'hub-gp-dz-val', 'hub-gp-sens', 'hub-gp-sens-val', 'hub-gp-inv', 'hub-gp-rumble',
@@ -635,16 +679,41 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     flushInputOutbox();
   }
 
+  function dropInputSocket(sock) {
+    if (sock && inputWs !== sock) return;
+    const old = inputWs;
+    inputWs = null;
+    inputWsGeneration++;
+    if (old) {
+      old.onopen = null;
+      old.onclose = null;
+      old.onerror = null;
+      old.onmessage = null;
+      try { old.close(); } catch (_) { /* ignore */ }
+    }
+    state.input.transport = 'json';
+    state.input.outbox.length = 0;
+    state.input.outboxScheduled = false;
+    if (state.connected && state.screen === 'stream' && !state.reconnecting) {
+      // The host releases held inputs when the input socket closes; drop local key
+      // state too and send release_all over the main socket before reconnecting.
+      releaseInputLocal();
+      sendJson({ type: 'input', kind: 'release_all' });
+      scheduleInputReconnect();
+    }
+  }
+
   // Dedicated input WebSocket: isolated from the video/audio stream socket so H.264
   // backpressure on the main socket can never queue keyboard / mouse / gamepad packets.
   function openInputSocket() {
     if (state.spectate) return;
     if (!state.connected || state.reconnecting) return;
+    if (!state.clientId) return;
     if (inputWs && (inputWs.readyState === WebSocket.OPEN || inputWs.readyState === WebSocket.CONNECTING)) return;
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
     let sock;
     try {
-      sock = new WebSocket(`${scheme}://${location.host}/api/input?key=${encodeURIComponent(state.key)}`);
+      sock = new WebSocket(`${scheme}://${location.host}/api/input?key=${encodeURIComponent(state.key)}&client=${encodeURIComponent(state.clientId)}&tab=${encodeURIComponent(getTabId())}`);
     } catch (_) {
       scheduleInputReconnect();
       return;
@@ -655,22 +724,20 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     sock.onopen = () => {
       if (gen !== inputWsGeneration) { try { sock.close(); } catch (_) { /* ignore */ } return; }
       inputReconnectAttempt = 0;
+      inputLastSeenAt = nowMs();
       state.input.transport = 'binary';
       flushInputOutbox();
     };
+    // The host sends a tiny app-level keepalive JSON every 5 s on this socket so the
+    // browser can detect a half-open input channel (packets would silently vanish)
+    // and fall back to the main socket immediately.
+    sock.onmessage = () => {
+      if (gen !== inputWsGeneration) return;
+      inputLastSeenAt = nowMs();
+    };
     sock.onclose = () => {
       if (gen !== inputWsGeneration) return;
-      inputWs = null;
-      state.input.transport = 'json';
-      state.input.outbox.length = 0;
-      state.input.outboxScheduled = false;
-      if (state.connected && state.screen === 'stream' && !state.reconnecting) {
-        // The host releases held inputs when the input socket closes; drop local key
-        // state too and send release_all over the main socket before reconnecting.
-        releaseInputLocal();
-        sendJson({ type: 'input', kind: 'release_all' });
-        scheduleInputReconnect();
-      }
+      dropInputSocket(sock);
     };
     sock.onerror = () => { /* onclose follows */ };
   }
@@ -690,12 +757,14 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     }
     inputWsGeneration++;
     inputReconnectAttempt = 0;
+    inputLastSeenAt = 0;
     if (inputWs) {
       const old = inputWs;
       inputWs = null;
       old.onopen = null;
       old.onclose = null;
       old.onerror = null;
+      old.onmessage = null;
       try { old.close(); } catch (_) { /* ignore */ }
     }
     state.input.transport = 'json';
@@ -735,6 +804,83 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     });
   }
 
+  function queueCloseReport(ev, extra) {
+    const sessionId = state.clientId;
+    if (!sessionId) return;
+    const now = nowMs();
+    const conn = (typeof navigator !== 'undefined' && navigator.connection) ? navigator.connection : null;
+    const rep = {
+      session_id: sessionId,
+      code: ev && Number.isFinite(Number(ev.code)) ? Number(ev.code) : 1006,
+      reason: String((ev && ev.reason) || '').slice(0, 160),
+      was_clean: !!(ev && ev.wasClean),
+      at_ms: Date.now(),
+      last_rx_age_ms: state.lastServerMessageAt ? Math.round(now - state.lastServerMessageAt) : null,
+      hidden: !!document.hidden,
+      online: navigator.onLine !== false,
+      visibility: document.visibilityState || '',
+      rtt_ms: state.latencyMs != null ? Math.round(state.latencyMs * 10) / 10 : null,
+      fps: Math.round((perf.fpsDisplay || 0) * 10) / 10,
+      bitrate_mbps: Number((perf.mbpsDisplay || 0).toFixed(2)),
+      input_transport: state.input.transport || '',
+      downlink_mbps: conn && Number.isFinite(conn.downlink) ? conn.downlink : null,
+      effective_type: conn && conn.effectiveType ? String(conn.effectiveType) : null,
+    };
+    state.pendingReports.push(rep);
+    if (state.pendingReports.length > 5) state.pendingReports.shift();
+    state.lastCloseInfo = Object.assign({}, rep, { local: !!(extra && extra.local) });
+  }
+
+  function flushPendingReports() {
+    if (!state.pendingReports.length || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const pending = state.pendingReports.splice(0, state.pendingReports.length);
+    for (const rep of pending) {
+      try {
+        ws.send(JSON.stringify(Object.assign({ type: 'client_report' }, rep)));
+      } catch (_) {
+        state.pendingReports.unshift(rep);
+        break;
+      }
+    }
+  }
+
+  // Watchdog: the host pushes `stats` every second. If the browser stops receiving ANY
+  // frame while the socket still says OPEN (Wi-Fi drop, Mac sleep, NAT timeout), TCP may
+  // take minutes to notice. Detect it locally and rebuild the connection in ~7 s.
+  function checkStreamLiveness(now = nowMs()) {
+    if (state.screen !== 'stream' || !state.connected || state.reconnecting) return;
+    if (ws && ws.readyState === WebSocket.OPEN && state.lastServerMessageAt) {
+      const silent = now - state.lastServerMessageAt;
+      if (silent >= STREAM_SILENCE_MS && now - streamLastForcedReconnectAt >= 3000) {
+        streamLastForcedReconnectAt = now;
+        forceStreamReconnect(1006, `心跳超时：${Math.round(silent)} ms 未收到主机数据`);
+        return;
+      }
+    }
+    // A half-open input socket would swallow keyboard/mouse/gamepad packets silently.
+    // Drop it (falling back to the main socket immediately) when its keepalive stops.
+    if (!document.hidden && inputWs && inputWs.readyState === WebSocket.OPEN && inputLastSeenAt && state.input.transport === 'binary') {
+      const inputSilent = now - inputLastSeenAt;
+      if (inputSilent >= INPUT_SILENCE_MS) {
+        dropInputSocket(inputWs);
+      }
+    }
+  }
+
+  function forceStreamReconnect(code, reason) {
+    const old = ws;
+    ws = null;
+    wsGeneration++;
+    if (old) {
+      old.onopen = null;
+      old.onmessage = null;
+      old.onclose = null;
+      old.onerror = null;
+      try { old.close(); } catch (_) { /* ignore */ }
+    }
+    handleSocketClose({ code, reason, wasClean: false }, true);
+  }
+
   function openSocket(isReconnect) {
     if (ws) {
       try { ws.onclose = null; ws.close(); } catch (_) { /* ignore */ }
@@ -743,7 +889,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     closeInputSocket();
     const gen = ++wsGeneration;
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
-    const url = `${scheme}://${location.host}/api/ws?key=${encodeURIComponent(state.key)}${state.spectate ? '&spectate=1' : ''}`;
+    const url = `${scheme}://${location.host}/api/ws?key=${encodeURIComponent(state.key)}${state.spectate ? '&spectate=1' : ''}&tab=${encodeURIComponent(getTabId())}`;
     let sock;
     try {
       sock = new WebSocket(url);
@@ -765,6 +911,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.reconnectAttempt = 0;
     state.fatalClose = false;
     state.lastNotice = '';
+    state.clientId = null;
+    state.lastServerMessageAt = nowMs();
     state.panels.settings = false;
     state.panels.help = false;
     state.panels.hub = false;
@@ -778,7 +926,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (state.touchUi) { setMobileDock(false); blurMobileKeyboard(); }
     releasePointerLock();
     releaseWakeLock();
-    if (!state.spectate) openInputSocket();
+    // The dedicated input socket is opened once `hello` assigns our session id.
     syncSpectateUi();
     requestWakeLock();
     state.streamReady = false;
@@ -797,9 +945,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (isReconnect) toast('已重新连接到 Windows 主机');
   }
 
-  function handleSocketClose(ev) {
+  function handleSocketClose(ev, forced = false) {
     if (state.screen !== 'stream') {
       state.connected = false;
+      state.clientId = null;
       setConnecting(false);
       if (!state.connecting && els.connectBtn && !els.connectBtn.disabled) {
         setConnectError('与主机的串流连接未能建立，请确认主机在线后重试。');
@@ -822,11 +971,19 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (state.fatalClose || kicked) {
       const msg = state.lastNotice || '主机已断开连接，请重新配对。';
       state.fatalClose = false;
+      state.clientId = null;
       resetToConnect(msg);
       return;
     }
     if (wasConnected && state.screen === 'stream') {
+      queueCloseReport(ev, { local: !!forced });
+      state.clientId = null;
+      const codeDesc = describeCloseCode(ev && ev.code);
+      const rawReason = ev && ev.reason ? String(ev.reason).slice(0, 80) : '';
+      state.reconnectReason = forced ? (rawReason || codeDesc) : `${codeDesc}${rawReason ? `（${rawReason}）` : ''}`;
       startReconnect();
+    } else {
+      state.clientId = null;
     }
   }
 
@@ -847,6 +1004,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.reconnectAttempt = 0;
     state.fatalClose = false;
     state.streamReady = false;
+    state.clientId = null;
+    state.lastServerMessageAt = 0;
+    state.pendingReports = [];
+    state.reconnectReason = '';
     releaseWakeLock();
     state.screen = 'connect';
     document.body.classList.remove('has-frame', 'pointer-locked', 'control-active', 'is-fullscreen');
@@ -872,20 +1033,41 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.reconnecting = true;
     state.reconnectAttempt = 0;
     els.reconnectOverlay.hidden = false;
-    els.reconnectSub.textContent = `正在尝试重新连接 ${location.host}…`;
+    els.reconnectSub.textContent = `上次断开：${state.reconnectReason || '连接中断'} · 正在尝试重新连接 ${location.host}…`;
     refreshUi();
-    scheduleReconnect();
+    scheduleReconnect(450);
   }
 
-  function scheduleReconnect() {
+  // Short first retries recover instantly from a Wi-Fi blip; capped backoff keeps trying
+  // for ~2 minutes instead of giving up after 10 s (long roaming / DHCP renewals).
+  function reconnectDelay(attempt) {
+    return Math.min(5000, Math.round(450 * Math.pow(1.55, Math.min(9, Math.max(0, attempt - 1)))));
+  }
+
+  function scheduleReconnect(delayOverride) {
     clearTimeout(reconnectTimer);
+    const delay = delayOverride != null ? delayOverride : reconnectDelay(state.reconnectAttempt + 1);
     reconnectTimer = setTimeout(async () => {
       if (!state.reconnecting) return;
       state.reconnectAttempt++;
-      els.reconnectSub.textContent = `第 ${state.reconnectAttempt} 次尝试重新连接 ${location.host}…`;
+      els.reconnectSub.textContent = `上次断开：${state.reconnectReason || '连接中断'} · 第 ${state.reconnectAttempt} 次重连 ${location.host}…`;
       refreshUi();
       try {
-        const info = await fetchConnectInfo(state.key);
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          const e = new Error('浏览器处于离线状态');
+          e.status = 0;
+          throw e;
+        }
+        // A dead TCP path can leave fetch hanging for a long time; race it with a deadline
+        // so the next retry starts promptly.
+        const info = await Promise.race([
+          fetchConnectInfo(state.key),
+          new Promise((_, reject) => setTimeout(() => {
+            const e = new Error('连接主机超时');
+            e.status = 0;
+            reject(e);
+          }, 4500)),
+        ]);
         if (!state.reconnecting) return;
         applyServerSnapshot(info);
         openSocket(true);
@@ -894,19 +1076,20 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
           resetToConnect(e.message || '配对码已失效，请在启动器查看新的配对码。');
           return;
         }
-        if (state.reconnectAttempt >= 8) {
+        if (state.reconnectAttempt >= 30) {
           resetToConnect('与主机的连接已断开，请确认启动器和局域网状态后重试。');
           return;
         }
-        scheduleReconnect();
+        scheduleReconnect(reconnectDelay(state.reconnectAttempt + 1));
       }
-    }, 1300);
+    }, delay);
   }
 
   // ------------------------------------------------------------
   // Server messages
   // ------------------------------------------------------------
   function handleSocketMessage(ev) {
+    state.lastServerMessageAt = nowMs();
     if (typeof ev.data === 'string') {
       let msg;
       try { msg = JSON.parse(ev.data); } catch (_) { return; }
@@ -923,7 +1106,13 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     switch (msg.type) {
       case 'hello':
         state.helloSeen = true;
+        if (msg.client_id != null && Number.isFinite(Number(msg.client_id))) state.clientId = Number(msg.client_id);
+        state.lastServerMessageAt = nowMs();
         applyServerSnapshot(msg);
+        // Report how our PREVIOUS session actually ended (close code / silent time),
+        // then open the low-latency input socket bound to this session id.
+        flushPendingReports();
+        if (!state.spectate) openInputSocket();
         refreshUi();
         break;
       case 'status':
@@ -3392,12 +3581,31 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     ]);
     // A newer refresh (e.g. after saving the editor or changing a cover) superseded this one.
     if (seq !== hubRefreshSeq) return;
-    if (clients) state.hub.clients = clients.clients || [];
+    if (clients) {
+      state.hub.clients = clients.clients || [];
+      state.hub.history = clients.history || [];
+      state.hub.summary = clients.summary || null;
+    }
     if (games) state.hub.games = games.games || [];
     if (targets) state.hub.targets = targets;
     if (rec) { state.hub.recording = rec.recording || null; state.hub.recordings = rec.items || []; }
     if (host) state.hub.startup = host;
     renderHub();
+  }
+
+  // Lightweight poll (only /api/clients) while the Hub drawer is open: live RTT/FPS/input
+  // channel state and the connection history stay current without enumerating windows.
+  let hubClientsSeq = 0;
+  async function refreshHubClients() {
+    const seq = ++hubClientsSeq;
+    try {
+      const clients = await apiFetch('/api/clients');
+      if (seq !== hubClientsSeq) return;
+      state.hub.clients = clients.clients || [];
+      state.hub.history = clients.history || [];
+      state.hub.summary = clients.summary || null;
+      renderHubClients();
+    } catch (_) { /* keep last known state */ }
   }
 
   function renderHub() {
@@ -3407,6 +3615,41 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     renderHubGames();
     renderHubTargets();
     renderHubHost();
+  }
+
+  function fmtClock(ms) {
+    const n = Number(ms);
+    if (!n) return '—';
+    try { return new Date(n).toLocaleTimeString('zh-CN', { hour12: false }); }
+    catch (_) { return new Date(n).toLocaleTimeString(); }
+  }
+
+  // Canonical server end-reason codes -> human readable Chinese label.
+  function describeEndReason(reason) {
+    switch (String(reason || '')) {
+      case 'client_close': return '浏览器正常关闭';
+      case 'client_disconnect': return '浏览器主动断开';
+      case 'kicked': return '主机移出';
+      case 'kick_all': return '主机断开全部';
+      case 'host_shutdown':
+      case 'server_shutdown': return '主机停止 / 重启';
+      case 'connection_lost': return '连接突然丢失（无关闭帧）';
+      case 'read_error': return '读取错误（网络重置 / 超时）';
+      case 'write_error': return '发送失败（链路断开）';
+      case 'write_timeout': return '发送阻塞超时（>10 秒）';
+      case 'idle_timeout': return '心跳超时（半开连接）';
+      case 'handshake_error': return '握手阶段发送失败';
+      case 'handshake_timeout': return '握手阶段发送超时';
+      case 'writer_event_closed': return '内部事件通道关闭';
+      default: return reason ? String(reason) : '未知原因';
+    }
+  }
+
+  function endReasonTone(reason) {
+    const r = String(reason || '');
+    if (r === 'client_close' || r === 'client_disconnect') return 'live';
+    if (r === 'kicked' || r === 'kick_all' || r === 'host_shutdown' || r === 'server_shutdown') return 'warn';
+    return 'bad';
   }
 
   function renderHubHost() {
@@ -3459,20 +3702,103 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (!els.hubClients) return;
     const list = state.hub.clients || [];
     if (els.hubClientCount) els.hubClientCount.textContent = `${list.length} 个浏览器在线`;
+    if (els.hubClientSummary) {
+      const s = state.hub.summary;
+      if (!s) {
+        els.hubClientSummary.textContent = '';
+        els.hubClientSummary.className = 'hub-note hub-summary';
+      } else {
+        const recent = Number(s.recent_disconnects) || 0;
+        const abnormal = Number(s.recent_abnormal) || 0;
+        const reconn = Number(s.recent_reconnects) || 0;
+        const total = Number(s.history_total) || 0;
+        els.hubClientSummary.className = `hub-note hub-summary${abnormal >= 3 ? ' warn' : ''}`;
+        els.hubClientSummary.textContent = `近 10 分钟断开 ${recent} 次（异常 ${abnormal} · 自动重连 ${reconn}）· 历史记录 ${total} 条`;
+      }
+    }
     if (!list.length) {
       els.hubClients.innerHTML = '<p class="hub-empty">当前没有已连接的浏览器。</p>';
+    } else {
+      els.hubClients.innerHTML = list.map((c) => {
+        const ua = String(c.user_agent || '').replace(/\s+/g, ' ');
+        const shortUa = ua.length > 72 ? `${ua.slice(0, 72)}…` : ua || '未知浏览器';
+        const m = c.metrics || {};
+        const tags = [];
+        if (c.spectate) tags.push('<span class="hub-tag">观战</span>');
+        if (Number(c.reconnect_count) > 0) tags.push(`<span class="hub-tag warn" title="近 10 分钟内同一浏览器标签页的连接次数">近 10 分钟重连 ${Number(c.reconnect_count)} 次</span>`);
+        if (!c.spectate) {
+          if (c.input_connected) tags.push('<span class="hub-tag live" title="独立低延迟输入 WebSocket 在线">输入通道正常</span>');
+          else tags.push('<span class="hub-tag warn" title="专用输入通道断开，正在使用主连接发送输入">输入回退主通道</span>');
+        }
+        if (Number(c.idle_ms) > 9000) tags.push(`<span class="hub-tag bad">${Math.max(1, Math.round(Number(c.idle_ms) / 1000))} 秒无数据</span>`);
+        const parts = [];
+        if (m.rtt_ms != null) parts.push(`RTT ${Math.round(m.rtt_ms)} ms`);
+        if (m.fps != null) parts.push(`${Math.round(m.fps)} fps`);
+        if (m.bitrate_mbps != null) parts.push(formatMbps(Number(m.bitrate_mbps)));
+        parts.push(`已发 ${fmtBytes(Number(c.bytes_sent) || 0)} / ${Number(c.frames_sent) || 0} 帧`);
+        if (Number(c.input_packets) > 0) parts.push(`输入包 ${Number(c.input_packets)}`);
+        if (Number(c.input_drops) > 0) parts.push(`输入中断 ${Number(c.input_drops)} 次`);
+        const dur = Number(c.duration_ms) || Math.max(0, Date.now() - Number(c.connected_at_ms || 0));
+        return `<div class="hub-row hub-client-row">
+          <div class="hub-row-main">
+            <b>${escHtml(c.ip)} ${tags.join(' ')}</b>
+            <span title="${escHtml(ua)}">${escHtml(shortUa)}</span>
+            <span class="hub-line">已连接 ${escHtml(fmtDuration(dur))} · ${escHtml(parts.join(' · '))}</span>
+            <span class="hub-line">会话 #${Number(c.id) || 0} · 连接于 ${escHtml(fmtClock(c.connected_at_ms))}${m.mode ? ` · 解码 ${escHtml(String(m.mode))}` : ''}${m.queue != null ? ` · 队列 ${Number(m.queue)}` : ''}</span>
+          </div>
+          <div class="hub-row-actions"><button class="mini-btn danger" type="button" data-hub="client-kick" data-id="${c.id}">断开</button></div>
+        </div>`;
+      }).join('');
+    }
+    renderHubClientHistory();
+  }
+
+  function renderHubClientHistory() {
+    if (!els.hubClientHistory) return;
+    const items = (state.hub.history || []).slice(0, 25);
+    if (!items.length) {
+      els.hubClientHistory.innerHTML = '<p class="hub-empty">还没有断开记录。客户端连接 / 断开后会在这里留下原因、在线时长与客户端侧观察。</p>';
       return;
     }
-    els.hubClients.innerHTML = list.map((c) => {
-      const ua = String(c.user_agent || '').replace(/\s+/g, ' ');
-      const shortUa = ua.length > 64 ? `${ua.slice(0, 64)}…` : ua || '未知浏览器';
-      return `<div class="hub-row">
-        <div class="hub-row-main"><b>${escHtml(c.ip)} ${c.spectate ? '<span class="hub-tag">观战</span>' : ''}</b><span title="${escHtml(ua)}">${escHtml(shortUa)}</span></div>
-        <div class="hub-row-actions"><button class="mini-btn danger" type="button" data-hub="client-kick" data-id="${c.id}">断开</button></div>
+    els.hubClientHistory.innerHTML = items.map((r) => {
+      const tone = endReasonTone(r.end_reason);
+      const tags = [];
+      if (r.spectate) tags.push('<span class="hub-tag">观战</span>');
+      if (Number(r.reconnect_count) > 0) tags.push(`<span class="hub-tag warn">10 分钟内重连 ${Number(r.reconnect_count)} 次</span>`);
+      if (Number(r.input_drops) > 0) tags.push(`<span class="hub-tag bad" title="${escHtml(String(r.input_last_drop || ''))}">输入通道中断 ${Number(r.input_drops)} 次</span>`);
+      const rep = r.client_report;
+      let detailLine = '';
+      if (rep) {
+        const repBits = [];
+        if (rep.code != null) repBits.push(`关闭码 ${rep.code}（${describeCloseCode(rep.code)}）`);
+        if (rep.was_clean === false) repBits.push('非正常关闭');
+        if (rep.last_rx_age_ms != null) repBits.push(`断开前 ${Math.round(Number(rep.last_rx_age_ms) / 1000)}s 无主机数据`);
+        if (rep.hidden) repBits.push('页面在后台');
+        if (rep.online === false) repBits.push('浏览器离线');
+        if (rep.effective_type) repBits.push(`网络 ${rep.effective_type}`);
+        if (rep.local) repBits.push('本地心跳触发重连');
+        detailLine += `<span class="hub-line">客户端观察：${escHtml(repBits.join(' · '))}</span>`;
+      }
+      const m = r.metrics || {};
+      const mBits = [];
+      if (m.rtt_ms != null) mBits.push(`RTT ${Math.round(m.rtt_ms)} ms`);
+      if (m.fps != null) mBits.push(`${Math.round(m.fps)} fps`);
+      if (m.bitrate_mbps != null) mBits.push(formatMbps(Number(m.bitrate_mbps)));
+      if (Number(r.frames_sent) > 0) mBits.push(`${Number(r.frames_sent)} 帧 / ${fmtBytes(Number(r.bytes_sent) || 0)}`);
+      if (mBits.length) detailLine += `<span class="hub-line">断开时：${escHtml(mBits.join(' · '))}</span>`;
+      if (Number(r.input_drops) > 0 && r.input_last_drop) detailLine += `<span class="hub-line">输入通道原因：${escHtml(String(r.input_last_drop).slice(0, 100))}</span>`;
+      const ua = String(r.user_agent || '').replace(/\s+/g, ' ');
+      const shortUa = ua.length > 84 ? `${ua.slice(0, 84)}…` : ua || '未知浏览器';
+      const detail = r.end_detail ? ` · ${String(r.end_detail).slice(0, 110)}` : '';
+      return `<div class="hub-row history-row">
+        <div class="hub-row-main">
+          <b>${escHtml(r.ip || '未知地址')} <span class="hub-tag ${tone}">${escHtml(describeEndReason(r.end_reason))}</span> ${tags.join(' ')}</b>
+          <span title="${escHtml(ua)}">${escHtml(shortUa)} · ${escHtml(fmtClock(r.disconnected_at_ms))} 断开${escHtml(detail)}</span>
+          <span class="hub-line">在线 ${escHtml(fmtDuration(Number(r.duration_ms) || 0))} · 连接于 ${escHtml(fmtClock(r.connected_at_ms))} · 会话 #${Number(r.id) || 0}</span>
+          ${detailLine}
+        </div>
       </div>`;
     }).join('');
-    const n = list.length;
-    if (els.hubClientCount) els.hubClientCount.textContent = `${n} 个浏览器在线`;
   }
 
   function renderHubGames() {
@@ -3542,8 +3868,14 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       else if (act === 'rec-replay') { const r = await apiPost('/api/recording/replay'); toast(`已保存最近 30 秒回放：${r.name}`, 3200); }
       else if (act === 'rec-delete') { await apiFetch(`/api/recordings/${encodeURIComponent(btn.dataset.name)}`, { method: 'DELETE' }); toast('已删除录制文件'); }
       else if (act === 'rec-refresh' || act === 'targets-refresh' || act === 'hub-refresh') { await refreshHub(); return; }
-      else if (act === 'client-kick') { await apiPost(`/api/clients/${encodeURIComponent(btn.dataset.id)}/disconnect`); toast('已断开该浏览器'); }
-      else if (act === 'clients-kick-all') { await apiPost('/api/clients/disconnect'); toast('已断开全部浏览器连接', 2800); }
+      else if (act === 'client-kick') { await apiPost(`/api/clients/${encodeURIComponent(btn.dataset.id)}/disconnect`); toast('已断开该浏览器'); await refreshHubClients(); }
+      else if (act === 'clients-kick-all') { await apiPost('/api/clients/disconnect'); toast('已断开全部浏览器连接', 2800); await refreshHubClients(); }
+      else if (act === 'clients-history-clear') {
+        await apiPost('/api/clients/history/clear');
+        state.hub.history = [];
+        toast('已清空客户端连接记录');
+        await refreshHubClients();
+      }
       else if (act === 'pair-rotate') {
         const r = await apiPost('/api/pairing/rotate');
         if (r.key) {
@@ -4264,7 +4596,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         if (state.connected) sendReleaseAll();
       } else if (!document.hidden && state.screen === 'stream' && state.connected) {
         requestWakeLock();
+        // Timers are throttled in background tabs; immediately check whether the stream
+        // or input socket went silent while we were hidden.
+        checkStreamLiveness();
       }
+      if (!document.hidden && state.reconnecting) scheduleReconnect(50);
     });
     window.addEventListener('pagehide', () => {
       if (state.connected) sendReleaseAll();
@@ -4378,6 +4714,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     }, GAMEPAD_POLL_MS);
     statsTimer = setInterval(tickStats, 350);
     pingTimer = setInterval(() => { if (state.connected && ws && ws.readyState === WebSocket.OPEN) sendPing(); }, 2000);
+    setInterval(() => checkStreamLiveness(nowMs()), 1000);
+    // Keep Hub connection status / history fresh while the Hub drawer is open.
+    setInterval(() => {
+      if (state.screen === 'stream' && state.panels.hub && !document.hidden) refreshHubClients();
+    }, 1500);
     window.__lumaMetrics = () => {
       const hostProcMs = (Number(state.capture.readback_ms) || 0) + (Number(state.capture.encode_ms) || 0);
       return {
@@ -4403,6 +4744,13 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         rumble: { packets: rumbleRuntime.packets, active: !!rumbleRuntime.active, left: rumbleRuntime.lastLeft, right: rumbleRuntime.lastRight },
         recording: state.hub.recording || null,
         resyncs: perf.resyncCount || 0,
+        connection: {
+          clientId: state.clientId,
+          lastServerMessageAgeMs: state.lastServerMessageAt ? Math.round(nowMs() - state.lastServerMessageAt) : null,
+          inputLastSeenAgeMs: inputLastSeenAt ? Math.round(nowMs() - inputLastSeenAt) : null,
+          pendingReports: state.pendingReports.length,
+          lastClose: state.lastCloseInfo,
+        },
         input: {
           queueMs: Math.round((Number(state.input.queueMs) || 0) * 100) / 100,
           lastMs: Math.round((Number(state.input.lastQueueMs) || 0) * 100) / 100,

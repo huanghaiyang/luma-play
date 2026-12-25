@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 
-use crate::app::{AppState, AuthError};
+use crate::app::{AppState, AuthError, ClientReport};
 use crate::capture::{ClientBacklog, EncodedFrame, StreamEvent, StreamInit};
 use crate::models::{CaptureTarget, EncoderConfig};
 use crate::protocol;
@@ -60,6 +60,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/capture", post(api_set_capture))
         .route("/api/clients/disconnect", post(api_kick_clients))
         .route("/api/clients", get(api_clients))
+        .route("/api/clients/history/clear", post(api_clear_client_history))
         .route("/api/clients/{id}/disconnect", post(api_kick_client))
         .route("/api/pairing/rotate", post(api_rotate_pairing))
         .route("/api/host/startup", get(api_startup_get).post(api_startup_set))
@@ -504,7 +505,26 @@ async fn api_clients(
     if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
         return resp;
     }
-    Json(json!({"ok": true, "clients": state.clients_json()})).into_response()
+    Json(json!({
+        "ok": true,
+        "clients": state.clients_json(),
+        "history": state.clients_history_json(50),
+        "summary": state.clients_summary(),
+    }))
+    .into_response()
+}
+
+async fn api_clear_client_history(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    state.clear_client_history();
+    Json(json!({"ok": true})).into_response()
 }
 
 async fn api_kick_client(
@@ -875,9 +895,13 @@ async fn ws_handler(
         .chars()
         .take(160)
         .collect::<String>();
+    let tab_id = q
+        .get("tab")
+        .map(|s| s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(48).collect::<String>())
+        .unwrap_or_default();
     ws.max_message_size(16 * 1024 * 1024)
         .max_frame_size(16 * 1024 * 1024)
-        .on_upgrade(move |socket| handle_socket(socket, state, ip, user_agent, spectate))
+        .on_upgrade(move |socket| handle_socket(socket, state, ip, user_agent, spectate, tab_id))
 }
 
 /// H.264 stream initialization message (little endian):
@@ -914,7 +938,8 @@ enum NextOut {
     Init(Arc<StreamInit>),
     Frame(Arc<EncodedFrame>),
     Audio(Arc<Vec<u8>>),
-    Kick(String),
+    Ping,
+    Kick(String, &'static str),
 }
 
 /// Send the cached init (if not already current) and a decodable keyframe-led GOP.
@@ -924,14 +949,12 @@ async fn replay_backlog(
     backlog: ClientBacklog,
     last_stream_id: &mut u32,
     last_seq: &mut u32,
-) -> Result<bool, ()> {
+) -> Result<bool, ClientEnd> {
     let mut sent_key = false;
     if let Some(init) = backlog.init {
         let sid = init.stream_id;
         if *last_stream_id != sid {
-            if sender.send(init_message(&init)).await.is_err() {
-                return Err(());
-            }
+            send_ws(sender, init_message(&init)).await?;
             *last_stream_id = sid;
             *last_seq = 0;
         }
@@ -949,20 +972,26 @@ async fn replay_backlog(
                 sent_key = true;
             }
             *last_seq = frame.seq;
-            if sender.send(binary_message(&frame)).await.is_err() {
-                return Err(());
-            }
+            send_ws(sender, binary_message(&frame)).await?;
         }
     }
     Ok(sent_key)
 }
 
-async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: Option<&mpsc::Sender<String>>) {
+async fn handle_client_text(
+    state: &Arc<AppState>,
+    text: &str,
+    reply_tx: Option<&mpsc::Sender<String>>,
+    client_id: Option<u64>,
+) {
     let Ok(v) = serde_json::from_str::<Value>(text) else {
         return;
     };
     match v.get("type").and_then(Value::as_str).unwrap_or("") {
         "input" => {
+            if let Some(id) = client_id {
+                state.record_client_input(id);
+            }
             if let Some(geom) = state.capture.geometry_for_input() {
                 state.input.handle_message(&v, &geom);
             }
@@ -985,10 +1014,18 @@ async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: Option<
                 }
             }
         }
-        "keyframe" => state.capture.request_keyframe(),
+        "keyframe" => {
+            if let Some(id) = client_id {
+                state.record_keyframe_request(id);
+            }
+            state.capture.request_keyframe();
+        }
         "feedback" => {
             // Client-side congestion telemetry (WebCodecs decoder backlog, stale
             // frames, resync bursts). React before kernel TCP buffers overflow.
+            if let Some(id) = client_id {
+                state.update_client_feedback(id, &v);
+            }
             let queue = v.get("queue").and_then(Value::as_u64).unwrap_or(0);
             let age_ms = v.get("ageMs").and_then(Value::as_f64).unwrap_or(-1.0);
             let mode = v.get("mode").and_then(Value::as_str).unwrap_or("");
@@ -1001,6 +1038,14 @@ async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: Option<
                 && (queue >= 2 || age_ms >= 90.0);
             if resync || queue >= 6 || (mode == "webcodecs" && age_ms >= 120.0) || starved_fps {
                 state.capture.note_congestion();
+            }
+        }
+        "client_report" => {
+            // The browser's own observation of why its PREVIOUS socket closed (close
+            // code, last-receive age, visibility/online state). Sent after reconnecting.
+            let Some(session_id) = v.get("session_id").and_then(Value::as_u64) else { return };
+            if let Ok(report) = serde_json::from_value::<ClientReport>(v.clone()) {
+                state.record_client_report(session_id, report);
             }
         }
         "release_all" => state.input.release_all(),
@@ -1019,9 +1064,12 @@ async fn handle_client_text(state: &Arc<AppState>, text: &str, reply_tx: Option<
 
 /// Decode a `LUI1` binary input packet once per WebSocket frame and feed it to the
 /// batched `SendInput` path. Malformed packets are ignored safely by `InputController`.
-fn handle_input_binary(state: &Arc<AppState>, bytes: &[u8]) {
+fn handle_input_binary(state: &Arc<AppState>, bytes: &[u8], client_id: Option<u64>) {
     if !bytes.starts_with(crate::input::BINARY_MAGIC) {
         return;
+    }
+    if let Some(id) = client_id {
+        state.record_client_input(id);
     }
     if let Some(geom) = state.capture.geometry_for_input() {
         state.input.handle_binary(bytes, &geom);
@@ -1033,6 +1081,73 @@ fn handle_input_binary(state: &Arc<AppState>, bytes: &[u8]) {
 /// Keeping input on its own TCP connection means keyboard / mouse / gamepad packets never
 /// queue behind large H.264 frames or audio writes in the main stream socket, and a slow
 /// video write can never delay reading input from the browser.
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Why a WebSocket session ended, recorded in connection history.
+#[derive(Clone, Debug)]
+struct ClientEnd {
+    reason: &'static str,
+    detail: String,
+    close_code: Option<u16>,
+}
+
+impl ClientEnd {
+    fn new(reason: &'static str, detail: impl Into<String>) -> Self {
+        Self { reason, detail: detail.into(), close_code: None }
+    }
+    fn with_close(mut self, code: u16) -> Self {
+        self.close_code = Some(code);
+        self
+    }
+}
+
+fn describe_error(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut s = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        let next = c.to_string();
+        if !next.is_empty() && !s.contains(&next) {
+            s.push_str(": ");
+            s.push_str(&next);
+        }
+        cur = c.source();
+    }
+    s
+}
+
+fn simple_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn handshake_end(e: ClientEnd) -> ClientEnd {
+    if e.reason == "write_timeout" {
+        ClientEnd::new("handshake_timeout", format!("握手阶段发送超时：{}", e.detail))
+    } else {
+        ClientEnd::new("handshake_error", format!("握手阶段发送失败：{}", e.detail))
+    }
+}
+
+/// Sends one WebSocket message with a hard deadline. Without this a blocked TCP send
+/// (slow Wi-Fi / sleeping laptop / full kernel buffer) hangs the writer forever and the
+/// server keeps a dead "online" client while the browser has already given up.
+async fn send_ws(sender: &mut SplitSink<WebSocket, Message>, msg: Message) -> Result<(), ClientEnd> {
+    match tokio::time::timeout(WS_SEND_TIMEOUT, sender.send(msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(ClientEnd::new("write_error", describe_error(&e))),
+        Err(_) => Err(ClientEnd::new(
+            "write_timeout",
+            format!("发送阻塞超过 {} 秒（链路停滞或接收端无响应）", WS_SEND_TIMEOUT.as_secs()),
+        )),
+    }
+}
+
 async fn input_ws_handler(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -1043,40 +1158,115 @@ async fn input_ws_handler(
     if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
         return resp;
     }
+    let client_id = q.get("client").and_then(|s| s.parse::<u64>().ok());
     ws.max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
-        .on_upgrade(move |socket| handle_input_socket(socket, state))
+        .on_upgrade(move |socket| handle_input_socket(socket, state, client_id))
 }
 
-async fn handle_input_socket(socket: WebSocket, state: Arc<AppState>) {
-    let mut socket = socket;
-    let mut kick_rx = state.kick_tx.subscribe();
-    loop {
-        let msg = tokio::select! {
-            msg = socket.next() => msg,
-            _ = kick_rx.changed() => break,
-        };
-        match msg {
-            Some(Ok(Message::Binary(buf))) => handle_input_binary(&state, &buf),
-            Some(Ok(Message::Text(text))) => handle_client_text(&state, text.as_str(), None).await,
-            Some(Ok(Message::Close(_))) | None => break,
-            Some(Ok(_)) => {}
-            Some(Err(_)) => break,
-        }
+async fn handle_input_socket(socket: WebSocket, state: Arc<AppState>, client_id: Option<u64>) {
+    enum InputStep {
+        Msg(Option<Result<Message, axum::Error>>),
+        Ping,
+        Check,
+        Kicked,
     }
+    let mut socket = socket;
+    let epoch = state.begin_input_socket(client_id);
+    let mut kick_rx = state.kick_tx.subscribe();
+    let mut last_activity = tokio::time::Instant::now();
+    let mut ping_tick = tokio::time::interval(WS_HEARTBEAT_INTERVAL);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_tick.tick().await;
+    let mut check_tick = tokio::time::interval(Duration::from_secs(1));
+    check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    check_tick.tick().await;
+
+    // Protocol-level ping/pong keeps the idle input socket alive through NAT/Wi-Fi
+    // idle timers (browsers answer pings in the network stack even in background tabs)
+    // and detects half-open sockets that would otherwise linger for minutes.
+    let reason: String = loop {
+        let step = tokio::select! {
+            msg = socket.next() => InputStep::Msg(msg),
+            _ = ping_tick.tick() => InputStep::Ping,
+            _ = check_tick.tick() => InputStep::Check,
+            _ = kick_rx.changed() => InputStep::Kicked,
+        };
+        match step {
+            InputStep::Msg(Some(Ok(Message::Binary(buf)))) => {
+                last_activity = tokio::time::Instant::now();
+                handle_input_binary(&state, &buf, client_id);
+            }
+            InputStep::Msg(Some(Ok(Message::Text(text)))) => {
+                last_activity = tokio::time::Instant::now();
+                handle_client_text(&state, text.as_str(), None, client_id).await;
+            }
+            InputStep::Msg(Some(Ok(Message::Pong(_)))) => {
+                last_activity = tokio::time::Instant::now();
+            }
+            InputStep::Msg(Some(Ok(Message::Close(_)))) => break "input_client_close".to_string(),
+            InputStep::Msg(None) => break "input_connection_lost".to_string(),
+            InputStep::Msg(Some(Err(e))) => break format!("input_read_error: {}", describe_error(&e)),
+            InputStep::Msg(Some(Ok(_))) => {}
+            InputStep::Ping => {
+                // Protocol Ping keeps the server's liveness check happy (browsers auto-pong
+                // in the network stack); the tiny JSON text right after it is visible to
+                // page JS so the browser can also detect a dead input channel.
+                let ping_ok = tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Ping(Vec::new().into())))
+                    .await
+                    .map(|r| r.is_ok())
+                    .unwrap_or(false);
+                let keep_ok = ping_ok
+                    && tokio::time::timeout(
+                        WS_SEND_TIMEOUT,
+                        socket.send(Message::Text(json!({"type": "input_keepalive"}).to_string().into())),
+                    )
+                    .await
+                    .map(|r| r.is_ok())
+                    .unwrap_or(false);
+                if !keep_ok {
+                    break "input_write_error".to_string();
+                }
+            }
+            InputStep::Check => {
+                if last_activity.elapsed() > WS_IDLE_TIMEOUT {
+                    break format!("input_idle_timeout: {} 秒无心跳响应", WS_IDLE_TIMEOUT.as_secs());
+                }
+            }
+            InputStep::Kicked => break "input_kicked".to_string(),
+        }
+    };
     // Release anything this control channel may have left held. Do not unplug a virtual
     // gamepad here: the browser automatically reconnects the input channel (falling back
     // to the main socket in the meantime), so a brief drop should not reset ViGEm.
-    state.input.release_all();
+    // A stale half-open input socket closing late must NOT release keys held by a newer
+    // reconnected input socket: finish_input_socket only returns true for the active one.
+    let release = state.finish_input_socket(epoch, client_id, &reason);
+    if release {
+        state.input.release_all();
+    }
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String, user_agent: String, spectate: bool) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    ip: String,
+    user_agent: String,
+    spectate: bool,
+    tab_id: String,
+) {
     let client_no = state.clients.fetch_add(1, Ordering::Relaxed) + 1;
     if client_no == 1 {
         winutil::set_stream_keep_awake(true);
     }
     let mut kick_one_rx = state.kick_one_tx.subscribe();
-    let client_id = state.register_client(ip, user_agent, spectate);
+    let mut tab_id = tab_id;
+    if tab_id.is_empty() {
+        // Non-browser clients (tests, curl scripts) have no tab id; derive a stable
+        // pseudo-tab from IP + User-Agent so their reconnects are still grouped.
+        tab_id = format!("legacy-{:x}", simple_hash(&format!("{ip}|{user_agent}")));
+    }
+    let client_id = state.register_client(ip, user_agent, spectate, tab_id);
     state.broadcast_status();
 
     let (mut sender, mut receiver) = socket.split();
@@ -1089,15 +1279,15 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String, user
     let (reply_tx, mut reply_rx) = mpsc::channel::<String>(64);
 
     // Greeting + cached init segment and GOP so the first frame renders immediately.
-    let hello = protocol::hello_json(&state).to_string();
-    if sender.send(Message::Text(hello.into())).await.is_err() {
-        cleanup_client(&state, client_id).await;
+    let hello = protocol::hello_json_for(&state, Some(client_id)).to_string();
+    if let Err(e) = send_ws(&mut sender, Message::Text(hello.into())).await {
+        cleanup_client(&state, client_id, handshake_end(e)).await;
         return;
     }
     // Late joiners need the current audio format before the first LMA1 packet.
     if let Some(cfg) = state.audio.config() {
-        if sender.send(Message::Text(cfg.to_json().to_string().into())).await.is_err() {
-            cleanup_client(&state, client_id).await;
+        if let Err(e) = send_ws(&mut sender, Message::Text(cfg.to_json().to_string().into())).await {
+            cleanup_client(&state, client_id, handshake_end(e)).await;
             return;
         }
     }
@@ -1110,8 +1300,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String, user
     let mut join_wait = false;
     if let Some(init) = backlog.init.as_ref() {
         last_stream_id = init.stream_id;
-        if sender.send(init_message(init)).await.is_err() {
-            cleanup_client(&state, client_id).await;
+        if let Err(e) = send_ws(&mut sender, init_message(init)).await {
+            cleanup_client(&state, client_id, handshake_end(e)).await;
             return;
         }
         if state.capture.recently_active(Duration::from_millis(250)) {
@@ -1120,8 +1310,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String, user
         } else {
             match replay_backlog(&mut sender, backlog, &mut last_stream_id, &mut last_seq).await {
                 Ok(sent_key) => awaiting_key = !sent_key,
-                Err(()) => {
-                    cleanup_client(&state, client_id).await;
+                Err(e) => {
+                    cleanup_client(&state, client_id, handshake_end(e)).await;
                     return;
                 }
             }
@@ -1142,8 +1332,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String, user
                     last_stream_id = init.stream_id;
                     last_seq = 0;
                     awaiting_key = true;
-                    if sender.send(init_message(&init)).await.is_err() {
-                        cleanup_client(&state, client_id).await;
+                    if let Err(e) = send_ws(&mut sender, init_message(&init)).await {
+                        cleanup_client(&state, client_id, handshake_end(e)).await;
                         return;
                     }
                 }
@@ -1156,8 +1346,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String, user
                     }
                     awaiting_key = false;
                     last_seq = frame.seq;
-                    if sender.send(binary_message(&frame)).await.is_err() {
-                        cleanup_client(&state, client_id).await;
+                    if let Err(e) = send_ws(&mut sender, binary_message(&frame)).await {
+                        cleanup_client(&state, client_id, handshake_end(e)).await;
                         return;
                     }
                     break;
@@ -1174,8 +1364,8 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String, user
             let fresh = state.capture.client_backlog();
             match replay_backlog(&mut sender, fresh, &mut last_stream_id, &mut last_seq).await {
                 Ok(sent_key) => awaiting_key = !sent_key,
-                Err(()) => {
-                    cleanup_client(&state, client_id).await;
+                Err(e) => {
+                    cleanup_client(&state, client_id, handshake_end(e)).await;
                     return;
                 }
             }
@@ -1184,18 +1374,22 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String, user
 
     let writer = async {
         let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
+        stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         stats_tick.tick().await;
-        loop {
+        let mut heartbeat = tokio::time::interval(WS_HEARTBEAT_INTERVAL);
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await;
+        let end: ClientEnd = 'writer: loop {
             let next = tokio::select! {
                 biased;
                 r = reply_rx.recv() => match r {
                     Some(t) => NextOut::Text(t),
-                    None => break,
+                    None => break 'writer ClientEnd::new("writer_event_closed", "回复通道关闭"),
                 },
                 r = events_rx.recv() => match r {
                     Ok(t) => NextOut::Text(t),
                     Err(broadcast::error::RecvError::Lagged(_)) => NextOut::Text(protocol::status_json(&state).to_string()),
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Closed) => break 'writer ClientEnd::new("server_shutdown", "事件通道关闭"),
                 },
                 // Audio is tiny and latency-critical: service it before video even when
                 // both are queued, so sound never waits behind a large frame write.
@@ -1203,13 +1397,13 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String, user
                     Ok(crate::audio::AudioEvent::Config(cfg)) => NextOut::Text(cfg.to_json().to_string()),
                     Ok(crate::audio::AudioEvent::Frame(pcm)) => NextOut::Audio(pcm),
                     // Dropping stale audio is preferable to stalling the connection.
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue 'writer,
+                    Err(broadcast::error::RecvError::Closed) => break 'writer ClientEnd::new("server_shutdown", "音频通道关闭"),
                 },
                 r = stream_rx.recv() => match r {
                     Ok(StreamEvent::Init(init)) => {
                         if init.stream_id == last_stream_id && last_stream_id != 0 {
-                            continue;
+                            continue 'writer;
                         }
                         last_stream_id = init.stream_id;
                         last_seq = 0;
@@ -1218,15 +1412,15 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String, user
                     }
                     Ok(StreamEvent::Frame(frame)) => {
                         if last_stream_id == 0 || frame.stream_id != last_stream_id {
-                            continue;
+                            continue 'writer;
                         }
                         if frame.seq <= last_seq {
-                            continue;
+                            continue 'writer;
                         }
                         if awaiting_key {
                             if !frame.keyframe {
                                 // Skip stale deltas; a fresh IDR has been requested.
-                                continue;
+                                continue 'writer;
                             }
                             awaiting_key = false;
                         }
@@ -1240,105 +1434,181 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, ip: String, user
                         awaiting_key = true;
                         state.capture.note_congestion();
                         state.capture.request_keyframe();
-                        continue;
+                        continue 'writer;
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
+                    Err(broadcast::error::RecvError::Closed) => break 'writer ClientEnd::new("server_shutdown", "视频流通道关闭"),
                 },
                 r = kick_rx.changed() => {
-                    if r.is_err() { break; }
-                    NextOut::Kick("主机已断开连接".to_string())
+                    if r.is_err() {
+                        break 'writer ClientEnd::new("host_shutdown", "主机已断开连接");
+                    }
+                    NextOut::Kick("主机已断开连接".to_string(), "kick_all")
                 },
                 r = kick_one_rx.recv() => match r {
-                    Ok(id) if id == client_id => NextOut::Kick("你已被主机移出串流".to_string()),
-                    Ok(_) => continue,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => continue,
+                    Ok(id) if id == client_id => NextOut::Kick("你已被主机移出串流".to_string(), "kicked"),
+                    Ok(_) => continue 'writer,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue 'writer,
+                    Err(broadcast::error::RecvError::Closed) => continue 'writer,
                 },
+                _ = heartbeat.tick() => NextOut::Ping,
                 _ = stats_tick.tick() => NextOut::Text(protocol::stats_json(&state).to_string()),
             };
             let is_frame = matches!(&next, NextOut::Frame(_));
+            let is_audio = matches!(&next, NextOut::Audio(_));
             let send_started = tokio::time::Instant::now();
-            let ok = match next {
-                NextOut::Text(t) => sender.send(Message::Text(t.into())).await.is_ok(),
-                NextOut::Init(init) => sender.send(init_message(&init)).await.is_ok(),
-                NextOut::Frame(frame) => sender.send(binary_message(&frame)).await.is_ok(),
+            let (msg, out_bytes) = match next {
+                NextOut::Text(t) => {
+                    let n = t.len() as u64;
+                    (Message::Text(t.into()), n)
+                }
+                NextOut::Init(init) => {
+                    let n = (16 + init.init.len()) as u64;
+                    (init_message(&init), n)
+                }
+                NextOut::Frame(frame) => {
+                    let n = (24 + frame.payload.len()) as u64;
+                    (binary_message(&frame), n)
+                }
                 NextOut::Audio(pcm) => {
                     let mut buf = Vec::with_capacity(4 + pcm.len());
                     buf.extend_from_slice(b"LMA1");
                     buf.extend_from_slice(&pcm);
-                    sender.send(Message::Binary(buf.into())).await.is_ok()
+                    let n = buf.len() as u64;
+                    (Message::Binary(buf.into()), n)
                 }
-                NextOut::Kick(message) => {
+                NextOut::Ping => (Message::Ping(Vec::new().into()), 0),
+                NextOut::Kick(message, reason) => {
                     let msg = json!({"type": "notice", "message": message, "fatal": true}).to_string();
-                    let _ = sender.send(Message::Text(msg.into())).await;
-                    let _ = sender
-                        .send(Message::Close(Some(CloseFrame {
+                    let _ = send_ws(&mut sender, Message::Text(msg.into())).await;
+                    let _ = send_ws(
+                        &mut sender,
+                        Message::Close(Some(CloseFrame {
                             code: 4001,
                             reason: "kicked".into(),
-                        })))
-                        .await;
-                    false
+                        })),
+                    )
+                    .await;
+                    break 'writer ClientEnd::new(reason, message).with_close(4001);
                 }
             };
-            // A video write that stalls against TCP backpressure is the early warning of
-            // bufferbloat: step the target bitrate down before the ring overflows.
-            if ok && is_frame && send_started.elapsed() > Duration::from_millis(30) {
-                tracing::info!("video write stalled {} ms: stepping adaptive bitrate down", send_started.elapsed().as_millis());
-                state.capture.note_congestion();
+            match send_ws(&mut sender, msg).await {
+                Ok(()) => {
+                    if is_frame || is_audio {
+                        state.record_client_output(client_id, is_frame, out_bytes);
+                    }
+                    // A video write that stalls against TCP backpressure is the early warning
+                    // of bufferbloat: step the target bitrate down before the ring overflows.
+                    if is_frame && send_started.elapsed() > Duration::from_millis(30) {
+                        tracing::info!(
+                            "video write stalled {} ms: stepping adaptive bitrate down",
+                            send_started.elapsed().as_millis()
+                        );
+                        state.capture.note_congestion();
+                    }
+                }
+                Err(e) => break 'writer e,
             }
-            if !ok {
-                break;
-            }
-        }
+        };
+        end
     };
 
     let reader = async {
-        while let Some(msg) = receiver.next().await {
-            match msg {
-                Ok(Message::Text(text)) => {
-                    if spectate {
-                        // Spectators are read-only: only keepalive / keyframe requests are honoured.
-                        if let Ok(v) = serde_json::from_str::<Value>(text.as_str()) {
-                            match v.get("type").and_then(Value::as_str).unwrap_or("") {
-                                "ping" => {
-                                    let msg = protocol::pong_message(v.get("t").cloned().unwrap_or(Value::Null)).to_string();
-                                    let _ = reply_tx.try_send(msg);
+        enum ReadStep {
+            Msg(Option<Result<Message, axum::Error>>),
+            Tick,
+        }
+        let mut last_activity = tokio::time::Instant::now();
+        let mut check_tick = tokio::time::interval(Duration::from_secs(1));
+        check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        check_tick.tick().await;
+        loop {
+            let step = tokio::select! {
+                msg = receiver.next() => ReadStep::Msg(msg),
+                _ = check_tick.tick() => ReadStep::Tick,
+            };
+            match step {
+                ReadStep::Tick => {
+                    if last_activity.elapsed() > WS_IDLE_TIMEOUT {
+                        return ClientEnd::new(
+                            "idle_timeout",
+                            format!("{} 秒未收到心跳响应（半开连接）", WS_IDLE_TIMEOUT.as_secs()),
+                        );
+                    }
+                }
+                ReadStep::Msg(Some(Ok(msg))) => {
+                    last_activity = tokio::time::Instant::now();
+                    state.mark_client_activity(client_id);
+                    match msg {
+                        Message::Text(text) => {
+                            if spectate {
+                                // Spectators are read-only: only keepalive / keyframe requests are honoured.
+                                if let Ok(v) = serde_json::from_str::<Value>(text.as_str()) {
+                                    match v.get("type").and_then(Value::as_str).unwrap_or("") {
+                                        "ping" => {
+                                            let msg = protocol::pong_message(v.get("t").cloned().unwrap_or(Value::Null)).to_string();
+                                            let _ = reply_tx.try_send(msg);
+                                        }
+                                        "keyframe" => {
+                                            state.record_keyframe_request(client_id);
+                                            state.capture.request_keyframe();
+                                        }
+                                        _ => {}
+                                    }
                                 }
-                                "keyframe" => state.capture.request_keyframe(),
-                                _ => {}
+                            } else {
+                                handle_client_text(&state, text.as_str(), Some(&reply_tx), Some(client_id)).await;
                             }
                         }
-                    } else {
-                        handle_client_text(&state, text.as_str(), Some(&reply_tx)).await;
+                        // Binary input packets are mainly used on the dedicated `/api/input`
+                        // channel, but accepting `LUI1` here keeps the main socket a complete
+                        // fallback (and lets single-socket clients batch input too).
+                        Message::Binary(buf) => {
+                            if !spectate {
+                                handle_input_binary(&state, &buf, Some(client_id));
+                            }
+                        }
+                        Message::Close(frame) => {
+                            let code = frame.as_ref().map(|f| f.code);
+                            let reason = frame.as_ref().map(|f| f.reason.to_string()).unwrap_or_default();
+                            let detail = if reason.is_empty() {
+                                "浏览器发送关闭帧".to_string()
+                            } else {
+                                format!("浏览器关闭：{reason}")
+                            };
+                            return ClientEnd { reason: "client_close", detail, close_code: code };
+                        }
+                        // Pong replies from our protocol-level heartbeat keep liveness fresh.
+                        _ => {}
                     }
                 }
-                // Binary input packets are mainly used on the dedicated `/api/input`
-                // channel, but accepting `LUI1` here keeps the main socket a complete
-                // fallback (and lets single-socket clients batch input too).
-                Ok(Message::Binary(buf)) => {
-                    if !spectate {
-                        handle_input_binary(&state, &buf);
-                    }
+                ReadStep::Msg(Some(Err(e))) => {
+                    return ClientEnd::new("read_error", describe_error(&e));
                 }
-                Ok(Message::Close(_)) => break,
-                Ok(_) => {}
-                Err(_) => break,
+                ReadStep::Msg(None) => {
+                    return ClientEnd::new(
+                        "connection_lost",
+                        "浏览器未发送关闭帧即断开（网络中断、Wi-Fi 漫游或设备休眠）",
+                    );
+                }
             }
         }
     };
 
-    tokio::select! {
-        _ = writer => {},
-        _ = reader => {},
-    }
-
-    cleanup_client(&state, client_id).await;
-    tracing::debug!("stream client #{client_no} disconnected");
+    let mut writer = Box::pin(writer);
+    let mut reader = Box::pin(reader);
+    let end = tokio::select! {
+        end = &mut writer => end,
+        end = &mut reader => end,
+    };
+    drop(writer);
+    drop(reader);
+    cleanup_client(&state, client_id, end).await;
+    tracing::debug!("stream client #{client_no} finished");
 }
 
-async fn cleanup_client(state: &Arc<AppState>, client_id: u64) {
+async fn cleanup_client(state: &Arc<AppState>, client_id: u64, end: ClientEnd) {
     state.capture.on_client_disconnected();
-    state.unregister_client(client_id);
+    let _ = state.finish_client(client_id, end.reason, end.detail, end.close_code);
     let prev = state.clients.fetch_sub(1, Ordering::Relaxed);
     if prev <= 1 {
         state.clients.store(0, Ordering::Relaxed);

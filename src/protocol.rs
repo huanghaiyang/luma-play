@@ -58,6 +58,13 @@ pub fn status_json(state: &AppState) -> Value {
 }
 
 pub fn hello_json(state: &AppState) -> Value {
+    hello_json_for(state, None)
+}
+
+/// Hello payload for a concrete stream session. `/api/connect` has no session yet (None);
+/// `/api/ws` passes the registered client id so browsers can bind input sockets to it and
+/// report their own close observations for connection history.
+pub fn hello_json_for(state: &AppState, client_id: Option<u64>) -> Value {
     let mut v = status_json(state);
     if let Some(obj) = v.as_object_mut() {
         obj.insert("type".to_string(), json!("hello"));
@@ -65,6 +72,9 @@ pub fn hello_json(state: &AppState) -> Value {
             "message".to_string(),
             json!("Connected. Input events are injected on the Windows host."),
         );
+        if let Some(id) = client_id {
+            obj.insert("client_id".to_string(), json!(id));
+        }
     }
     v
 }
