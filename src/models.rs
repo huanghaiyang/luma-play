@@ -99,6 +99,9 @@ pub struct Settings {
     pub capture_cursor: bool,
     pub auto_capture_game: bool,
     pub minimize_on_launch: bool,
+    /// Suspend the running game process when the last controlling browser disconnects.
+    #[serde(default = "default_true")]
+    pub pause_on_disconnect: bool,
     pub gamepad_mode: GamepadMode,
     #[serde(default = "default_true")]
     pub auto_bitrate: bool,
@@ -114,6 +117,7 @@ impl Default for Settings {
             capture_cursor: true,
             auto_capture_game: true,
             minimize_on_launch: true,
+            pause_on_disconnect: true,
             gamepad_mode: GamepadMode::Auto,
             auto_bitrate: true,
         }
@@ -249,4 +253,26 @@ pub struct RunningGame {
     pub exe_name: String,
     pub pid: Option<u32>,
     pub started_at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_default_pause_on_disconnect_to_true() {
+        let mut v = serde_json::to_value(Settings::default()).expect("serialize settings");
+        v.as_object_mut().unwrap().remove("pause_on_disconnect");
+        let parsed: Settings = serde_json::from_value(v).expect("deserialize old settings");
+        assert!(parsed.pause_on_disconnect);
+    }
+
+    #[test]
+    fn pause_on_disconnect_round_trips_false() {
+        let mut s = Settings::default();
+        s.pause_on_disconnect = false;
+        let json = serde_json::to_string(&s).expect("serialize settings");
+        let parsed: Settings = serde_json::from_str(&json).expect("deserialize settings");
+        assert!(!parsed.pause_on_disconnect);
+    }
 }

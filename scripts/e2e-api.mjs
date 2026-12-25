@@ -60,6 +60,14 @@ async function waitUntil(fn, timeoutMs, label) {
   throw new Error(`timeout waiting for ${label} (last=${JSON.stringify(last)})`);
 }
 
+// Returns the number of threads in `pid` whose WaitReason is not "Suspended" (as text).
+// Used to prove pause-on-disconnect really freezes the game process in Windows.
+function gameNonSuspendedThreads(pid) {
+  const cmd = `$p = Get-Process -Id ${Number(pid)} -ErrorAction Stop; @($p.Threads | Where-Object { $_.WaitReason -ne 'Suspended' }).Count`;
+  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { encoding: 'utf8', timeout: 8000 });
+  return (r.stdout || '').trim();
+}
+
 // Opens a raw TCP WebSocket handshake and returns the socket without any JS WebSocket
 // close handshake, so tests can simulate an abrupt drop (Wi-Fi loss / sleep / crash).
 function rawWsHold(host, port, urlPath) {
@@ -158,6 +166,11 @@ async function main() {
   const status0 = (await api('GET', '/api/status')).json;
   check('status includes input_metrics', status0?.input_metrics && typeof status0.input_metrics.keys_injected === 'number', JSON.stringify(status0?.input_metrics));
   check('status includes audio info', !!status0?.audio && typeof status0.audio.available === 'boolean' && status0.audio.format === 's16le', JSON.stringify(status0?.audio));
+  check('status includes pause state', !!status0?.pause && status0.pause.paused === false && Array.isArray(status0.pause.pids), JSON.stringify(status0?.pause));
+  {
+    const noGame = await api('POST', '/api/games/current/pause');
+    check('pause without a running game is rejected', noGame.status === 400 && noGame.json?.ok === false, JSON.stringify(noGame.json));
+  }
   let captureReady = status0;
   try {
     captureReady = await waitUntil(async () => {
@@ -424,6 +437,59 @@ async function main() {
       }, 9000, 'auto capture switch to game window');
     } catch (e) { console.log('  (auto capture switch note):', e.message); }
     check('auto capture switches to launched game window', !!switched && /LumaPlay Test Game/i.test(switched.capture.target_label || ''), switched ? `target=${switched.capture.target_label}` : 'not switched');
+
+    // ---- pause on client disconnect / auto-resume / manual pause-resume ----
+    {
+      await waitUntil(async () => (await api('GET', '/api/status')).json?.clients === 0, 5000, 'no clients before pause test').catch(() => {});
+      const wsUrl = base.replace(/^http/, 'ws') + `/api/ws?key=${encodeURIComponent(key)}`;
+      const connectWs = async (suffix = '') => {
+        const ws = new WebSocket(wsUrl + suffix);
+        let hello = null;
+        ws.onmessage = (ev) => {
+          if (typeof ev.data !== 'string') return;
+          try { const m = JSON.parse(ev.data); if (m.type === 'hello') hello = m; } catch (_) { /* ignore */ }
+        };
+        await waitUntil(() => hello, 6000, 'pause test ws hello');
+        return { ws, hello };
+      };
+
+      const c1 = await connectWs();
+      c1.ws.close();
+      const paused1 = await waitUntil(async () => {
+        const st = (await api('GET', '/api/status')).json;
+        return st?.pause?.paused && st.pause.reason === 'client_disconnect' && st.pause.game_id === created.id ? st : null;
+      }, 5000, 'auto pause on client disconnect');
+      check('last controller disconnect pauses running game', paused1.pause.paused === true && paused1.pause.reason === 'client_disconnect' && paused1.pause.game_id === created.id && Array.isArray(paused1.pause.pids) && paused1.pause.pids.length >= 1, JSON.stringify(paused1.pause));
+      const nonSuspended = gameNonSuspendedThreads(paused1.pause.pids[0]);
+      check('paused game process is suspended in Windows', nonSuspended === '0', `nonSuspendedThreads=${nonSuspended || 'n/a'} pid=${paused1.pause.pids[0]}`);
+
+      const c2 = await connectWs();
+      const resumed1 = await waitUntil(async () => {
+        const st = (await api('GET', '/api/status')).json;
+        return st?.pause?.paused === false ? st : null;
+      }, 5000, 'auto resume on controller reconnect');
+      check('controller reconnect auto-resumes the game', resumed1.pause.paused === false && c2.hello?.pause?.paused === false, JSON.stringify(c2.hello?.pause));
+      c2.ws.close();
+      await waitUntil(async () => {
+        const st = (await api('GET', '/api/status')).json;
+        return st?.pause?.paused && st.pause.reason === 'client_disconnect' ? st : null;
+      }, 5000, 'second auto pause after reconnect close');
+
+      const resume = await api('POST', '/api/games/current/resume');
+      check('POST /api/games/current/resume unfreezes the game', resume.status === 200 && resume.json?.ok === true && resume.json?.pause?.paused === false, JSON.stringify(resume.json?.pause));
+
+      const manualPause = await api('POST', '/api/games/current/pause');
+      check('POST /api/games/current/pause pauses manually', manualPause.status === 200 && manualPause.json?.ok === true && manualPause.json?.pause?.paused === true && manualPause.json?.pause?.reason === 'manual', JSON.stringify(manualPause.json?.pause));
+
+      const spec = await connectWs('&spectate=1');
+      await sleep(250);
+      const stillPaused = (await api('GET', '/api/status')).json;
+      check('spectator reconnect keeps a manual pause', stillPaused?.pause?.paused === true && stillPaused.pause.reason === 'manual', JSON.stringify(stillPaused?.pause));
+      spec.ws.close();
+
+      const resume2 = await api('POST', '/api/games/current/resume');
+      check('resume clears manual pause', resume2.status === 200 && resume2.json?.ok === true && resume2.json?.pause?.paused === false, JSON.stringify(resume2.json?.pause));
+    }
 
     const stop = await api('POST', `/api/games/${encodeURIComponent(created.id)}/stop`);
     check('POST stop returns ok', stop.status === 200 && stop.json?.ok === true);

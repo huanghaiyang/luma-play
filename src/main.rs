@@ -158,6 +158,8 @@ fn main() {
         if let Err(e) = gui::run(state.clone(), actual_port) {
             eprintln!("启动器界面异常退出：{e}");
         }
+        // Never leave a pause-on-disconnect game frozen after the launcher itself exits.
+        state.resume_paused_for_shutdown();
         state.capture.shutdown();
         state.input.on_client_disconnect();
         // Give background threads a brief moment to release capture resources.

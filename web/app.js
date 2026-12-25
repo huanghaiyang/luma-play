@@ -343,6 +343,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     config: { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true },
     gamepadInfo: { backend: 'off', label: '', reason: '', vigem_available: false },
     running: null,
+    pause: { paused: false, reason: '', since_ms: 0, game_id: '', pids: [], error: '' },
     clients: 0,
     mouseMode: 'locked',
     sensitivity: 1,
@@ -1118,6 +1119,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       case 'status':
         applyServerSnapshot(msg);
         refreshUi();
+        if (state.panels.hub) renderHubGames();
         break;
       case 'capture_state':
         if (msg.capture) applyCapture(msg.capture);
@@ -1141,6 +1143,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       case 'stats':
         if (msg.capture) applyCapture(msg.capture);
         if (msg.clients != null) state.clients = msg.clients;
+        if (msg.pause) state.pause = Object.assign({ paused: false, reason: '', since_ms: 0, game_id: '', pids: [], error: '' }, msg.pause);
         updateStatsUi();
         break;
       case 'pong': {
@@ -1193,6 +1196,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (msg.config) state.config = sanitizeServerConfig(msg.config);
     if (msg.gamepad) state.gamepadInfo = Object.assign({ backend: 'off', label: '', reason: '', vigem_available: false }, msg.gamepad);
     if ('running' in msg) state.running = msg.running || null;
+    if (msg.pause) state.pause = Object.assign({ paused: false, reason: '', since_ms: 0, game_id: '', pids: [], error: '' }, msg.pause);
     if (msg.capture) applyCapture(msg.capture);
   }
 
@@ -3809,8 +3813,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       return;
     }
     const running = state.running;
+    const isPaused = !!(state.pause && state.pause.paused && running && state.pause.game_id === running.game_id);
     els.hubGames.innerHTML = games.map((g) => {
       const isRunning = !!(running && running.game_id === g.id);
+      const paused = isRunning && isPaused;
       const bust = state.hub.coverBust && state.hub.coverBust[g.id] ? `?v=${state.hub.coverBust[g.id]}` : '';
       const cover = g.cover ? `<img class="hub-cover" src="${withKey(`/api/games/${encodeURIComponent(g.id)}/cover${bust}`)}" alt="">` : `<div class="hub-cover hub-cover-fallback">${escHtml((g.name || '?').slice(0, 1).toUpperCase())}</div>`;
       const parts = [];
@@ -3826,12 +3832,12 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       return `<div class="hub-game ${isRunning ? 'is-running' : ''} ${editing ? 'is-editing' : ''}">
         ${cover}
         <div class="hub-row-main">
-          <b>${escHtml(g.name)} ${isRunning ? '<span class="hub-tag live">运行中</span>' : ''} ${g.run_as_admin ? '<span class="hub-tag">管理员</span>' : ''} ${prof}</b>
+          <b>${escHtml(g.name)} ${isRunning ? (paused ? '<span class="hub-tag warn">已暂停</span>' : '<span class="hub-tag live">运行中</span>') : ''} ${g.run_as_admin ? '<span class="hub-tag">管理员</span>' : ''} ${prof}</b>
           <span title="${escHtml(g.path)}">${escHtml(g.path)}</span>
         </div>
         <div class="hub-row-actions">
           ${isRunning
-            ? `<button class="mini-btn danger" type="button" data-hub="game-stop">停止</button>`
+            ? `${paused ? '<button class="mini-btn primary" type="button" data-hub="game-resume">继续</button>' : ''}<button class="mini-btn danger" type="button" data-hub="game-stop">停止</button>`
             : `<button class="mini-btn primary" type="button" data-hub="game-launch" data-id="${escHtml(g.id)}">启动</button>`}
           <button class="mini-btn" type="button" data-hub="game-edit" data-id="${escHtml(g.id)}">${editing ? '编辑中' : '配置'}</button>
         </div>
@@ -3910,7 +3916,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         setTimeout(() => { refreshHub().catch(() => {}); }, 900);
         return;
       }
-      else if (act === 'game-stop') { await apiPost('/api/games/current/stop'); toast('已请求停止正在运行的游戏'); }
+      else if (act === 'game-stop') { await apiPost('/api/games/current/stop'); toast('已请求停止正在运行的游戏'); setTimeout(() => { refreshHub().catch(() => {}); }, 900); }
+      else if (act === 'game-resume') { await apiPost('/api/games/current/resume'); toast('游戏已继续运行'); setTimeout(() => { refreshHub().catch(() => {}); }, 500); }
       else if (act === 'game-admin') {
         const g = (state.hub.games || []).find((x) => x.id === btn.dataset.id);
         if (!g) return;
@@ -4272,11 +4279,14 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     els.targetName.textContent = label;
     els.targetChip.title = `当前采集目标：${label}`;
     els.overlayTarget.textContent = label;
+    const paused = !!(state.running && state.pause && state.pause.paused && state.pause.game_id === state.running.game_id);
     if (state.running) {
       els.runningChip.hidden = false;
-      els.runningName.textContent = `正在运行：${state.running.name}`;
+      els.runningChip.classList.toggle('paused', paused);
+      els.runningName.textContent = `${paused ? '已暂停' : '正在运行'}：${state.running.name}`;
     } else {
       els.runningChip.hidden = true;
+      els.runningChip.classList.remove('paused');
       els.runningName.textContent = '';
     }
   }

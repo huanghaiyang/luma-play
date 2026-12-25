@@ -21,8 +21,12 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SUSPEND_RESUME,
 };
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Shell::{
@@ -41,6 +45,16 @@ use windows_capture::window::Window;
 use crate::models::{CaptureTarget, MonitorInfo, WindowInfo};
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+// Undocumented but stable ntdll process-wide suspend/resume primitives (used by Process Explorer,
+// Steam and other launchers). Each call adds/removes one suspend count on every thread.
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    #[link_name = "NtSuspendProcess"]
+    fn nt_suspend_process(handle: HANDLE) -> i32;
+    #[link_name = "NtResumeProcess"]
+    fn nt_resume_process(handle: HANDLE) -> i32;
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct RectPhys {
@@ -343,6 +357,134 @@ pub fn process_alive(pid: u32) -> bool {
             Err(_) => false,
         }
     }
+}
+
+/// Returns `root_pid` plus all of its descendants from a ToolHelp process snapshot.
+fn process_tree_pids(root_pid: u32) -> Vec<u32> {
+    let mut out = vec![root_pid];
+    if root_pid == 0 {
+        return out;
+    }
+    let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        Ok(h) => h,
+        Err(_) => return out,
+    };
+    let mut entries: Vec<(u32, u32)> = Vec::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        if Process32FirstW(snapshot, &mut entry).is_ok() {
+            loop {
+                entries.push((entry.th32ProcessID, entry.th32ParentProcessID));
+                if Process32NextW(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    // Breadth-first expansion with cycle protection and a hard cap.
+    let mut i = 0;
+    while i < out.len() && out.len() < 256 {
+        let parent = out[i];
+        for &(pid, ppid) in &entries {
+            if ppid == parent && pid != 0 && pid != parent && !out.contains(&pid) {
+                out.push(pid);
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn describe_open_process_error(err: &windows::core::Error) -> String {
+    let code = (err.code().0 as u32) & 0xFFFF;
+    match code {
+        5 => "拒绝访问（游戏可能以管理员身份运行；请以管理员身份运行 LumaPlay）".to_string(),
+        87 => "进程不存在或已退出".to_string(),
+        _ => format!("Windows 错误 {code}：{err}"),
+    }
+}
+
+/// Suspends the game process (and its child processes) via `NtSuspendProcess`.
+/// Returns the list of pids whose suspend count was incremented. On failure, any
+/// partially suspended processes are resumed before returning.
+pub fn suspend_process_tree(root_pid: u32) -> Result<Vec<u32>, String> {
+    if root_pid == 0 {
+        return Err("无效的游戏进程".to_string());
+    }
+    let pids = process_tree_pids(root_pid);
+    let mut handles: Vec<(u32, HANDLE)> = Vec::new();
+    for &pid in &pids {
+        match unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) } {
+            Ok(h) => handles.push((pid, h)),
+            Err(e) => {
+                if pid == root_pid {
+                    for (_, h) in &handles {
+                        unsafe {
+                            let _ = CloseHandle(*h);
+                        }
+                    }
+                    return Err(describe_open_process_error(&e));
+                }
+                // Some helper/child processes may be protected; skip them.
+            }
+        }
+    }
+    let mut suspended: Vec<u32> = Vec::new();
+    let mut failure: Option<i32> = None;
+    for &(pid, h) in &handles {
+        let status = unsafe { nt_suspend_process(h) };
+        if status == 0 {
+            suspended.push(pid);
+        } else if pid == root_pid {
+            failure = Some(status);
+            break;
+        }
+    }
+    for (_, h) in &handles {
+        unsafe {
+            let _ = CloseHandle(*h);
+        }
+    }
+    if let Some(status) = failure {
+        let _ = resume_processes(&suspended);
+        return Err(format!("挂起游戏进程失败（NTSTATUS 0x{:08X}）", status as u32));
+    }
+    if suspended.is_empty() {
+        return Err("没有可挂起的游戏进程".to_string());
+    }
+    Ok(suspended)
+}
+
+/// Decrements the suspend count for each pid. Returns pids that are still alive
+/// but could not be resumed (dead processes are ignored).
+pub fn resume_processes(pids: &[u32]) -> Vec<u32> {
+    let mut failed = Vec::new();
+    for &pid in pids {
+        if pid == 0 {
+            continue;
+        }
+        match unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, false, pid) } {
+            Ok(h) => {
+                let status = unsafe { nt_resume_process(h) };
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                if status != 0 && process_alive(pid) {
+                    failed.push(pid);
+                }
+            }
+            Err(_) => {
+                if process_alive(pid) {
+                    failed.push(pid);
+                }
+            }
+        }
+    }
+    failed
 }
 
 pub fn terminate_process(pid: u32) -> bool {
@@ -868,6 +1010,31 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_tree_contains_self() {
+        let pids = process_tree_pids(std::process::id());
+        assert!(pids.contains(&std::process::id()));
+    }
+
+    #[test]
+    fn suspend_and_resume_child_process_tree() {
+        let mut child = match Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 > nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let pid = child.id();
+        let pids = suspend_process_tree(pid).expect("suspend helper process tree");
+        assert!(pids.contains(&pid), "suspended pids should include root: {pids:?}");
+        let failed = resume_processes(&pids);
+        assert!(failed.is_empty(), "failed to resume: {failed:?}");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     #[test]
     fn icon_extract_returns_rgba_for_notepad() {

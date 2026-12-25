@@ -472,6 +472,7 @@ body.is-fullscreen .stream-frame { border-radius: 0; box-shadow: none; }
 .hud-chip svg { width: 14px; height: 14px; color: #9d92ff; }
 .hud-chip span { overflow: hidden; text-overflow: ellipsis; }
 .game-chip { color: #e8dcff; border-color: rgba(124, 92, 255, 0.28); background: rgba(124, 92, 255, 0.13); }
+.game-chip.paused { color: #ffe0a8; border-color: rgba(255, 191, 90, 0.34); background: rgba(255, 191, 90, 0.14); }
 .hud-stat { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.2; padding: 0 8px; min-width: 48px; }
 .hud-stat span { font-size: 9.5px; letter-spacing: 0.1em; color: var(--muted-2); text-transform: uppercase; }
 .hud-stat b { font-family: var(--mono); font-size: 12.5px; font-weight: 600; color: #e9edff; margin-top: 2px; white-space: nowrap; }

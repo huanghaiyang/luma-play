@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 use serde_json::json;
 
-use crate::app::{AppState, ClientInfo, ClientMetrics, ClientReport, ConnectionRecord};
+use crate::app::{AppState, ClientInfo, ClientMetrics, ClientReport, ConnectionRecord, GamePauseState};
 use crate::library;
 use crate::models::{
     CaptureTarget, GameEntry, GamepadBackend, GamepadMode, MonitorInfo, RunningGame, Settings, WindowInfo, APP_NAME,
@@ -158,6 +158,7 @@ enum ModalResult {
 struct HeroAction {
     launch: bool,
     stop: bool,
+    resume: bool,
     edit: bool,
     delete: bool,
     cover: bool,
@@ -334,6 +335,14 @@ impl LauncherApp {
         match self.state.stop_running_game() {
             Ok(()) => self.toast("已停止正在运行的游戏", ToastKind::Info),
             Err(e) => self.toast(format!("停止游戏失败：{e}"), ToastKind::Error),
+        }
+    }
+
+    fn resume_game(&mut self) {
+        match self.state.resume_running_game() {
+            Ok(true) => self.toast("游戏已继续运行", ToastKind::Success),
+            Ok(false) => self.toast("游戏当前未暂停", ToastKind::Info),
+            Err(e) => self.toast(format!("继续游戏失败：{e}"), ToastKind::Error),
         }
     }
 
@@ -520,6 +529,14 @@ impl LauncherApp {
             }
         }
         self.last_running_id = running_id;
+
+        // Notifications from automatic pause/resume driven by client connects/disconnects.
+        if let Some((msg, is_error)) = self.state.take_pause_notice() {
+            self.toast(
+                msg,
+                if is_error { ToastKind::Error } else { ToastKind::Info },
+            );
+        }
 
         // Backdrop with soft ambient glows.
         let screen = ctx.content_rect();
@@ -715,11 +732,15 @@ impl LauncherApp {
             .iter()
             .find(|g| Some(&g.id) == self.selected_game.as_ref())
             .cloned();
+        let pause = self.state.pause_snapshot();
         if let Some(game) = selected_game {
-            let act = self.hero_card(ui, &game, running.as_ref());
+            let act = self.hero_card(ui, &game, running.as_ref(), &pause);
             // Refresh cached copy in case launching changed play count (UI refreshes next frame).
             if act.launch {
                 self.launch_game(&game.id, ui.ctx());
+            }
+            if act.resume {
+                self.resume_game();
             }
             if act.stop {
                 self.stop_game();
@@ -784,7 +805,7 @@ impl LauncherApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = gap;
                         for g in chunk {
-                            if self.game_card(ui, g, card_w, card_h, cover_h, running.as_ref()).clicked() {
+                            if self.game_card(ui, g, card_w, card_h, cover_h, running.as_ref(), &pause).clicked() {
                                 clicked = Some(g.id.clone());
                             }
                         }
@@ -845,9 +866,16 @@ impl LauncherApp {
         }
     }
 
-    fn hero_card(&mut self, ui: &mut Ui, game: &GameEntry, running: Option<&RunningGame>) -> HeroAction {
+    fn hero_card(
+        &mut self,
+        ui: &mut Ui,
+        game: &GameEntry,
+        running: Option<&RunningGame>,
+        pause: &GamePauseState,
+    ) -> HeroAction {
         let mut act = HeroAction::default();
         let is_running = running.map(|r| r.game_id == game.id).unwrap_or(false);
+        let paused = is_running && pause.paused;
         let tex_id = game
             .cover
             .as_ref()
@@ -873,7 +901,9 @@ impl LauncherApp {
                         |ui| {
                             ui.set_width(info_w);
                             ui.horizontal_wrapped(|ui| {
-                                if is_running {
+                                if is_running && paused {
+                                    pill(ui, "已暂停", Color32::from_rgb(255, 221, 160), rgba(255, 191, 90, 32));
+                                } else if is_running {
                                     pill(ui, "正在运行", Color32::from_rgb(165, 246, 222), rgba(62, 230, 168, 30));
                                 } else {
                                     pill(ui, "已准备就绪", C_ACCENT_LIGHT, rgba(124, 92, 255, 46));
@@ -896,7 +926,11 @@ impl LauncherApp {
                             ui.add_space(6.0);
                             let meta = if is_running {
                                 let started = running.map(|r| format_elapsed(r.started_at)).unwrap_or_default();
-                                format!("正在游戏中 · 已运行 {started}")
+                                if paused {
+                                    format!("{} · 已运行 {started}", pause_reason_label(&pause.reason))
+                                } else {
+                                    format!("正在游戏中 · 已运行 {started}")
+                                }
                             } else if game.last_played.is_some() {
                                 format!(
                                     "上次游玩 {} · 已玩 {} 次",
@@ -910,7 +944,13 @@ impl LauncherApp {
                                 egui::Label::new(
                                     RichText::new(meta)
                                         .size(12.0)
-                                        .color(if is_running { C_OK } else { C_MUTED }),
+                                        .color(if paused {
+                                            C_WARN
+                                        } else if is_running {
+                                            C_OK
+                                        } else {
+                                            C_MUTED
+                                        }),
                                 )
                                 .truncate(),
                             );
@@ -928,6 +968,9 @@ impl LauncherApp {
                             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     if is_running {
+                                        if paused && primary_button(ui, "继续游戏").clicked() {
+                                            act.resume = true;
+                                        }
                                         if danger_button(ui, "停止游戏").clicked() {
                                             act.stop = true;
                                         }
@@ -975,9 +1018,11 @@ impl LauncherApp {
         h: f32,
         cover_h: f32,
         running: Option<&RunningGame>,
+        pause: &GamePauseState,
     ) -> Response {
         let selected = Some(&game.id) == self.selected_game.as_ref();
         let is_running = running.map(|r| r.game_id == game.id).unwrap_or(false);
+        let paused = is_running && pause.paused;
         let tex_id = game
             .cover
             .as_ref()
@@ -1004,14 +1049,22 @@ impl LauncherApp {
             let join = Rect::from_min_size(pos(cover_rect.left(), cover_rect.bottom() - 14.0), egui::vec2(w, 15.0));
             card_ui.painter().rect_filled(join, 0.0, bg);
 
-            let sub = if is_running {
+            let sub = if paused {
+                "已暂停".to_string()
+            } else if is_running {
                 "正在运行".to_string()
             } else if game.play_count > 0 {
                 format!("已玩 {} 次 · {}", game.play_count, format_relative(game.last_played))
             } else {
                 "尚未游玩".to_string()
             };
-            let sub_color = if is_running { C_OK } else { C_MUTED_2 };
+            let sub_color = if paused {
+                C_WARN
+            } else if is_running {
+                C_OK
+            } else {
+                C_MUTED_2
+            };
             card_ui.scope_builder(
                 UiBuilder::new()
                     .max_rect(info_rect)
@@ -1055,16 +1108,33 @@ impl LauncherApp {
         }
 
         if is_running {
+            let (bg, stroke, dot, text, label) = if paused {
+                (
+                    rgba(30, 22, 6, 225),
+                    rgba(255, 191, 90, 120),
+                    C_WARN,
+                    Color32::from_rgb(255, 221, 160),
+                    "已暂停",
+                )
+            } else {
+                (
+                    rgba(6, 22, 18, 225),
+                    rgba(62, 230, 168, 110),
+                    C_OK,
+                    Color32::from_rgb(165, 246, 222),
+                    "运行中",
+                )
+            };
             let pill_rect = Rect::from_min_size(pos(rect.left() + 8.0, rect.top() + 8.0), egui::vec2(58.0, 22.0));
-            p.rect_filled(pill_rect, rounded(8), rgba(6, 22, 18, 225));
-            p.rect_stroke(pill_rect, rounded(8), Stroke::new(1.0, rgba(62, 230, 168, 110)), StrokeKind::Inside);
-            p.circle_filled(pos(pill_rect.left() + 11.0, pill_rect.center().y), 3.0, C_OK);
+            p.rect_filled(pill_rect, rounded(8), bg);
+            p.rect_stroke(pill_rect, rounded(8), Stroke::new(1.0, stroke), StrokeKind::Inside);
+            p.circle_filled(pos(pill_rect.left() + 11.0, pill_rect.center().y), 3.0, dot);
             p.text(
                 pos(pill_rect.left() + 19.0, pill_rect.center().y),
                 Align2::LEFT_CENTER,
-                "运行中",
+                label,
                 FontId::proportional(10.5),
-                Color32::from_rgb(165, 246, 222),
+                text,
             );
         }
 
@@ -2435,6 +2505,16 @@ impl LauncherApp {
                         &mut self.settings_draft.minimize_on_launch,
                         RichText::new("启动游戏时最小化 LumaPlay 窗口，让游戏窗口置顶").size(12.5).color(C_TEXT),
                     );
+                    ui.add_space(2.0);
+                    ui.checkbox(
+                        &mut self.settings_draft.pause_on_disconnect,
+                        RichText::new("客户端断开连接时自动暂停正在运行的游戏").size(12.5).color(C_TEXT),
+                    );
+                    ui.label(
+                        RichText::new("最后一个控制端断开后挂起游戏进程，重新连接或点「继续游戏」即恢复。以管理员身份运行的游戏需以管理员身份运行 LumaPlay 才能暂停。")
+                            .size(11.0)
+                            .color(C_MUTED_2),
+                    );
                 });
                 ui.add_space(14.0);
 
@@ -3564,6 +3644,15 @@ fn format_duration_ms(ms: u64) -> String {
     }
 }
 
+/// Human label for why the running game is paused.
+fn pause_reason_label(reason: &str) -> &'static str {
+    match reason {
+        "client_disconnect" => "客户端断开，已自动暂停",
+        "manual" => "已手动暂停",
+        _ => "游戏已暂停",
+    }
+}
+
 /// End reasons that are considered a normal finish (not counted as an abnormal disconnect).
 fn is_normal_end_reason(reason: &str) -> bool {
     matches!(
@@ -3790,6 +3879,13 @@ mod tests {
         for r in ["idle_timeout", "write_timeout", "connection_lost", "read_error", "handshake_error"] {
             assert!(!is_normal_end_reason(r), "{r} should be abnormal");
         }
+    }
+
+    #[test]
+    fn pause_reason_labels_are_readable() {
+        assert_eq!(pause_reason_label("client_disconnect"), "客户端断开，已自动暂停");
+        assert_eq!(pause_reason_label("manual"), "已手动暂停");
+        assert_eq!(pause_reason_label(""), "游戏已暂停");
     }
 
     #[test]

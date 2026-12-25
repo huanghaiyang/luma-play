@@ -53,6 +53,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/games/{id}", patch(api_update_game).delete(api_delete_game))
         .route("/api/games/{id}/launch", post(api_launch_game))
         .route("/api/games/{id}/stop", post(api_stop_game))
+        .route("/api/games/{id}/pause", post(api_pause_game))
+        .route("/api/games/{id}/resume", post(api_resume_game))
         .route("/api/games/{id}/cover", get(api_game_cover).post(api_game_cover_upload).delete(api_game_cover_delete).layer(DefaultBodyLimit::max(12 * 1024 * 1024)))
         .route("/api/targets", get(api_targets))
         .route("/api/target", post(api_set_target))
@@ -307,6 +309,50 @@ async fn api_stop_game(
     }
     match state.stop_running_game() {
         Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn api_pause_game(
+    State(state): State<Arc<AppState>>,
+    AxPath(_id): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    match state.pause_running_game("manual") {
+        Ok(changed) => Json(json!({
+            "ok": true,
+            "changed": changed,
+            "pause": state.pause_json(),
+            "running": state.running.read().clone(),
+        }))
+        .into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
+async fn api_resume_game(
+    State(state): State<Arc<AppState>>,
+    AxPath(_id): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    match state.resume_running_game() {
+        Ok(changed) => Json(json!({
+            "ok": true,
+            "changed": changed,
+            "pause": state.pause_json(),
+            "running": state.running.read().clone(),
+        }))
+        .into_response(),
         Err(e) => bad_request(e),
     }
 }
@@ -1607,6 +1653,7 @@ async fn handle_socket(
 }
 
 async fn cleanup_client(state: &Arc<AppState>, client_id: u64, end: ClientEnd) {
+    let end_reason = end.reason;
     state.capture.on_client_disconnected();
     let _ = state.finish_client(client_id, end.reason, end.detail, end.close_code);
     let prev = state.clients.fetch_sub(1, Ordering::Relaxed);
@@ -1615,6 +1662,8 @@ async fn cleanup_client(state: &Arc<AppState>, client_id: u64, end: ClientEnd) {
         winutil::set_stream_keep_awake(false);
     }
     state.input.on_client_disconnect();
+    // Pause the running game when the last controlling (non-spectator) client is gone.
+    state.on_client_disconnected_for_pause(&end_reason);
     state.broadcast_status();
 }
 

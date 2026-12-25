@@ -164,6 +164,21 @@ pub struct ClientInfo {
     pub last_client_report: Option<ClientReport>,
 }
 
+/// Live pause state of the running game (see `AppState::pause_running_game`).
+#[derive(Clone, Debug, Default)]
+pub struct GamePauseState {
+    pub paused: bool,
+    /// `client_disconnect` (automatic, lifted on reconnect) or `manual`.
+    pub reason: String,
+    pub since_ms: u64,
+    pub game_id: String,
+    /// Timestamp identity of the paused game, used to ignore stale exit notifications.
+    game_started_at: i64,
+    /// Process ids whose suspend count was incremented and must be resumed.
+    pub pids: Vec<u32>,
+    pub error: String,
+}
+
 const MAX_CONNECTION_HISTORY: usize = 200;
 const RECONNECT_WINDOW_MS: u64 = 10 * 60 * 1000;
 
@@ -191,6 +206,11 @@ pub struct AppState {
     pub events: broadcast::Sender<String>,
     pub kick_tx: watch::Sender<u64>,
     pub running: RwLock<Option<RunningGame>>,
+    pub pause: Mutex<GamePauseState>,
+    /// `(running.started_at, pid)` of the game's top-level window; preferred suspend target.
+    game_window_pid: Mutex<Option<(i64, u32)>>,
+    /// One-shot `(message, is_error)` surfaced by the native GUI as a toast.
+    pause_notice: Mutex<Option<(String, bool)>>,
     auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     /// Port requested on the command line (overrides settings for this run).
     pub cli_port_override: Option<u16>,
@@ -270,6 +290,9 @@ impl AppState {
             events,
             kick_tx,
             running: RwLock::new(None),
+            pause: Mutex::new(GamePauseState::default()),
+            game_window_pid: Mutex::new(None),
+            pause_notice: Mutex::new(None),
             auth_failures: Mutex::new(HashMap::new()),
             cli_port_override,
         })
@@ -439,6 +462,16 @@ impl AppState {
         if want_redetect {
             self.input.set_mode(new_settings.gamepad_mode);
         }
+        // Turning the option off should immediately unfreeze a game paused by a disconnect.
+        if !new_settings.pause_on_disconnect {
+            let should_resume = {
+                let p = self.pause.lock();
+                p.paused && p.reason == "client_disconnect"
+            };
+            if should_resume {
+                let _ = self.resume_running_game();
+            }
+        }
         self.broadcast_config(&cfg);
         self.broadcast_status();
         Ok(())
@@ -513,6 +546,10 @@ impl AppState {
             "client #{id} connected from {ip} spectate={spectate} tab={} reconnects_10m={reconnect_count}",
             if tab_id.is_empty() { "-" } else { tab_id.as_str() }
         );
+        if !spectate {
+            // A reconnecting controller lifts an automatic pause-on-disconnect freeze.
+            self.on_controller_connected();
+        }
         id
     }
 
@@ -864,6 +901,7 @@ impl AppState {
             .find(|g| g.id == id)
             .cloned()
             .ok_or_else(|| "游戏不存在".to_string())?;
+        let mut stale_started = None;
         {
             let mut running = self.running.write();
             if let Some(r) = running.as_ref() {
@@ -871,8 +909,13 @@ impl AppState {
                 if alive {
                     return Err(format!("「{}」正在运行，请先停止它", r.name));
                 }
+                stale_started = Some(r.started_at);
                 *running = None;
             }
+        }
+        if let Some(started) = stale_started {
+            self.clear_pause_for_exited_game(started);
+            self.clear_game_window_pid(started);
         }
 
         let baseline = winutil::window_baseline();
@@ -917,6 +960,7 @@ impl AppState {
             started_at: library::now_ms(),
         };
         *self.running.write() = Some(running.clone());
+        *self.game_window_pid.lock() = None;
         self.broadcast_status();
 
         let state = self.clone();
@@ -978,40 +1022,53 @@ impl AppState {
 
             let pid_alive = running.pid.map(winutil::process_alive);
 
-            // Look for the game's window and switch capture to it.
-            if target_hwnd.is_none() && auto_capture && self.settings.read().auto_capture_game && ticks <= 96 {
+            // Locate the game's window: always record its pid for pause-on-disconnect, and
+            // switch capture to it when auto capture is enabled.
+            let auto_switch = auto_capture && self.settings.read().auto_capture_game;
+            let need_window = target_hwnd.is_none()
+                && (auto_switch || self.game_window_pid_for(running.started_at).is_none());
+            if need_window && ticks <= 96 {
                 let search_started = Instant::now();
                 let search = winutil::find_game_window(running.pid, &running.exe_name, &baseline);
                 let search_ms = search_started.elapsed().as_millis();
                 if let Some(w) = search {
-                    let fg_started = Instant::now();
-                    let _ = winutil::ensure_foreground(w.hwnd as isize);
-                    let fg_ms = fg_started.elapsed().as_millis();
-                    let target = CaptureTarget::Window {
-                        hwnd: w.hwnd,
-                        pid: w.pid,
-                        title: w.title.clone(),
-                    };
-                    let switch_started = Instant::now();
-                    match self.capture.set_target(target) {
-                        Ok(()) => {
-                            tracing::info!(
-                                "auto capture switched to game window: hwnd={} pid={} title={:?} tick={ticks} search={search_ms}ms foreground={fg_ms}ms switch={}ms",
-                                w.hwnd,
-                                w.pid,
-                                w.title,
-                                switch_started.elapsed().as_millis()
-                            );
-                            target_hwnd = Some(w.hwnd);
-                            self.broadcast_status();
+                    *self.game_window_pid.lock() = Some((running.started_at, w.pid));
+                    if auto_switch {
+                        let fg_started = Instant::now();
+                        let _ = winutil::ensure_foreground(w.hwnd as isize);
+                        let fg_ms = fg_started.elapsed().as_millis();
+                        let target = CaptureTarget::Window {
+                            hwnd: w.hwnd,
+                            pid: w.pid,
+                            title: w.title.clone(),
+                        };
+                        let switch_started = Instant::now();
+                        match self.capture.set_target(target) {
+                            Ok(()) => {
+                                tracing::info!(
+                                    "auto capture switched to game window: hwnd={} pid={} title={:?} tick={ticks} search={search_ms}ms foreground={fg_ms}ms switch={}ms",
+                                    w.hwnd,
+                                    w.pid,
+                                    w.title,
+                                    switch_started.elapsed().as_millis()
+                                );
+                                target_hwnd = Some(w.hwnd);
+                                self.broadcast_status();
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "auto capture could not capture game window {} ({:?}): {e}",
+                                    w.hwnd,
+                                    w.title
+                                );
+                            }
                         }
-                        Err(e) => {
-                            tracing::warn!(
-                                "auto capture could not capture game window {} ({:?}): {e}",
-                                w.hwnd,
-                                w.title
-                            );
-                        }
+                    } else {
+                        tracing::debug!(
+                            "game window located for pause tracking: hwnd={} pid={} tick={ticks} search={search_ms}ms",
+                            w.hwnd,
+                            w.pid
+                        );
                     }
                 } else {
                     tracing::debug!("waiting for game window (tick {ticks}, search={search_ms}ms)");
@@ -1048,6 +1105,8 @@ impl AppState {
                         *r = None;
                     }
                 }
+                self.clear_pause_for_exited_game(running.started_at);
+                self.clear_game_window_pid(running.started_at);
                 restore_monitor_if_tracked(target_hwnd);
                 restore_profile(&self, &mut restore_config);
                 break;
@@ -1056,8 +1115,14 @@ impl AppState {
     }
 
     pub fn stop_running_game(&self) -> Result<(), String> {
+        let mut pause = self.pause.lock();
+        if pause.paused {
+            // Try to unfreeze first so termination always acts on a runnable process.
+            let _ = self.resume_locked(&mut pause);
+        }
         let running = self.running.read().clone();
         let Some(r) = running else {
+            *pause = GamePauseState::default();
             return Ok(());
         };
         if let Some(pid) = r.pid {
@@ -1080,7 +1145,221 @@ impl AppState {
                 *running = None;
             }
         }
+        *pause = GamePauseState::default();
+        self.clear_game_window_pid(r.started_at);
+        drop(pause);
         self.broadcast_status();
         Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Pause / resume running game (client disconnect)
+    // ------------------------------------------------------------------
+
+    pub fn pause_snapshot(&self) -> GamePauseState {
+        self.pause.lock().clone()
+    }
+
+    pub fn pause_json(&self) -> Value {
+        let p = self.pause.lock();
+        serde_json::json!({
+            "paused": p.paused,
+            "reason": p.reason,
+            "since_ms": p.since_ms,
+            "game_id": p.game_id,
+            "pids": p.pids,
+            "error": p.error,
+        })
+    }
+
+    fn push_pause_notice(&self, message: impl Into<String>, is_error: bool) {
+        *self.pause_notice.lock() = Some((message.into(), is_error));
+    }
+
+    /// One-shot notice for the native GUI toast (auto pause, auto resume, failure).
+    pub fn take_pause_notice(&self) -> Option<(String, bool)> {
+        self.pause_notice.lock().take()
+    }
+
+    fn game_window_pid_for(&self, started_at: i64) -> Option<u32> {
+        self.game_window_pid
+            .lock()
+            .and_then(|(st, pid)| (st == started_at).then_some(pid))
+    }
+
+    fn clear_game_window_pid(&self, started_at: i64) {
+        let mut window = self.game_window_pid.lock();
+        if window.as_ref().map(|(st, _)| *st == started_at).unwrap_or(false) {
+            *window = None;
+        }
+    }
+
+    fn try_pause_locked(&self, pause: &mut GamePauseState, reason: &str) -> Result<bool, String> {
+        if pause.paused {
+            return Ok(false);
+        }
+        let Some(running) = self.running.read().clone() else {
+            return Ok(false);
+        };
+        let target = self
+            .game_window_pid_for(running.started_at)
+            .or(running.pid)
+            .ok_or_else(|| "找不到游戏进程（可能是快捷方式启动，且尚未定位到游戏窗口）".to_string())?;
+        if !winutil::process_alive(target) {
+            return Err("游戏进程已结束".to_string());
+        }
+        let pids = match winutil::suspend_process_tree(target) {
+            Ok(pids) => pids,
+            Err(e) => {
+                pause.error = e.clone();
+                return Err(e);
+            }
+        };
+        let still_same = self
+            .running
+            .read()
+            .as_ref()
+            .map(|r| r.game_id == running.game_id && r.started_at == running.started_at)
+            .unwrap_or(false);
+        if !still_same {
+            let _ = winutil::resume_processes(&pids);
+            return Ok(false);
+        }
+        pause.paused = true;
+        pause.reason = reason.to_string();
+        pause.since_ms = library::now_ms().max(0) as u64;
+        pause.game_id = running.game_id.clone();
+        pause.game_started_at = running.started_at;
+        pause.pids = pids;
+        pause.error.clear();
+        tracing::info!(
+            "game paused: reason={reason} game={} pids={:?}",
+            pause.game_id,
+            pause.pids
+        );
+        Ok(true)
+    }
+
+    fn resume_locked(&self, pause: &mut GamePauseState) -> Result<bool, String> {
+        if !pause.paused {
+            return Ok(false);
+        }
+        let failed = winutil::resume_processes(&pause.pids);
+        if !failed.is_empty() {
+            pause.pids = failed.clone();
+            pause.error = format!("恢复游戏进程失败：{failed:?}");
+            return Err(pause.error.clone());
+        }
+        let game_id = pause.game_id.clone();
+        *pause = GamePauseState::default();
+        tracing::info!("game resumed: game={game_id}");
+        Ok(true)
+    }
+
+    /// Pause the currently running game (manual UI/API call or automatic on disconnect).
+    pub fn pause_running_game(&self, reason: &str) -> Result<bool, String> {
+        let mut pause = self.pause.lock();
+        if self.running.read().is_none() {
+            return Err("当前没有正在运行的游戏".to_string());
+        }
+        let res = self.try_pause_locked(&mut pause, reason);
+        drop(pause);
+        if matches!(res, Ok(true)) || res.is_err() {
+            self.broadcast_status();
+        }
+        res
+    }
+
+    /// Resume a paused game. Returns `Ok(false)` when the game was not paused.
+    pub fn resume_running_game(&self) -> Result<bool, String> {
+        let mut pause = self.pause.lock();
+        let res = self.resume_locked(&mut pause);
+        drop(pause);
+        if matches!(res, Ok(true)) || res.is_err() {
+            self.broadcast_status();
+        }
+        res
+    }
+
+    /// Called from client cleanup after the session was removed from `client_list`.
+    pub fn on_client_disconnected_for_pause(&self, end_reason: &str) {
+        if matches!(end_reason, "server_shutdown" | "host_shutdown") {
+            return;
+        }
+        if !self.settings.read().pause_on_disconnect {
+            return;
+        }
+        let mut pause = self.pause.lock();
+        if pause.paused {
+            return;
+        }
+        // Only pause when no controlling (non-spectator) client remains.
+        if self.client_list.lock().values().any(|c| !c.spectate) {
+            return;
+        }
+        let res = self.try_pause_locked(&mut pause, "client_disconnect");
+        drop(pause);
+        match res {
+            Ok(true) => {
+                self.push_pause_notice("客户端已断开，已自动暂停正在运行的游戏", false);
+                self.broadcast_status();
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!("auto pause on client disconnect failed: {e}");
+                self.push_pause_notice(format!("客户端已断开，但自动暂停游戏失败：{e}"), true);
+                self.broadcast_status();
+            }
+        }
+    }
+
+    /// Called after a controlling client registers. A pause caused by disconnect is lifted
+    /// automatically; a manual pause stays until the host explicitly resumes it.
+    pub fn on_controller_connected(&self) {
+        let mut pause = self.pause.lock();
+        if !pause.paused || pause.reason != "client_disconnect" {
+            return;
+        }
+        let res = self.resume_locked(&mut pause);
+        drop(pause);
+        match res {
+            Ok(true) => {
+                self.push_pause_notice("客户端已重新连接，游戏已恢复运行", false);
+                self.broadcast_status();
+            }
+            Err(e) => {
+                self.push_pause_notice(format!("客户端已连接，但恢复游戏失败：{e}"), true);
+                self.broadcast_status();
+            }
+            Ok(false) => {}
+        }
+    }
+
+    fn clear_pause_for_exited_game(&self, started_at: i64) {
+        let mut pause = self.pause.lock();
+        if pause.game_started_at == started_at && (pause.paused || !pause.pids.is_empty()) {
+            if pause.paused {
+                let _ = winutil::resume_processes(&pause.pids);
+            }
+            *pause = GamePauseState::default();
+        }
+    }
+
+    /// Resume any paused game before the launcher exits (otherwise the game would stay frozen).
+    pub fn resume_paused_for_shutdown(&self) {
+        let mut pause = self.pause.lock();
+        if pause.paused {
+            let _ = self.resume_locked(&mut pause);
+        }
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        let pause = self.pause.lock();
+        if pause.paused && !pause.pids.is_empty() {
+            // Safety net for abnormal/other exit paths that never reach resume_paused_for_shutdown.
+            let _ = winutil::resume_processes(&pause.pids);
+        }
     }
 }
