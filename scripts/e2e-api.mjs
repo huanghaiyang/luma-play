@@ -64,7 +64,9 @@ async function waitUntil(fn, timeoutMs, label) {
 // Used to prove pause-on-disconnect really freezes the game process in Windows.
 function gameNonSuspendedThreads(pid) {
   const cmd = `$p = Get-Process -Id ${Number(pid)} -ErrorAction Stop; @($p.Threads | Where-Object { $_.WaitReason -ne 'Suspended' }).Count`;
-  const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', cmd], { encoding: 'utf8', timeout: 8000 });
+  const ps = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe';
+  const exe = fs.existsSync(ps) ? ps : 'powershell.exe';
+  const r = spawnSync(exe, ['-NoProfile', '-NonInteractive', '-Command', cmd], { encoding: 'utf8', timeout: 8000 });
   return (r.stdout || '').trim();
 }
 
@@ -310,6 +312,123 @@ async function main() {
       // 2 keys + 2 buttons + wheel + 1 mouse_rel + 1 mouse_abs = 7 Win32 inputs in one SendInput batch.
       check('binary batch uses one SendInput call', batchDelta >= 1 && batchDelta < mouseDelta + keyDelta, `batches +${batchDelta} inputs +${keyDelta + mouseDelta}`);
       inWs.close();
+    }
+  }
+
+  // ---- multi-player gamepad slots (P1–P4) ----
+  {
+    const wsBase = base.replace(/^http/, 'ws');
+    const openMain = async (tab) => {
+      const ws = new WebSocket(`${wsBase}/api/ws?key=${encodeURIComponent(key)}&tab=${encodeURIComponent(tab)}`);
+      ws.binaryType = 'arraybuffer';
+      const inbox = [];
+      let hello = null;
+      ws.onmessage = (ev) => {
+        if (typeof ev.data !== 'string') return;
+        try {
+          const m = JSON.parse(ev.data);
+          inbox.push(m);
+          if (m.type === 'hello') hello = m;
+        } catch (_) { /* ignore */ }
+      };
+      await waitUntil(() => hello && hello.client_id != null, 5000, `gamepad session ${tab} hello`);
+      return { ws, inbox, hello, clientId: hello.client_id, tab };
+    };
+    const openInput = async (session) => {
+      const inWs = new WebSocket(`${wsBase}/api/input?key=${encodeURIComponent(key)}&client=${encodeURIComponent(session.clientId)}&tab=${encodeURIComponent(session.tab)}`);
+      inWs.binaryType = 'arraybuffer';
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('input socket open timeout')), 3000);
+        inWs.onopen = () => { clearTimeout(timer); resolve(); };
+        inWs.onerror = () => { clearTimeout(timer); reject(new Error('input socket error')); };
+      });
+      session.inWs = inWs;
+      return session;
+    };
+    const session = async (tab) => {
+      const s = await openMain(tab);
+      await openInput(s);
+      return s;
+    };
+    const claim = async (s, pad, slot, label) => {
+      const start = s.inbox.length;
+      s.ws.send(JSON.stringify({ type: 'gamepad_claim', pad, slot, label: label || `E2E PAD ${s.tab}` }));
+      return await waitUntil(() => s.inbox.slice(start).find((m) => m.type === 'gamepad_slot' && m.pad === pad), 3000, `gamepad_slot reply ${s.tab}`);
+    };
+    const release = async (s, pad) => {
+      const start = s.inbox.length;
+      s.ws.send(JSON.stringify({ type: 'gamepad_release', pad }));
+      return await waitUntil(() => s.inbox.slice(start).find((m) => m.type === 'gamepad_released' && m.pad === pad), 3000, `gamepad_released reply ${s.tab}`);
+    };
+    const slottedRecord = (slot, connected, axes, buttons, triggers) => {
+      const head = Buffer.from([0x0a, slot, connected ? 1 : 0]);
+      if (!connected) return head;
+      // 4 axes (8) + 2 triggers (4) + 17 buttons (17) = 29 bytes, plus 3-byte tag/slot/flags header.
+      const body = Buffer.alloc(29);
+      for (let i = 0; i < 4; i++) body.writeInt16LE(Math.round(Math.max(-1, Math.min(1, axes[i] || 0)) * 32767), i * 2);
+      for (let i = 0; i < 2; i++) body.writeUInt16LE(Math.round(Math.max(0, Math.min(1, triggers[i] || 0)) * 65535), 8 + i * 2);
+      for (let i = 0; i < 17; i++) body[12 + i] = Math.round(Math.max(0, Math.min(1, buttons[i] || 0)) * 255);
+      return Buffer.concat([head, body]);
+    };
+    const sendSlotted = (s, ...records) => s.inWs.send(Buffer.concat([Buffer.from('LUI1', 'ascii'), ...records]));
+    const allSessions = [];
+    try {
+      const A = await session('e2e-gp-A'); allSessions.push(A);
+      const B = await session('e2e-gp-B'); allSessions.push(B);
+      const ca = await claim(A, 0, null, 'E2E Xbox A');
+      const cb = await claim(B, 0, null, 'E2E DualSense B');
+      check('two browser sessions auto-claim distinct gamepad slots P1/P2', ca.ok && cb.ok && ca.slot === 1 && cb.slot === 2, `A=${JSON.stringify(ca)} B=${JSON.stringify(cb)}`);
+
+      const conflict = await claim(A, 0, 2, 'E2E Xbox A');
+      check('requesting an occupied slot is rejected and keeps the current slot', conflict.ok === false && conflict.slot === 1 && /P2/.test(conflict.error || ''), JSON.stringify(conflict));
+
+      const extraA = await claim(A, 1, null, 'E2E Xbox A #2');
+      check('a second controller in the same browser gets the next free slot P3', extraA.ok === true && extraA.slot === 3, JSON.stringify(extraA));
+      const relA = await release(A, 1);
+      check('explicit gamepad_release frees the slot for other players', relA.ok === true && relA.slot === 3, JSON.stringify(relA));
+
+      const C = await session('e2e-gp-C'); allSessions.push(C);
+      const cc = await claim(C, 0, null, 'E2E Pad C');
+      const D = await session('e2e-gp-D'); allSessions.push(D);
+      const cd = await claim(D, 0, null, 'E2E Pad D');
+      check('remaining slots fill to P3 and P4', cc.ok && cc.slot === 3 && cd.ok && cd.slot === 4, `C=${cc.slot} D=${cd.slot}`);
+      const E = await session('e2e-gp-E'); allSessions.push(E);
+      const ce = await claim(E, 0, null, 'E2E Pad E');
+      check('5th controller claim is rejected when P1–P4 are full', ce.ok === false && /4|全部占用/.test(ce.error || ''), JSON.stringify(ce));
+
+      const zeroButtons = new Array(17).fill(0);
+      const pressA = new Array(17).fill(0);
+      pressA[0] = 1;
+      const st0 = (await api('GET', '/api/status')).json;
+      const pad0 = st0.input_metrics?.gamepad_packets || 0;
+      sendSlotted(B, slottedRecord(2, true, [0, -1, 0, 0], pressA, [0, 0]));
+      await sleep(180);
+      let st = (await api('GET', '/api/status')).json;
+      const slots = st.gamepad_slots || [];
+      check('slotted LUI1 packet drives P2 on the host and increments per-slot packets', (st.input_metrics?.gamepad_packets || 0) === pad0 + 1 && (slots[1]?.packets || 0) >= 1, `packets=${st.input_metrics?.gamepad_packets} slot2=${JSON.stringify(slots[1])}`);
+      check('status lists slot owners, labels and active flags', slots.length === 4 && slots[0].occupied && slots[0].client_id === A.clientId && slots[1].client_id === B.clientId && /E2E DualSense B/.test(slots[1].label || '') && slots[1].active === true && slots[2].client_id === C.clientId && slots[3].client_id === D.clientId, JSON.stringify(slots.map((s) => ({ slot: s.slot, cli: s.client_id, label: s.label, active: s.active }))));
+
+      const beforeSpoof = st.input_metrics?.gamepad_packets || 0;
+      sendSlotted(B, slottedRecord(1, true, [0, 0, 0, 0], zeroButtons, [0, 0]));
+      await sleep(200);
+      st = (await api('GET', '/api/status')).json;
+      check('client cannot spoof another player\'s gamepad slot', (st.input_metrics?.gamepad_packets || 0) === beforeSpoof, `packets=${st.input_metrics?.gamepad_packets} before=${beforeSpoof}`);
+
+      // Disconnect B: only P2 is released; A/C/D keep P1/P3/P4 and E can now claim P2.
+      B.ws.close();
+      B.inWs.close();
+      await waitUntil(async () => {
+        const s = (await api('GET', '/api/status')).json?.gamepad_slots || [];
+        return s[1] && s[1].occupied === false && s[0].occupied === true && s[2].occupied === true && s[3].occupied === true;
+      }, 5000, 'B slot release without disturbing other players');
+      const ce2 = await claim(E, 0, null, 'E2E Pad E');
+      check('disconnect frees only that browser\'s slot and the waiting player claims P2', ce2.ok === true && ce2.slot === 2, JSON.stringify(ce2));
+    } finally {
+      for (const s of allSessions) {
+        try { s.ws.close(); } catch (_) { /* ignore */ }
+        try { s.inWs.close(); } catch (_) { /* ignore */ }
+      }
+      await sleep(250);
     }
   }
 

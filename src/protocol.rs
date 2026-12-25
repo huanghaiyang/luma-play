@@ -35,6 +35,7 @@ pub fn gamepad_json(state: &AppState) -> Value {
         "label": backend.label(),
         "reason": state.input.backend_reason(),
         "vigem_available": backend == crate::models::GamepadBackend::Vigem,
+        "max_slots": crate::input::MAX_GAMEPAD_SLOTS,
     })
 }
 
@@ -51,6 +52,7 @@ pub fn status_json(state: &AppState) -> Value {
         "target": target_json(state),
         "config": config_json(&cfg),
         "gamepad": gamepad_json(state),
+        "gamepad_slots": state.input.gamepad_slots_json(),
         "audio": state.audio.status_json(),
         "running": running,
         "pause": state.pause_json(),
@@ -87,6 +89,7 @@ pub fn stats_json(state: &AppState) -> Value {
         "clients": state.clients.load(std::sync::atomic::Ordering::Relaxed),
         "capture": value_or_null(state.capture.snapshot_json()),
         "config": config_json(&cfg),
+        "gamepad_slots": state.input.gamepad_slots_json(),
         "audio": state.audio.status_json(),
         "pause": state.pause_json(),
         "server_time": timestamp_ms(),

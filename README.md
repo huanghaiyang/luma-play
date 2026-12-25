@@ -16,7 +16,7 @@
   - 编辑游戏名称、路径、启动参数、工作目录、是否自动切换采集窗口、是否以管理员权限启动，并为单个游戏保存画质配置（帧率 / 分辨率 / 画质 / 自动码率）；一键启动 / 停止，记录游玩次数与上次游玩时间，启动时临时应用该游戏配置，退出后自动恢复全局设置。
   - 启动游戏后自动把采集目标切换到游戏窗口，退出后自动切回主显示器。
   - **客户端断开自动暂停游戏**：最后一个控制端（非观战）浏览器断开后，主动挂起正在运行的游戏进程（连同子进程，通过 `NtSuspendProcess`），避免玩家掉线期间游戏继续运行；控制端重新连接时自动恢复，手动暂停（API / 原生界面）则保持暂停，可在原生启动器英雄卡片或浏览器 Hub 游戏卡片点「继续」恢复。观战端断连不影响游戏；若控制端仍在（例如只断开一台设备）不暂停；通过「设置 → 客户端断开连接时自动暂停正在运行的游戏」可关闭（默认开启，关闭时立即恢复由断连触发的暂停）。只读观战重连不会解除手动暂停；启动器退出前会自动恢复被暂停的游戏，避免残留冻结进程。以管理员身份运行的游戏需要以管理员身份运行 LumaPlay 才能挂起（否则会在界面提示失败原因）。
-  - 「串流与连接」页：二维码 + 6 位配对码、局域网地址一键复制、显示器 / 窗口采集目标切换、手柄后端状态与映射说明、实时画质统计；「配对与连接」卡片内嵌在线客户端状态与最近 5 条断开记录，并提供「查看全部状态与记录」入口。
+  - 「串流与连接」页：二维码 + 6 位配对码、局域网地址一键复制、显示器 / 窗口采集目标切换、手柄后端状态与映射说明（含 P1–P4 独立槽位状态卡片：占用 / 空闲、活跃 / 待命、包数、虚拟手柄标记与错误提示）、实时画质统计；「配对与连接」卡片内嵌在线客户端状态与最近 5 条断开记录，并提供「查看全部状态与记录」入口。
   - 「连接记录」页（宿主机侧完整视图，独立导航项）：顶部 6 个汇总指标（在线设备、近 10 分钟断开 / 异常 / 自动重连、历史会话、累计异常）；「实时连接状态」逐台展示 IP、键鼠控制 / 只读观战、输入通道正常 / 回退主通道、输入中断与 10 分钟内重连次数、User-Agent、会话编号、连接时间与已连接时长、最近活动、已发字节 / 帧数、输入包、关键帧请求、实时遥测（RTT、FPS、码率、解码模式、队列、自动码率、重新同步状态）、输入通道连接 / 中断次数与最近中断原因、上一次断开时客户端上报的观察，并可逐台「强制断开」或「断开全部设备」；「连接历史」读取 `data/connection_history.json` 全部记录（最多 200 条），可按「全部 / 异常断开 / 自动重连 / 正常结束」筛选（带数量）、分页「加载更多」，每条展示断开原因中文标签与色条、IP、User-Agent、在线时长、精确到秒的本地断开时间、标签页标识、观战 / 重连 / 输入中断标签、输入连接与输入包、WS 关闭码、断开时遥测快照、客户端观察与服务端错误细节；支持两步确认「清空记录」。
   - 「设置」页：帧率（15–120）、串流分辨率（原始 / 720p / 1080p / 1440p / 自定义宽度）、H.264 画质 / 码率（40–95，映射为约 1.5–60 Mbps 码率目标）、自动码率（ABR）开关、是否采集鼠标指针、启动游戏时最小化启动器、自动切换采集、客户端断开时自动暂停游戏、手柄模式、端口等。
 - **浏览器串流（无需客户端）**
@@ -44,15 +44,15 @@
   - **主机托管**：串流期间保持主机唤醒（阻止息屏/睡眠）、一键关闭主机显示器（移动鼠标或按任意键唤醒）、查看/切换当前用户的开机自启（写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`）。
   - **连接与安全**：查看在线浏览器（IP、User-Agent、连接时长、是否观战、实时 RTT / FPS / 码率 / 已发送帧数与字节数、近 10 分钟重连次数、独立输入通道在线 / 回退状态），单独断开某个客户端或断开全部；下方「连接记录」保留最近 50 条会话（持久化到 `data/connection_history.json`，最多 200 条），显示每条会话的在线时长、断开原因（浏览器正常关闭、主机移出、连接突然丢失、读取/写入错误、发送阻塞超时、心跳超时、握手失败等）、服务端错误细节、断开时的遥测数据，以及浏览器在下一次重连时上报的客户端侧关闭码 / 断前无数据时长 / 后台或离线状态；支持一键清空记录。原生启动器新增独立「连接记录」页，宿主机可直接查看全部连接历史（筛选 / 分页 / 两步确认清空）与逐台实时连接状态（遥测、输入通道、强制断开）；「配对与连接」卡片同步展示在线客户端预览、最近断开记录与「查看全部状态与记录」入口。一键轮换 6 位配对码并生成新链接（旧配对码立即失效，新链接自动写入当前页面地址与本地存储）。**只读观战**：在分享地址末尾加 `&spectate=1`，观战端只接收画面、声音与状态，不能发送键鼠、手柄、配置或关键帧请求。
   - **文本与剪贴板**：向主机输入任意 Unicode 文本（中文、换行、Tab 等经 `KEYEVENTF_UNICODE` / 扫描码注入，移动端也可用 Hub 文本框发送中文）；读取主机剪贴板文本或把文本写入主机剪贴板。
-  - **手柄调校与震动**：浏览器端可调摇杆死区（0–0.4）、灵敏度（0.4–2.5×）、反转 Y 轴，开关手柄震动反馈并持久化到 `localStorage`；主机通过 ViGEm 的 XInput 震动通知接收游戏发往虚拟手柄的左右马达强度，经 WebSocket `rumble` 消息转发给浏览器，浏览器调用 `Gamepad.vibrationActuator.playEffect('dual-rumble')` 驱动真实手柄（移动端无真实手柄时用 `navigator.vibrate` 短促提示）。
+  - **手柄调校与震动（P1–P4 多手柄独立控制）**：浏览器端可调摇杆死区（0–0.4）、灵敏度（0.4–2.5×）、反转 Y 轴，开关手柄震动反馈并持久化到 `localStorage`；Hub 新增槽位选择器（自动 / P1–P4）与 P1–P4 实时槽位网格，显示占用者、活跃状态与包数。每个浏览器标签页的每个物理手柄（以及移动端虚拟触控手柄）会自动申请最低空闲槽位（也可指定 P1–P4），主机按客户端会话记录归属并拒绝冒用其他玩家槽位的输入包；同一浏览器插入第二只手柄会自动占用下一空闲槽位，手柄拔出或页面关闭时自动释放对应槽位，不影响其他玩家。主机通过 ViGEm 的 XInput 震动通知接收游戏发往各虚拟手柄的左右马达强度，经 WebSocket `rumble` 消息（含 `slot`）转发，浏览器仅驱动对应槽位的手柄震动（旧主机的无 `slot` 消息仍广播到所有手柄；移动端无真实手柄时用 `navigator.vibrate` 短促提示）。
 - **输入注入**
   - 低延迟传输：键盘、鼠标与手柄优先走独立 WebSocket `/api/input` 的 `LUI1` 紧凑二进制批量帧，与视频/音频连接隔离；输入通道不可用时自动回退主连接 JSON。主机端整批合并为一次 `SendInput`。
   - 键盘：浏览器 `KeyboardEvent.code` 映射为 Windows PS/2 Set 1 扫描码，经 Win32 `SendInput` 注入（`KEYEVENTF_SCANCODE`），兼容 RawInput 游戏。
   - 鼠标：锁定模式发送相对位移（适合 3D / FPS），桌面模式发送绝对位置（像远程桌面一样点击 Windows 界面）；支持左中右键、滚轮、侧键；Chromium 优先使用 `pointerrawupdate` 逐样本采集并以 2 ms 周期合并发送；窗口失焦或断开时自动释放所有按键。
-  - 手柄：浏览器通过 Web Gamepad API 读取标准映射手柄（Xbox / PlayStation / Switch Pro 等），动画帧 + 4 ms 高速轮询，变化即发、静止 50 ms 保活：
-    - 主机已安装 **ViGEmBus** 驱动时：创建原生 Xbox 360 虚拟手柄（XInput），游戏直接识别为手柄。
-    - 未安装驱动时：自动降级为**键鼠映射**（左摇杆 WASD、右摇杆鼠标、LT/RT 鼠标左右键、A/B/X/Y 空格/Ctrl/R/E、LB/RB Q/F、十字键方向键、Start/Back Esc/Tab、L3/R3/Guide Shift/C/Enter）。
-    - **震动回传**：ViGEm 虚拟 Xbox 360 手柄收到游戏震动指令后，主机把 `large_motor/small_motor` 归一化为 0–1 并经主串流 WebSocket 推送 `{type:"rumble",left,right}` 给浏览器；浏览器端按 45 ms 节流驱动真实手柄（或移动端短震）。输入文本也可通过 `LUI1` 新标签 `0x09`（长度前缀 UTF-8）或 JSON `{type:"text",text}` 注入。
+  - 手柄：浏览器通过 Web Gamepad API 读取标准映射手柄（Xbox / PlayStation / Switch Pro 等），动画帧 + 4 ms 高速轮询，变化即发、静止 50 ms 保活；**支持 P1–P4 多手柄本地多人**（跨多个浏览器或同一浏览器接多只手柄，自动分配槽位，状态见 `/api/status` 的 `gamepad_slots`）：
+    - 主机已安装 **ViGEmBus** 驱动时：为 P1–P4 各创建一个独立原生 Xbox 360 虚拟手柄（XInput），首次收到该槽位输入时插入，游戏可直接识别为 1–4 号手柄，各自独立震动反馈。
+    - 未安装驱动时：自动降级为**键鼠映射**（左摇杆 WASD、右摇杆鼠标、LT/RT 鼠标左右键、A/B/X/Y 空格/Ctrl/R/E、LB/RB Q/F、十字键方向键、Start/Back Esc/Tab、L3/R3/Guide Shift/C/Enter）；**仅 P1 映射键鼠**，P2–P4 仍接收并计数/展示槽位状态，安装 ViGEmBus 后即可四人独立游玩。
+    - **震动回传**：ViGEm 虚拟 Xbox 360 手柄收到游戏震动指令后，主机把 `large_motor/small_motor` 归一化为 0–1 并经主串流 WebSocket 推送 `{type:"rumble",slot,left,right}`，浏览器按 `slot` 路由到对应手柄（45 ms 节流，或移动端短震）。输入文本也可通过 `LUI1` 标签 `0x09`（长度前缀 UTF-8）或 JSON `{type:"text",text}` 注入。
 - **安全**
   - 每次启动随机生成 6 位配对码，可在界面或浏览器 Hub 中轮换；API 与 WebSocket 均需配对码（`?key=` 或 `X-Luma-Key` 请求头）。
   - 同一 IP 连续失败 12 次后限流；可一键断开所有已连接客户端，也可在 Hub 查看在线客户端并单独踢出（被踢客户端收到关闭码 `4001` 与原因 `kicked`）；只读观战客户端无法注入任何输入或修改配置。
@@ -93,7 +93,7 @@
    - 在启动器「游戏库」点击 **启动**（或调用 `POST /api/games/{id}/launch`）；LumaPlay 会自动把采集目标切到游戏窗口，退出后切回主显示器。
    - 桌面浏览器：点击画面开始控制（鼠标锁定模式），或切到「桌面鼠标」像远程桌面一样操作；按 `Esc` 释放鼠标。首次点击同时会解锁浏览器音频，底部显示「音频开」（也可点音频按钮切换静音），音频按钮右侧的滑块可单独调节本机浏览器音量（不改变 Windows 主机音量，设置会自动记住）。
    - 手机 / 平板：点击画面即启用触控（无需锁定鼠标），默认显示**虚拟手柄**；点 HUD 右上角菜单按钮可切换为**触控板**、调整画质 / 音频或查看说明。横屏游玩体验更佳。
-   - 接上手柄后按任意键，页面底部会显示「手柄 · Xbox 虚拟手柄」或「手柄 · 键鼠映射」。
+   - 接上手柄后按任意键，页面底部会显示「手柄 · P1 · Xbox 虚拟手柄」或「手柄 · P1 · 键鼠映射」（槽位分配完成前显示「分配槽位…」）；多只手柄会自动占用 P1–P4，也可在 Host Hub「手柄调校与震动」中选择偏好槽位。
    - 底部「主机」按钮（移动端在菜单 sheet 中）打开 Host Hub：可添加/启动游戏、切换采集目标、开始录制或保存最近 30 秒回放、保持主机唤醒 / 关闭显示器 / 开机自启、查看并踢出在线客户端 / 轮换配对码、发送中文文本 / 读写主机剪贴板、调校手柄死区与震动。
 
 ### 命令行参数
@@ -174,7 +174,7 @@ src/
   capture.rs   Windows Graphics Capture 采集、WGC 回调与编码解耦、GPU NV12 转换调度、CPU 回退路径、H.264 视频帧编码与 GOP 缓存
   gpu_convert.rs D3D11 全屏三角形 pixel shader 缩放 + BGRA/RGBA→NV12（BT.709 limited range），仅回读 1080p NV12（约 3 MB）
   h264.rs      Media Foundation H.264 编码器封装（IMFTransform / ICodecAPI、BT.709 色彩属性、SPS VUI 改写、输入/输出 sample 复用）、NV12 CPU BT.709 转换回退、fMP4（ftyp/moov/moof/mdat + avc1 colr）封装与码率模型
-  input.rs     LUI1 二进制输入协议编解码（含文本标签 0x09）、Win32 批量 SendInput 键鼠/Unicode 注入、手柄后端（ViGEm 或键鼠映射）、震动通知订阅
+  input.rs     LUI1 二进制输入协议编解码（含文本标签 0x09、多手柄槽位标签 0x0a）、P1–P4 手柄槽位归属与生命周期管理、Win32 批量 SendInput 键鼠/Unicode 注入、多虚拟 Xbox 360 手柄后端（ViGEm，每槽一个）或键鼠映射（仅 P1）、按槽位路由震动通知订阅
   keymap.rs    KeyboardEvent.code → Windows 扫描码映射
   library.rs   游戏库与设置的读写、封面导入/裁切、路径规范化、单游戏配置补丁
   winutil.rs   窗口/显示器枚举、普通与管理员（UAC）启动进程、前台窗口、图标提取、剪贴板、保持唤醒、关闭显示器、开机自启等 Win32 辅助
@@ -182,12 +182,12 @@ src/
   protocol.rs  主机 ↔ 浏览器 JSON 消息（hello/status/config/rumble/recording 等）
 web/
   index.html   浏览器端页面（连接页 + 串流页 + 主机中心 Hub 面板）
-  app.js       浏览器端逻辑（WS、WebCodecs 低延迟播放 + MSE 回退、AudioWorklet + ScriptProcessor 回退 PCM 自适应抖动缓冲、GainNode 浏览器独立音量、端到端延迟统计、独立二进制输入通道 / pointerrawupdate / 4 ms 手柄轮询、移动端触控识别 / 虚拟手柄 / 触控板 / 软键盘、Hub 游戏库/目标/录制/托管/观战/文本剪贴板/手柄调校与震动、Wake Lock、PWA 注册）
+  app.js       浏览器端逻辑（WS、WebCodecs 低延迟播放 + MSE 回退、AudioWorklet + ScriptProcessor 回退 PCM 自适应抖动缓冲、GainNode 浏览器独立音量、端到端延迟统计、独立二进制输入通道 / pointerrawupdate / 4 ms 多手柄轮询与 P1–P4 槽位申请 / 释放 / 震动路由、移动端触控识别 / 虚拟手柄 / 触控板 / 软键盘、Hub 游戏库/目标/录制/托管/观战/文本剪贴板/手柄调校与槽位状态、Wake Lock、PWA 注册）
   style.css    浏览器端样式（含连接页与串流页移动端响应式、安全区、虚拟手柄 / 触控板布局、Hub 面板与移动端底部 sheet）
   manifest.webmanifest / sw.js / icon-192.png / icon-512.png / apple-touch-icon.png  PWA 清单、Service Worker 与图标
   favicon.svg  站点图标
 scripts/
-  e2e-api.mjs      REST + WebSocket + 启动/自动切换窗口 + 录制回放/观战/文本剪贴板/配对轮换 + 连接历史/重连/客户端上报端到端测试
+  e2e-api.mjs      REST + WebSocket + 启动/自动切换窗口 + 录制回放/观战/文本剪贴板/配对轮换 + 连接历史/重连/客户端上报 + 多手柄 P1–P4 槽位分配/冲突/冒用防护/断连释放端到端测试
   e2e-stability.mjs 连接稳定性专项：半开连接心跳超时回收、15 次快速重连、历史落盘、异常后恢复（约 35 秒）
   e2e-browser.mjs  Edge/Chrome CDP 浏览器端到端测试（真实键鼠事件 + 虚拟手柄 + Hub 面板）
   e2e-mobile.mjs   Edge CDP 移动端仿真 E2E（390×844 竖屏 / 844×390 横屏触控、虚拟手柄、触控板、软键盘、底部 sheet、Hub）
@@ -211,13 +211,13 @@ scripts/
   - **实测（同机 localhost，host 循环播放 440 Hz 测试音，Edge 132 headless）**：WASAPI 事件驱动每包 512 帧 / 2048 字节，平均到达间隔 10.6 ms、最大 12 ms，PCM 带宽约 1.55 Mbps；浏览器 `contextState=running`、`sampleRate=48000`，稳态 `bufferMs≈32–43 ms`、`underruns=0`（启动首次预缓冲有 1 次后自适应到 40 ms 目标并保持稳定）、`playedFrames` 每秒增长约 4.8 万（严格实时播放）；**强制 AudioWorklet 不可用时回退 `engine=script` 同样正常出声**（`bufferMs≈40 ms`、`playedFrames` 持续增长，`__lumaMetrics().audio.engine` 可区分 `worklet` / `script`）。浏览器音量滑块设置 50% 时 `GainNode.gain≈0.5`，静音时归 0 且音量值保持 50%，取消静音恢复 0.5；按「WASAPI 周期 10.7 ms + 局域网 ~1 ms + 抖动缓冲 30–40 ms」估算，端到端音频延迟约 45–55 ms，且暂停/恢复声音不会累积缓冲。
 - **输入低延迟管线（键盘 / 鼠标 / 手柄）**：
   - **独立输入通道**：浏览器在主串流 WebSocket 之外再建立一条专用 WebSocket `/api/input?key=<配对码>&client=<会话编号>&tab=<标签页编号>`（同样走配对码鉴权、`TCP_NODELAY`、单帧上限 64 KB）。键盘、鼠标、手柄二进制包不再与 H.264 视频帧、WASAPI 音频共用同一条连接，不会排在视频发送缓冲之后；即使视频端拥塞，输入读取也不会被阻塞。服务端每 5 秒在该连接发送协议 Ping + `{"type":"input_keepalive"}` JSON（局域网路由器/Wi-Fi 省电不会因空闲踢掉控制通道，浏览器也能据此发现半开输入连接并在 12 秒内降级到主连接后重连）。输入通道异常断开时服务端释放所有按住的键鼠并计入 `input_drops`；**旧输入连接在半开状态下延迟关闭时（编号不是当前活动连接）不会误释放新连接按住的按键**。浏览器自动降级为主 WebSocket 上的 JSON 输入并按 150 ms → 2 s 退避重连。
-  - **LUI1 紧凑二进制协议**：每次 WebSocket 二进制消息 = 4 字节魔数 `LUI1` + 一条或多条记录：键盘 `tag 0x01 + flags + len + KeyboardEvent.code`（约 11 字节，替代约 70 字节 JSON）、相对鼠标 `0x02 + dx f32 + dy f32`（13 字节）、绝对鼠标 `0x03 + x u16 + y u16`（9 字节）、鼠标按键 `0x04 + button + action`（7 字节）、滚轮 `0x05 + dx i16 + dy i16`（9 字节）、手柄 `0x06 + flags + 4×i16 摇杆 + 2×u16 扳机 + 17×u8 按键`（35 字节，替代约 250 字节 JSON）、`0x07 focus`、`0x08 release_all`。同一 JS 任务内产生的多条记录（例如 keydown + mousedown）在微任务中合并成一条 WebSocket 帧，不额外增加定时延迟；主机解码后以一次 `SendInput` 原子注入整批键鼠事件（E2E 验证 7 个键鼠事件仅 1 次 `SendInput`）。主 WebSocket 也接受 `LUI1`；旧 JSON 输入路径保持兼容。
+  - **LUI1 紧凑二进制协议**：每次 WebSocket 二进制消息 = 4 字节魔数 `LUI1` + 一条或多条记录：键盘 `tag 0x01 + flags + len + KeyboardEvent.code`（约 11 字节，替代约 70 字节 JSON）、相对鼠标 `0x02 + dx f32 + dy f32`（13 字节）、绝对鼠标 `0x03 + x u16 + y u16`（9 字节）、鼠标按键 `0x04 + button + action`（7 字节）、滚轮 `0x05 + dx i16 + dy i16`（9 字节）、旧单人手柄 `0x06 + flags + 4×i16 摇杆 + 2×u16 扳机 + 17×u8 按键`（35 字节，隐含 P1，保留兼容）、`0x07 focus`、`0x08 release_all`、`0x09 text`、多手柄槽位记录 `0x0a + slot(1..=4) + flags + 同上 29 字节连接负载`（32 字节，断开仅 3 字节 `[0x0a, slot, 0]`）。同一 JS 任务内产生的多条记录（例如 keydown + mousedown）在微任务中合并成一条 WebSocket 帧，不额外增加定时延迟；主机解码后以一次 `SendInput` 原子注入整批键鼠事件（E2E 验证 7 个键鼠事件仅 1 次 `SendInput`），手柄事件按槽位分发到各自虚拟手柄。主 WebSocket 也接受 `LUI1`；旧 JSON 输入路径保持兼容。
   - **浏览器采集优化**：Chromium 优先监听 `pointerrawupdate` 获取逐样本鼠标位移（`mousemove` 作为 Safari/合成事件回退并做 80 ms 去重）；鼠标移动合并周期由 4 ms 缩短到 2 ms；手柄在动画帧之外增加 4 ms 高速轮询定时器，状态变化立即发送、静止时每 50 ms 保活一次，避免等待下一渲染帧；手柄摇杆/扳机/按键分别按 i16/u16/u8 量化，精度约 0.003%/0.4%。
   - **移动端触控输入**：触控设备不依赖 Pointer Lock，虚拟手柄直接写入同一份 `gamepad` 状态并走 LUI1 二进制通道（虚拟手柄活跃时物理手柄轮询让位，松手发送中性快照保活）；触控板相对位移与滚轮合并进鼠标发送周期，轻点 / 双指轻点的鼠标按下与抬起在同一微任务合并为单条 LUI1 帧；软键盘按字符映射生成 `Shift` + 扫描码并在同一任务合并发送。`window.__lumaMetrics().touch` 暴露 `ui / mode / dockOpen / virtualPadPackets / trackpadMoves / trackpadClicks / softKeys` 等诊断字段。
   - **主机注入优化**：同一输入批次只查询一次目标窗口几何信息；连续键盘/鼠标事件累积到 `Vec<INPUT>` 后一次 `SendInput` 提交（游戏手柄键鼠映射的按键释放/按下/扳机/右摇杆也合并为一次）；窗口前台切换重试做 250 ms 节流（`AttachThreadInput` 不会在 60–250 Hz 输入流中反复触发）。`GET /api/status` 的 `input_metrics` 新增 `input_packets`、`binary_packets`、`input_events`、`sendinput_batches`，浏览器 `__lumaMetrics().input` 新增 `transport`（`binary`/`json`）、`binaryPackets`、`binaryRecords`、`jsonPackets`、`gamepadPackets`、`rawPointerEvents`。
-- **控制消息（WebSocket 文本 JSON）**：`hello` / `status` / `capture_state` / `config` / `audio_config` / `stats` / `pong`（含 `server_time` 用于客户端时钟对齐）/ `rumble`（`left` / `right` 0–1 手柄震动回传）/ `recording`（录制状态实时推送）/ `notice` / `error`；客户端发送 `input`（`keyboard` / `mouse` / `gamepad` / `focus`）、`text`（Unicode 文本）、`ping`、`config`、`keyframe`（按需 IDR）、`release_all` 等。输入优先走 `/api/input` 的 `LUI1` 二进制帧（文本标签 `0x09` + u16 长度 + UTF-8），JSON 仅作为回退。WebSocket `/api/ws?key=...&spectate=1` 为只读观战模式，服务端忽略其输入、配置与关键帧请求。
+- **控制消息（WebSocket 文本 JSON）**：`hello` / `status` / `capture_state` / `config` / `audio_config` / `stats` / `pong`（含 `server_time` 用于客户端时钟对齐）/ `rumble`（`slot` + `left` / `right` 0–1 按槽位回传震动）/ `gamepad_slot` / `gamepad_released` / `recording`（录制状态实时推送）/ `notice` / `error`；客户端发送 `input`（`keyboard` / `mouse` / `gamepad(slot)` / `focus`）、`gamepad_claim`（`{pad, slot|null, label}` 申请或切换槽位）、`gamepad_release`（释放槽位）、`text`（Unicode 文本）、`ping`、`config`、`keyframe`（按需 IDR）、`release_all` 等。输入优先走 `/api/input` 的 `LUI1` 二进制帧（文本标签 `0x09` + u16 长度 + UTF-8，多手柄槽位记录 `0x0a`），JSON 仅作为回退。WebSocket `/api/ws?key=...&spectate=1` 为只读观战模式，服务端忽略其输入、配置与关键帧请求。
 - **REST API**（除静态资源与 `/api/connect` 外均需 `?key=<配对码>` 或 `X-Luma-Key` 请求头；除 `/api/connect` 外成功响应均带 `"ok": true`）：
-  - `GET /api/connect`、`GET /api/status`（含 `running` 与 `pause: {paused, reason, since_ms, game_id, pids, error}`，`reason` 为 `client_disconnect` 或 `manual`）
+  - `GET /api/connect`、`GET /api/status`（含 `running`、`gamepad_slots: [{slot,name,occupied,client_id,pad_index,label,claimed_at_ms,attached,active,packets,last_packet_age_ms,error}]`、`gamepad.max_slots=4` 与 `pause: {paused, reason, since_ms, game_id, pids, error}`，`reason` 为 `client_disconnect` 或 `manual`）
   - `GET/POST /api/games`、`PATCH/DELETE /api/games/{id}`、`POST /api/games/{id}/launch`、`POST /api/games/{id}/stop`、`POST /api/games/{id}/pause`（手动暂停并挂起游戏进程）、`POST /api/games/{id}/resume`（恢复被暂停的游戏；无运行中游戏时 `pause` 返回 400）、`GET /api/games/{id}/cover`（返回已保存的封面图）、`POST /api/games/{id}/cover`（请求体为原始图片二进制，≤10 MB，裁切保存为 960×600 JPEG）、`DELETE /api/games/{id}/cover`（恢复默认封面并删除自定义封面文件）；`PATCH` 支持 `name` / `args` / `cwd` / `auto_capture` / `run_as_admin` / `profile`（`fps` / `max_width` / `quality` / `auto_bitrate`，均可为 `null` 表示跟随全局）
   - `POST /api/target`、`GET /api/targets`（当前目标 + 显示器与可见窗口列表）、`POST /api/config`（含 `fps` 最高 120 与 `auto_bitrate`）、`POST /api/capture`
   - `GET /api/clients` 返回 `{ok, clients, history, summary}`：`clients` 为在线客户端（`id/session_id/ip/user_agent/connected_at_ms/duration_ms/spectate/reconnect_count/last_activity_ms/idle_ms/input_connected/input_connects/input_drops/input_last_drop/frames_sent/bytes_sent/input_packets/metrics{...}`）；`history` 为最近 50 条已结束会话（`end_reason/end_detail/ws_close_code/duration_ms/frames_sent/bytes_sent/input_* /metrics/client_report/...`，按时间倒序）；`summary` 为 `{online, history_total, recent_window_ms, recent_disconnects, recent_reconnects, recent_abnormal, abnormal_total}`（近 10 分钟窗口）。`POST /api/clients/history/clear` 清空历史；`POST /api/clients/{id}/disconnect`（单独踢出，未知 / 已断开返回 404）、`POST /api/clients/disconnect`（断开全部）、`POST /api/pairing/rotate`（轮换配对码，返回新 `key` / `url` / `urls`，旧码立即失效）
@@ -255,7 +255,7 @@ node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>&mse=
 node scripts/e2e-mobile.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --shot target\mobile-gamepad.png --connect-shot target\mobile-connect.png --dock-shot target\mobile-dock.png --trackpad-shot target\mobile-trackpad.png --panel-shot target\mobile-panel.png --portrait-shot target\mobile-portrait.png --hub-shot target\mobile-hub.png
 ```
 
-- 当前测试基线：`cargo test` **34 项**单元测试全部通过（LUI1 二进制编解码与文本标签、单批 `SendInput`、手柄键鼠映射批处理与畸形包安全测试、H.264 SPS VUI 改写与 `colr` 封装、5.1 / 7.1 下混与声道映射、游戏配置 / `auto_bitrate` 与管理员启动字段补丁、`Settings` 旧文件 `pause_on_disconnect` 默认补全与往返、进程树枚举与子进程挂起/恢复、封面上传解码裁切 960×600 与非法图片拒绝、HTTP Range 解析 206/416 边界、图标提取、原生连接记录页的本地时间 / 异常分类 / 筛选 / 遥测 / 暂停原因与客户端报告摘要等）；`scripts/e2e-api.mjs` **113 项**（含 120 FPS / ABR 配置、采集目标列表、单游戏 profile / 封面上传与恢复默认、录制 / 回放 fMP4 落盘与下载、Range 206 分段 / 后缀 / 416 拒绝、文本注入、剪贴板往返、观战隔离、单客户端踢出与历史原因、`hello.client_id`、在线遥测与独立输入通道、旧输入连接延迟关闭不误释放、6 秒心跳保活、同标签页重连计数、客户端断开上报关联历史、裸 TCP 异常断开分类、10 次快速重连不泄漏、清空历史、限流下正确配对码仍可连接、配对码轮换、PWA 资源、**最后控制端断开自动暂停（并用 PowerShell 验证游戏进程全部线程 `WaitReason=Suspended`）、控制端重连自动恢复、手动暂停/继续、观战重连不解除手动暂停、无运行游戏时暂停被拒绝**）；`scripts/e2e-browser.mjs` **28 项**（桌面串流、AudioWorklet 与 `--audio-fallback` 两种音频路径、浏览器音量和静音开关、二进制输入通道、Hub 面板加载与手柄调校持久化、Hub 实时输入通道 / 遥测 / 连接记录区、Hub 游戏编辑器保存单游戏 profile、通过文件输入上传封面 / 恢复默认封面、卡片版本戳封面 URL 与 profile 标签、触控调校滑杆持久化与 CSS 变量）；`scripts/e2e-mobile.mjs` **41 项**（触控自动识别、配对页移动适配、横 / 竖屏布局、虚拟手柄多点触控与主机 `gamepad_packets` / LUI1 通道、移动底部菜单与浏览器音量滑块、触控板拖拽 / 单击 / 双指右击 / 滚轮 / 按住左键 / Esc、软键盘字符 diff 与主机 `keys_injected`、设置 / 帮助 / Hub 底部 sheet 与面板打开时隐藏触控层、触控控件缩放 0.9× / 不透明度 0.6 实时生效并保持视口内、恢复默认、无 JS 错误）；`scripts/e2e-stability.mjs` **7 项**（静默半开 TCP 连接 25 秒被 `idle_timeout` 回收、15 次快速重连全部落盘且无在线泄漏、历史文件持久化含 `idle_timeout`、异常断开后新客户端仍正常串流）。
+- 当前测试基线：`cargo test` **37 项**单元测试全部通过（LUI1 二进制编解码与文本标签、多手柄槽位 0x0a 解码与非法槽位拒绝、槽位自动分配 / 切换 / 释放 / 满员 / 防冒用 / 断连只释放本客户端、单批 `SendInput`、手柄键鼠映射批处理与畸形包安全测试、H.264 SPS VUI 改写与 `colr` 封装、5.1 / 7.1 下混与声道映射、游戏配置 / `auto_bitrate` 与管理员启动字段补丁、`Settings` 旧文件 `pause_on_disconnect` 默认补全与往返、进程树枚举与子进程挂起/恢复、封面上传解码裁切 960×600 与非法图片拒绝、HTTP Range 解析 206/416 边界、图标提取、原生连接记录页的本地时间 / 异常分类 / 筛选 / 遥测 / 暂停原因与客户端报告摘要等）；`scripts/e2e-api.mjs` **123 项**（含 120 FPS / ABR 配置、采集目标列表、单游戏 profile / 封面上传与恢复默认、录制 / 回放 fMP4 落盘与下载、Range 206 分段 / 后缀 / 416 拒绝、文本注入、剪贴板往返、观战隔离、单客户端踢出与历史原因、`hello.client_id`、在线遥测与独立输入通道、旧输入连接延迟关闭不误释放、6 秒心跳保活、同标签页重连计数、客户端断开上报关联历史、裸 TCP 异常断开分类、10 次快速重连不泄漏、清空历史、限流下正确配对码仍可连接、配对码轮换、PWA 资源、**多手柄 P1–P4：双浏览器自动分配 P1/P2、占用冲突拒绝且保留旧槽位、同浏览器第二手柄 P3、显式释放、填满 P3/P4、第 5 个拒绝、P2 二进制槽位包计数、状态归属与活跃标记、跨槽位冒用被忽略、B 断开只释放 P2 后等待者接替**、**最后控制端断开自动暂停（并用 PowerShell 验证游戏进程全部线程 `WaitReason=Suspended`）、控制端重连自动恢复、手动暂停/继续、观战重连不解除手动暂停、无运行游戏时暂停被拒绝**）；`scripts/e2e-browser.mjs` **28 项**（桌面串流、AudioWorklet 与 `--audio-fallback` 两种音频路径、浏览器音量和静音开关、二进制输入通道、Hub 面板加载与手柄调校持久化、Hub 实时输入通道 / 遥测 / 连接记录区、Hub 游戏编辑器保存单游戏 profile、通过文件输入上传封面 / 恢复默认封面、卡片版本戳封面 URL 与 profile 标签、触控调校滑杆持久化与 CSS 变量）；`scripts/e2e-mobile.mjs` **41 项**（触控自动识别、配对页移动适配、横 / 竖屏布局、虚拟手柄多点触控与主机 `gamepad_packets` / LUI1 通道、移动底部菜单与浏览器音量滑块、触控板拖拽 / 单击 / 双指右击 / 滚轮 / 按住左键 / Esc、软键盘字符 diff 与主机 `keys_injected`、设置 / 帮助 / Hub 底部 sheet 与面板打开时隐藏触控层、触控控件缩放 0.9× / 不透明度 0.6 实时生效并保持视口内、恢复默认、无 JS 错误）；`scripts/e2e-stability.mjs` **7 项**（静默半开 TCP 连接 25 秒被 `idle_timeout` 回收、15 次快速重连全部落盘且无在线泄漏、历史文件持久化含 `idle_timeout`、异常断开后新客户端仍正常串流）。
 
 - 原生界面截图（开发辅助）：`LUMAPLAY_UI_PAGE=connections LUMAPLAY_UI_SHOT=target\ui-shots\host-connections.png`，页面可选 `library` / `stream` / `connections` / `settings`；启用 `LUMAPLAY_UI_SHOT` 时启动器会在标准输出打印 `Pairing code: ...`，便于自动化脚本在截图前接入实时客户端。
 - `scripts/e2e-api.mjs` 会用系统自带的 `csc.exe` 编译一个 900×620 的 WinForms 测试窗口（`LumaPlayTestGame.exe`）用于验证启动、运行状态与自动切换采集窗口；若 `csc.exe` 不存在会自动跳过启动相关用例。
@@ -281,13 +281,13 @@ node scripts/e2e-mobile.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --sh
   - 确认 Windows 当前默认播放设备是正在使用的那一个（WASAPI 回环捕获的是默认渲染端点的系统混音，包含游戏和桌面所有声音）；启动器日志出现「WASAPI 音频回环已启用」即正常，若显示「无音频」则主机未检测到可用输出设备。
   - 声音卡顿一般来自 Wi-Fi 抖动：Worklet 会自适应把缓冲从 30 ms 提升到最多 90 ms（兼容播放器 40–140 ms）；频繁断续时优先使用 5 GHz Wi-Fi 或有线网络。主机全程采集的是系统混音，暂不支持按游戏单独静音；浏览器端可用滑块单独控制本机音量。
 - **某些游戏黑屏或无法输入**：请把游戏设为「无边框窗口」或「窗口化全屏」；独占全屏（Exclusive Fullscreen）模式可能绕过桌面合成导致捕获黑屏。部分以管理员权限运行的游戏需要在管理员权限下运行 LumaPlay 才能注入输入。
-- **手柄没有反应**：确认浏览器检测到手柄（页面底部手柄状态），并检查主机的「手柄后端」；安装 ViGEmBus 可获得原生 XInput 手柄，否则使用键鼠映射。远程桌面 / 虚拟机 / 部分浏览器后台标签页可能暂停 Gamepad API 轮询。
+- **手柄没有反应 / 多人无法同时玩**：确认浏览器检测到手柄（页面底部显示「手柄 · P1 · …」），并检查主机的「手柄后端」；安装 ViGEmBus 可获得最多 4 个独立原生 XInput 手柄（P1–P4），未安装时只支持 P1 键鼠映射，P2–P4 会保留槽位并计数但不会注入。每个浏览器标签页的每只物理手柄自动占用最低空闲槽位；若 P1–P4 已满，可在 Host Hub「手柄调校与震动」里指定槽位或释放其他玩家已断开的连接（断开/关闭页面会自动释放）。远程桌面 / 虚拟机 / 部分浏览器后台标签页可能暂停 Gamepad API 轮询。
 - **手机 / 平板触控怎么用**：手机与 Windows 主机连接同一局域网后，用浏览器打开启动器显示的局域网地址并输入配对码；点击画面启用触控后默认显示虚拟手柄，点 HUD 右上角菜单按钮可切换到「触控板」、打开画质 / 音频设置或查看说明。手机软键盘按钮用于输入文字（如游戏内聊天 / 控制台），不占用硬件键盘；若设备被误判为桌面或想强制触控界面，可在 URL 后加 `?touch=1`（强制桌面界面用 `?touch=0`）。iPhone Safari 不支持页面全屏接口时，请横屏或通过「分享 → 添加到主屏幕」后全屏打开。
 - **帧率上限**：默认 1920px 宽 / 60 FPS / H.264 画质 85；主机端 GPU shader 完成缩放与 NV12 转换（1080p 回读约 3 MB）、H.264 编码解耦并复用 sample 缓冲、使用 Media Foundation 低延迟 slice 编码与 2 秒 GOP（High profile + CABAC），默认 1080p60 码率目标约 14.25 Mbps。实际帧率还受源窗口合成帧率、画面变化频率、Wi-Fi 带宽与浏览器端 H.264 硬件/软件解码能力限制（可在设置中调整分辨率 / 帧率 / H.264 画质）。
 - **已知限制**：
   - 仅支持 **Windows 主机**；音频通过 WASAPI 共享模式回环采集默认播放端点的系统混音（Windows 10 1703+ 事件驱动回环，Windows 11 已验证），多声道（5.1 / 7.1）在主机端下混为立体声 16-bit/48 kHz PCM（约 1.55 Mbps）；若主机没有默认播放设备或混音格式不是 float32/PCM16/PCM32，音频会标记为不可用但不影响串流画面与输入。浏览器端需要 WebAudio（`AudioContext`）：优先使用 `AudioWorklet`（安全上下文），局域网 HTTP 或旧浏览器自动回退 `ScriptProcessorNode`，并需一次点击解锁自动播放。
   - 硬件 H.264 MFT（NVENC/AMF）：已实测枚举并激活 `NVIDIA H.264 Encoder MFT`，解锁异步属性后可完成类型协商，但在本机 RTX 3060 Laptop 驱动上即使绑定 `IMFDXGIDeviceManager` 并输入 D3D11 NV12 纹理，`ProcessOutput` 仍返回 `0x8000FFFF`；AMD MFT 激活失败。当前版本继续使用 GPU 缩放/转色（D3D11 pixel shader）+ 同步 inbox H.264 Encoder MFT，硬件编码可改为直接调用 NVENC/AMF SDK 的原生 API 实现零拷贝。尚未接入 WebRTC / WebTransport、HEVC / AV1 或 Opus 音频编码。
-  - 仅支持单一运行中游戏与单一采集目标；支持多个浏览器同时观看同一画面与只读观战，但所有客户端共享同一套键鼠 / 手柄输入（不支持多手柄独立控制或进程级音频分轨）。
+  - 仅支持单一运行中游戏与单一采集目标；支持多个浏览器同时观看同一画面与只读观战。输入支持 **P1–P4 四路独立手柄槽位**（跨多个浏览器或同一浏览器多只手柄，槽位有归属校验、断连自动释放、各自独立震动），但键鼠仍由所有控制端共享；未安装 ViGEmBus 时仅 P1 走键鼠映射，安装 ViGEmBus 后最多 4 个虚拟 Xbox 360 手柄。暂不支持进程级音频分轨。
   - 录制与回放仅包含 H.264 视频轨（无音频），且只在至少一个浏览器连接、采集持续产生帧时工作；`GET /api/recordings/{name}` 已支持 HTTP Range（206/416），可用浏览器 `<video>` 拖动进度；Range 响应目前一次性读入内存后切片返回，超长录像的流式分块读取尚未实现。
   - 移动端触控为浏览器虚拟手柄 / 触控板方案，不含原生 App；触控设备上不使用 Pointer Lock，虚拟手柄与触控板在「串流页菜单 → 触控模式」之间切换，横屏体验更佳。触控控件大小（80%–110%）与不透明度（40%–100%）可在 Host Hub「触控控件调校」中调整并保存到浏览器本地。
   - 无 TLS 加密，仅面向可信局域网使用，请勿把端口暴露到公网。PWA Service Worker 与 Wake Lock 仅在 HTTPS 或 localhost 等安全上下文生效；普通局域网 HTTP 下自动降级为普通网页。开机自启写入当前用户注册表 `HKCU\...\Run`（无需管理员权限）；管理员启动游戏会触发 Windows UAC 提示。

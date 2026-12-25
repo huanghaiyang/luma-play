@@ -1039,7 +1039,58 @@ async fn handle_client_text(
                 state.record_client_input(id);
             }
             if let Some(geom) = state.capture.geometry_for_input() {
-                state.input.handle_message(&v, &geom);
+                state.input.handle_message_for_client(&v, &geom, client_id);
+            }
+        }
+        "gamepad_claim" => {
+            // Browser requests a controller slot (P1–P4) for one physical/virtual gamepad.
+            // `slot: null` asks for automatic assignment; an explicit 1-based slot overrides.
+            let Some(id) = client_id else { return };
+            let pad = v.get("pad").and_then(Value::as_u64).unwrap_or(0).min(15) as u8;
+            let requested = v.get("slot").and_then(Value::as_u64).map(|s| s as u8);
+            let label = v.get("label").and_then(Value::as_str).unwrap_or("手柄");
+            let current = state.input.gamepad_claim_for(id, pad);
+            let reply = match state.input.claim_gamepad_slot(id, pad, requested, label) {
+                Ok(slot) => json!({
+                    "type": "gamepad_slot",
+                    "ok": true,
+                    "pad": pad,
+                    "slot": slot,
+                    "auto": requested.is_none(),
+                    "slots": state.input.gamepad_slots_json(),
+                }),
+                Err(error) => json!({
+                    "type": "gamepad_slot",
+                    "ok": false,
+                    "pad": pad,
+                    "slot": current,
+                    "error": error,
+                    "slots": state.input.gamepad_slots_json(),
+                }),
+            }
+            .to_string();
+            if let Some(tx) = reply_tx {
+                let _ = tx.try_send(reply);
+            }
+            state.broadcast_status();
+        }
+        "gamepad_release" => {
+            let Some(id) = client_id else { return };
+            let pad = v.get("pad").and_then(Value::as_u64).unwrap_or(0).min(15) as u8;
+            if let Some(slot) = state.input.release_gamepad_claim(id, pad) {
+                if let Some(tx) = reply_tx {
+                    let _ = tx.try_send(
+                        json!({
+                            "type": "gamepad_released",
+                            "ok": true,
+                            "pad": pad,
+                            "slot": slot,
+                            "slots": state.input.gamepad_slots_json(),
+                        })
+                        .to_string(),
+                    );
+                }
+                state.broadcast_status();
             }
         }
         "config" => {
@@ -1118,7 +1169,7 @@ fn handle_input_binary(state: &Arc<AppState>, bytes: &[u8], client_id: Option<u6
         state.record_client_input(id);
     }
     if let Some(geom) = state.capture.geometry_for_input() {
-        state.input.handle_binary(bytes, &geom);
+        state.input.handle_binary_for_client(bytes, &geom, client_id);
     }
 }
 
@@ -1661,7 +1712,8 @@ async fn cleanup_client(state: &Arc<AppState>, client_id: u64, end: ClientEnd) {
         state.clients.store(0, Ordering::Relaxed);
         winutil::set_stream_keep_awake(false);
     }
-    state.input.on_client_disconnect();
+    // Release only this session's controller slots; other players keep their gamepads.
+    state.input.on_client_disconnect_for(client_id);
     // Pause the running game when the last controlling (non-spectator) client is gone.
     state.on_client_disconnected_for_pause(&end_reason);
     state.broadcast_status();
@@ -1744,6 +1796,7 @@ pub fn spawn_backend(state: Arc<AppState>, requested_port: u16, ready_tx: std::s
                             Ok(r) => {
                                 let msg = json!({
                                     "type": "rumble",
+                                    "slot": r.slot,
                                     "left": (r.left * 1000.0).round() / 1000.0,
                                     "right": (r.right * 1000.0).round() / 1000.0,
                                 })

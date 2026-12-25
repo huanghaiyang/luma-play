@@ -17,6 +17,7 @@
     audioVolume: 'lumaplay.audioVolume.v1',
     touchMode: 'lumaplay.touchMode.v1',
     gamepad: 'lumaplay.gamepad.v1',
+    gamepadSlot: 'lumaplay.gamepadSlot.v1',
     touchScale: 'lumaplay.touchScale.v1',
     touchOpacity: 'lumaplay.touchOpacity.v1',
   };
@@ -37,7 +38,7 @@
   const INPUT_FLUSH_INTERVAL_MS = 2;
   // Binary input protocol ("LUI1"): magic + concatenated compact event records.
   const INPUT_MAGIC = new Uint8Array([0x4c, 0x55, 0x49, 0x31]);
-  const INPUT_TAG = { KEY: 1, MOUSE_REL: 2, MOUSE_ABS: 3, MOUSE_BUTTON: 4, WHEEL: 5, GAMEPAD: 6, FOCUS: 7, RELEASE_ALL: 8 };
+  const INPUT_TAG = { KEY: 1, MOUSE_REL: 2, MOUSE_ABS: 3, MOUSE_BUTTON: 4, WHEEL: 5, GAMEPAD: 6, FOCUS: 7, RELEASE_ALL: 8, GAMEPAD_SLOTTED: 10 };
   const INPUT_FOCUS_BYTES = new Uint8Array([INPUT_TAG.FOCUS]);
   const INPUT_RELEASE_BYTES = new Uint8Array([INPUT_TAG.RELEASE_ALL]);
   // Gamepad polling runs on a fast timer as well as rAF: Safari / Chrome may expose new
@@ -51,6 +52,11 @@
   // Mobile / tablet touch controls. Virtual gamepad snapshots reuse the exact same LUI1
   // gamepad record as a physical controller, so the host injection path is unchanged.
   const VIRTUAL_PAD_ID = '触控手柄 · LumaPlay';
+  // Multi-player controller slots (host supports P1–P4 independently, one virtual Xbox 360
+  // pad per slot when ViGEmBus is installed). Virtual touch gamepad claims the last pad index
+  // so it never collides with physical controller indexes 0–14.
+  const GAMEPAD_MAX_SLOTS = 4;
+  const VIRTUAL_PAD_INDEX = 15;
   const TP_MOVE_SCALE = 1.45;   // finger travel -> relative mouse units, multiplied by sensitivity
   const TP_TAP_MS = 700;        // max stationary press duration counted as a tap / click
   const TP_TAP_MOVE = 10;       // max finger travel (CSS px) counted as a tap / click
@@ -341,7 +347,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       bitrate_kbps: 0, adaptive_scale: 1, congestion_events: 0, auto_bitrate: true,
     },
     config: { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true },
-    gamepadInfo: { backend: 'off', label: '', reason: '', vigem_available: false },
+    gamepadInfo: { backend: 'off', label: '', reason: '', vigem_available: false, max_slots: GAMEPAD_MAX_SLOTS },
+    gamepadSlots: [],
+    gamepadSlotPref: 'auto',
+    gamepadClaims: {},
+    pads: {},
     running: null,
     pause: { paused: false, reason: '', since_ms: 0, game_id: '', pids: [], error: '' },
     clients: 0,
@@ -506,6 +516,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       'hub-games', 'hub-game-path', 'hub-game-name', 'hub-targets', 'hub-rec-status',
       'hub-rec-list', 'hub-rec-start', 'hub-rec-stop', 'hub-rec-replay', 'hub-text',
       'hub-gp-dz', 'hub-gp-dz-val', 'hub-gp-sens', 'hub-gp-sens-val', 'hub-gp-inv', 'hub-gp-rumble',
+      'hub-gp-slot', 'hub-gp-slot-hint', 'hub-gp-slots',
       'hub-game-editor', 'hub-ge-title', 'hub-ge-name', 'hub-ge-args', 'hub-ge-cwd', 'hub-ge-fps',
       'hub-ge-width', 'hub-ge-quality', 'hub-ge-abr', 'hub-ge-autocap', 'hub-ge-admin', 'hub-ge-cover',
       'hub-touch-scale', 'hub-touch-scale-val', 'hub-touch-opacity', 'hub-touch-opacity-val',
@@ -1109,6 +1120,12 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         state.helloSeen = true;
         if (msg.client_id != null && Number.isFinite(Number(msg.client_id))) state.clientId = Number(msg.client_id);
         state.lastServerMessageAt = nowMs();
+        // A new stream session has a new client_id and the host has released the previous
+        // session's controller claims; re-claim slots on the next poll / when pads connect.
+        state.gamepadClaims = {};
+        state.padLastSent = 0;
+        (state.pads || (state.pads = {}));
+        for (const k of Object.keys(state.pads)) state.pads[k].lastSent = 0;
         applyServerSnapshot(msg);
         // Report how our PREVIOUS session actually ended (close code / silent time),
         // then open the low-latency input socket bound to this session id.
@@ -1134,6 +1151,14 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       case 'rumble':
         handleRumbleMessage(msg);
         break;
+      case 'gamepad_slot':
+        handleGamepadSlotMessage(msg);
+        break;
+      case 'gamepad_released':
+        if (msg.slots) state.gamepadSlots = msg.slots;
+        if (msg.pad != null) delete state.gamepadClaims[Number(msg.pad)];
+        renderGamepadSlots();
+        break;
       case 'recording':
         if (msg.recording) {
           state.hub.recording = msg.recording;
@@ -1144,7 +1169,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         if (msg.capture) applyCapture(msg.capture);
         if (msg.clients != null) state.clients = msg.clients;
         if (msg.pause) state.pause = Object.assign({ paused: false, reason: '', since_ms: 0, game_id: '', pids: [], error: '' }, msg.pause);
+        if (msg.gamepad_slots) state.gamepadSlots = msg.gamepad_slots;
         updateStatsUi();
+        if (state.panels.hub) renderGamepadSlots();
         break;
       case 'pong': {
         const sent = Number(msg.t);
@@ -1194,7 +1221,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (msg.clients != null) state.clients = msg.clients;
     if ('target' in msg) state.target = msg.target || null;
     if (msg.config) state.config = sanitizeServerConfig(msg.config);
-    if (msg.gamepad) state.gamepadInfo = Object.assign({ backend: 'off', label: '', reason: '', vigem_available: false }, msg.gamepad);
+    if (msg.gamepad) state.gamepadInfo = Object.assign({ backend: 'off', label: '', reason: '', vigem_available: false, max_slots: GAMEPAD_MAX_SLOTS }, msg.gamepad);
+    if (Array.isArray(msg.gamepad_slots)) state.gamepadSlots = msg.gamepad_slots;
     if ('running' in msg) state.running = msg.running || null;
     if (msg.pause) state.pause = Object.assign({ paused: false, reason: '', since_ms: 0, game_id: '', pids: [], error: '' }, msg.pause);
     if (msg.capture) applyCapture(msg.capture);
@@ -2444,15 +2472,16 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     v.setInt16(3, Math.round(clamp(dy, -32768, 32767)), true);
     return out;
   }
-  function recordGamepadDisconnected() {
-    return new Uint8Array([INPUT_TAG.GAMEPAD, 0]);
+  function recordGamepadDisconnected(slot = 1) {
+    return new Uint8Array([INPUT_TAG.GAMEPAD_SLOTTED, slot & 0xff, 0]);
   }
-  function recordGamepad(pad) {
-    const out = new Uint8Array(31);
+  function recordGamepad(pad, slot = 1) {
+    const out = new Uint8Array(32);
     const v = new DataView(out.buffer);
-    out[0] = INPUT_TAG.GAMEPAD;
-    out[1] = 1;
-    let o = 2;
+    out[0] = INPUT_TAG.GAMEPAD_SLOTTED;
+    out[1] = slot & 0xff;
+    out[2] = 1;
+    let o = 3;
     for (let i = 0; i < 4; i++) {
       v.setInt16(o, Math.round(clamp(Number(pad.axes[i]) || 0, -1, 1) * 32767), true);
       o += 2;
@@ -3314,7 +3343,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     const tune = state.gamepadTune || { rumble: true };
     const left = clamp(Number(msg.left) || 0, 0, 1);
     const right = clamp(Number(msg.right) || 0, 0, 1);
-    state.rumble = { left, right };
+    const slot = Number(msg.slot) || 0;
+    state.rumble = { left, right, slot };
     if (tune.rumble === false) return;
     if (left < 0.01 && right < 0.01 && !rumbleRuntime.active) return;
     const now = nowMs();
@@ -3322,13 +3352,28 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     rumbleRuntime.lastSentAt = now;
     rumbleRuntime.lastLeft = left;
     rumbleRuntime.lastRight = right;
+    rumbleRuntime.slot = slot;
     rumbleRuntime.packets++;
     rumbleRuntime.active = left >= 0.01 || right >= 0.01;
+    // Route vibration only to the controller that owns this slot. Legacy hosts without a
+    // slot field (slot === 0) still broadcast to all connected gamepads.
+    const claims = state.gamepadClaims || {};
+    const targetIndexes = new Set();
+    let slotIsClaimed = false;
+    for (const [key, c] of Object.entries(claims)) {
+      if (!c || !c.slot) continue;
+      if (slot > 0 && Number(c.slot) !== slot) continue;
+      slotIsClaimed = true;
+      const idx = Number(key);
+      if (idx !== VIRTUAL_PAD_INDEX) targetIndexes.add(idx);
+    }
     let pads = [];
     try { pads = navigator.getGamepads ? Array.from(navigator.getGamepads() || []) : []; } catch (_) { pads = []; }
     let delivered = false;
     for (const pad of pads) {
       if (!pad || !pad.connected || !pad.vibrationActuator) continue;
+      const idx = Number.isInteger(pad.index) ? pad.index : pads.indexOf(pad);
+      if (slot > 0 && slotIsClaimed && !targetIndexes.has(idx)) continue;
       const actuator = pad.vibrationActuator;
       if (typeof actuator.playEffect !== 'function') continue;
       try {
@@ -3349,68 +3394,156 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     }
   }
 
-  function sendGamepadSnapshot(pad, t) {
-    state.padLastSent = t;
+  // --- Multi-player gamepad slots (P1–P4) ---
+  function primaryPhysicalPadIndex() {
+    let best = null;
+    for (const [key, p] of Object.entries(state.pads || {})) {
+      const idx = Number(key);
+      if (idx === VIRTUAL_PAD_INDEX || !p || !p.connected) continue;
+      if (best == null || idx < best) best = idx;
+    }
+    return best;
+  }
+
+  function desiredSlotForPad(padIndex) {
+    const pref = state.gamepadSlotPref;
+    if (pref === 'auto') return null;
+    const wanted = Number(pref);
+    if (!Number.isInteger(wanted) || wanted < 1 || wanted > GAMEPAD_MAX_SLOTS) return null;
+    const primary = primaryPhysicalPadIndex();
+    if (padIndex === VIRTUAL_PAD_INDEX) return primary == null ? wanted : null;
+    return padIndex === primary ? wanted : null;
+  }
+
+  function requestGamepadSlot(padIndex, label, force = false) {
+    if (state.spectate || !state.connected || !state.clientId) return null;
+    const now = nowMs();
+    const existing = state.gamepadClaims[padIndex] || {};
+    if (!force && existing.pending && now - (existing.sentAt || 0) < 1600) return existing;
+    const desired = desiredSlotForPad(padIndex);
+    const claim = Object.assign({}, existing, {
+      pad: padIndex,
+      requested: desired,
+      pending: true,
+      sentAt: now,
+      label: String(label || '手柄').slice(0, 48),
+    });
+    state.gamepadClaims[padIndex] = claim;
+    const ok = sendJson({ type: 'gamepad_claim', pad: padIndex, slot: desired, label: claim.label });
+    if (!ok) claim.pending = false;
+    renderGamepadSlots();
+    return claim;
+  }
+
+  function ensureGamepadClaim(padIndex, label, t) {
+    const c = state.gamepadClaims[padIndex];
+    if (c && c.slot) {
+      if (c.label !== String(label || '手柄').slice(0, 48)) requestGamepadSlot(padIndex, label, false);
+      return c;
+    }
+    if (c && c.pending && t - (c.sentAt || 0) < 1600) return c;
+    if (c && !c.slot && c.error && t < (c.retryAt || 0)) return c;
+    if (state.spectate || !state.connected || !state.clientId) return c || null;
+    return requestGamepadSlot(padIndex, label, true);
+  }
+
+  function releaseGamepadClaim(padIndex, notifyHost = true) {
+    const c = state.gamepadClaims[padIndex];
+    if (!c) return;
+    if (notifyHost && c.slot) sendJson({ type: 'gamepad_release', pad: padIndex });
+    delete state.gamepadClaims[padIndex];
+    renderGamepadSlots();
+  }
+
+  function handleGamepadSlotMessage(msg) {
+    const pad = Number(msg.pad) || 0;
+    const c = state.gamepadClaims[pad] || (state.gamepadClaims[pad] = { pad });
+    const requested = c.requested;
+    c.pending = false;
+    c.requested = null;
+    if (Array.isArray(msg.slots)) state.gamepadSlots = msg.slots;
+    if (msg.ok) {
+      const prevSlot = Number(c.slot) || 0;
+      c.slot = Number(msg.slot) || null;
+      c.error = '';
+      if (c.slot !== prevSlot) {
+        if (state.pads && state.pads[pad]) state.pads[pad].lastSent = 0;
+        if (pad === VIRTUAL_PAD_INDEX) state.padLastSent = 0;
+      }
+    } else {
+      c.error = msg.error || '手柄槽位申请失败';
+      c.retryAt = nowMs() + 4000;
+      if (msg.slot) c.slot = Number(msg.slot);
+      if (requested != null) {
+        // Explicit slot was denied (occupied): fall back to the slot we actually own.
+        const revert = c.slot ? String(c.slot) : 'auto';
+        state.gamepadSlotPref = revert === 'auto' ? 'auto' : Number(revert);
+        saveGamepadSlotPref();
+      }
+      toast(c.error, 3200);
+    }
+    refreshPadUi();
+    renderGamepadSlots();
+  }
+
+  function setGamepadSlotPref(value) {
+    const next = value === 'auto' ? 'auto' : clampInt(value, 1, GAMEPAD_MAX_SLOTS);
+    state.gamepadSlotPref = next;
+    saveGamepadSlotPref();
+    const keys = new Set(Object.keys(state.gamepadClaims || {}).map(Number));
+    for (const [k, p] of Object.entries(state.pads || {})) {
+      if (p && p.connected) keys.add(Number(k));
+    }
+    if (state.virtualPad && (state.virtualPad.holding || state.virtualPad.engaged)) keys.add(VIRTUAL_PAD_INDEX);
+    for (const padIndex of keys) {
+      const p = state.pads && state.pads[padIndex];
+      const label = padIndex === VIRTUAL_PAD_INDEX ? VIRTUAL_PAD_ID : ((p && p.id) || '手柄');
+      if (!state.gamepadClaims[padIndex]) state.gamepadClaims[padIndex] = { pad: padIndex, slot: null, label };
+      requestGamepadSlot(padIndex, label, true);
+    }
+    renderGamepadSlots();
+    refreshPadUi();
+  }
+
+  function slotForPad(padIndex) {
+    const c = state.gamepadClaims && state.gamepadClaims[padIndex];
+    return c && Number(c.slot) >= 1 && Number(c.slot) <= GAMEPAD_MAX_SLOTS ? Number(c.slot) : 0;
+  }
+
+  function sendGamepadSnapshot(pad, t, padIndex, slot) {
+    const resolvedSlot = Number(slot) || 1;
     state.input.gamepadPackets++;
+    if (padIndex === VIRTUAL_PAD_INDEX) state.padLastSent = t;
+    if (state.pads && state.pads[padIndex]) state.pads[padIndex].lastSent = t;
     sendInputRecord(
-      { kind: 'gamepad', connected: true, axes: pad.axes, buttons: pad.buttons, triggers: pad.triggers, id: pad.id },
-      recordGamepad(pad),
+      { kind: 'gamepad', connected: true, slot: resolvedSlot, axes: pad.axes, buttons: pad.buttons, triggers: pad.triggers, id: pad.id },
+      recordGamepad(pad, resolvedSlot),
     );
   }
 
-  // Changed snapshots are sent on the poll that detects them (up to 250 Hz on the 4 ms
-  // timer, 31 bytes per LUI1 gamepad record); unchanged state is refreshed at 20 Hz so
-  // the host's stale-input housekeeping never neutralises a resting controller.
-  function pollGamepad(now) {
-    if (state.screen !== 'stream' || !state.connected || state.reconnecting || state.spectate) return;
-    const t = (typeof now === 'number' && now > 0) ? now : nowMs();
-    const vp = state.virtualPad;
-    if (vp.holding || (vp.engaged && touchInputActive())) {
-      // Virtual gamepad in use (or released to neutral while still on screen): keep its
-      // state alive at 20 Hz so the host sees a stable controller and a resting physical
-      // controller never overwrites it mid-press.
-      if (!state.padLastSent || t - state.padLastSent >= GAMEPAD_KEEPALIVE_MS) {
-        const virtual = {
-          connected: true, id: VIRTUAL_PAD_ID,
-          axes: vp.axes.slice(), buttons: vp.buttons.slice(), triggers: vp.triggers.slice(),
-        };
-        state.pad = virtual;
-        sendGamepadSnapshot(virtual, t);
-      }
-      return;
-    }
-    if (typeof navigator.getGamepads !== 'function') return;
-    let pad = null;
-    let list = [];
-    try { list = navigator.getGamepads() || []; } catch (_) { return; }
-    for (let i = 0; i < list.length; i++) {
-      const p = list[i];
-      if (p && p.connected) { pad = p; break; }
-    }
-    if (!pad) {
-      if (state.pad.connected) {
-        state.pad = { connected: false, id: '', axes: [0, 0, 0, 0], buttons: new Array(17).fill(0), triggers: [0, 0] };
-        sendInputRecord({ kind: 'gamepad', connected: false }, recordGamepadDisconnected());
-        state.padLastSent = 0;
-        refreshPadUi();
-      }
-      return;
-    }
-    const tune = state.gamepadTune || { deadzone: 0.08, sensitivity: 1, invertY: false };
+  function sendGamepadDisconnected(padIndex, slot) {
+    const resolvedSlot = Number(slot) || 1;
+    sendInputRecord(
+      { kind: 'gamepad', connected: false, slot: resolvedSlot },
+      recordGamepadDisconnected(resolvedSlot),
+    );
+  }
+
+  function shapePhysicalPad(raw, tune) {
     const dz = clamp(Number(tune.deadzone) || 0, 0, 0.45);
     const gain = clamp(Number(tune.sensitivity) || 1, 0.4, 2.5);
-    const shapeAxis = (raw, idx) => {
-      const v = Number(raw);
+    const shapeAxis = (value, axisIdx) => {
+      const v = Number(value);
       if (!Number.isFinite(v)) return 0;
       const a = Math.abs(v);
       if (a <= dz) return 0;
       let out = Math.sign(v) * clamp((a - dz) / (1 - dz), 0, 1) * gain;
-      if (tune.invertY && (idx === 1 || idx === 3)) out = -out;
+      if (tune.invertY && (axisIdx === 1 || axisIdx === 3)) out = -out;
       return clamp(out, -1, 1);
     };
-    const axes = [0, 1, 2, 3].map((i) => shapeAxis(pad.axes && pad.axes[i], i));
+    const axes = [0, 1, 2, 3].map((i) => shapeAxis(raw.axes && raw.axes[i], i));
     const buttons = new Array(17).fill(0);
-    const src = pad.buttons || [];
+    const src = raw.buttons || [];
     for (let i = 0; i < 17; i++) {
       const b = src[i];
       let v = 0;
@@ -3418,27 +3551,116 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       else if (b != null) v = Number(b);
       buttons[i] = Number.isFinite(v) ? clamp(v, 0, 1) : 0;
     }
-    const triggers = [buttons[6], buttons[7]];
-    const prev = state.pad;
-    const nextId = pad.id || '标准手柄';
-    let changed = !prev.connected || prev.id !== nextId;
-    if (!changed) {
-      for (let i = 0; i < 4; i++) {
-        if (Math.abs(axes[i] - prev.axes[i]) > 0.015) { changed = true; break; }
+    return {
+      connected: true,
+      id: raw.id || '标准手柄',
+      axes,
+      buttons,
+      triggers: [buttons[6], buttons[7]],
+    };
+  }
+
+  function physicalPadChanged(prev, next) {
+    if (!prev || !prev.connected || prev.id !== next.id) return true;
+    for (let i = 0; i < 4; i++) {
+      if (Math.abs((next.axes[i] || 0) - (prev.axes[i] || 0)) > 0.015) return true;
+    }
+    for (let i = 0; i < 17; i++) {
+      if (Math.abs((next.buttons[i] || 0) - (prev.buttons[i] || 0)) > 0.015) return true;
+    }
+    return false;
+  }
+
+  function disconnectPhysicalPad(idx) {
+    const pads = state.pads || (state.pads = {});
+    const prev = pads[idx];
+    const slot = slotForPad(idx);
+    if (prev && prev.connected && slot) sendGamepadDisconnected(idx, slot);
+    if (prev) {
+      pads[idx] = { connected: false, id: '', axes: [0, 0, 0, 0], buttons: new Array(17).fill(0), triggers: [0, 0], lastSent: 0 };
+    }
+    if (state.gamepadClaims[idx]) releaseGamepadClaim(idx, true);
+    if (state.pad && state.pad.connected && state.pad.id === (prev && prev.id)) {
+      const nextPrimary = primaryPhysicalPadIndex();
+      state.pad = nextPrimary != null ? pads[nextPrimary] : { connected: false, id: '', axes: [0, 0, 0, 0], buttons: new Array(17).fill(0), triggers: [0, 0] };
+      state.padLastSent = 0;
+    }
+    refreshPadUi();
+    renderGamepadSlots();
+  }
+
+  // Changed snapshots are sent on the poll that detects them (up to 250 Hz on the 4 ms
+  // timer, 32 bytes per slotted LUI1 gamepad record); unchanged state is refreshed at 20 Hz
+  // so the host's stale-input housekeeping never neutralises a resting controller.
+  // Every connected physical gamepad gets its own host slot (P1–P4), enabling local co-op
+  // across multiple browsers and multiple controllers on one browser.
+  function pollGamepad(now) {
+    if (state.screen !== 'stream' || !state.connected || state.reconnecting || state.spectate) return;
+    const t = (typeof now === 'number' && now > 0) ? now : nowMs();
+    const vp = state.virtualPad;
+    if (vp.holding || (vp.engaged && touchInputActive())) {
+      const virtual = {
+        connected: true, id: VIRTUAL_PAD_ID,
+        axes: vp.axes.slice(), buttons: vp.buttons.slice(), triggers: vp.triggers.slice(),
+      };
+      const prevPad = state.pad;
+      state.pad = virtual;
+      if (!prevPad || !prevPad.connected || prevPad.id !== VIRTUAL_PAD_ID) refreshPadUi();
+      const claim = ensureGamepadClaim(VIRTUAL_PAD_INDEX, VIRTUAL_PAD_ID, t);
+      if (!claim || !claim.slot) return;
+      if (!state.padLastSent || t - state.padLastSent >= GAMEPAD_KEEPALIVE_MS) {
+        sendGamepadSnapshot(virtual, t, VIRTUAL_PAD_INDEX, claim.slot);
+      }
+      return;
+    }
+    if (typeof navigator.getGamepads !== 'function') return;
+    let list = [];
+    try { list = navigator.getGamepads() || []; } catch (_) { return; }
+    const pads = state.pads || (state.pads = {});
+    const connectedNow = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      if (!p || !p.connected) continue;
+      const idx = Number.isInteger(p.index) ? p.index : i;
+      if (idx < 0 || idx === VIRTUAL_PAD_INDEX || idx > VIRTUAL_PAD_INDEX) continue;
+      connectedNow.set(idx, p);
+    }
+    for (const key of Object.keys(pads)) {
+      const idx = Number(key);
+      if (idx === VIRTUAL_PAD_INDEX) continue;
+      if (!connectedNow.has(idx) && pads[idx] && pads[idx].connected) disconnectPhysicalPad(idx);
+    }
+    const tune = state.gamepadTune || { deadzone: 0.08, sensitivity: 1, invertY: false };
+    let primaryIdx = null;
+    for (const [idx, raw] of connectedNow.entries()) {
+      const label = raw.id || '标准手柄';
+      const next = shapePhysicalPad(raw, tune);
+      const prev = pads[idx];
+      const changed = physicalPadChanged(prev, next);
+      pads[idx] = prev ? Object.assign(prev, next) : Object.assign({ lastSent: 0 }, next);
+      if (primaryIdx == null || idx < primaryIdx) primaryIdx = idx;
+      const claim = ensureGamepadClaim(idx, label, t);
+      if (!claim || !claim.slot) continue;
+      const entry = pads[idx];
+      if (changed || !entry.lastSent || t - entry.lastSent >= GAMEPAD_KEEPALIVE_MS) {
+        sendGamepadSnapshot(next, t, idx, claim.slot);
       }
     }
-    if (!changed) {
-      for (let i = 0; i < 17; i++) {
-        if (Math.abs(buttons[i] - prev.buttons[i]) > 0.015) { changed = true; break; }
-      }
+    const primary = primaryIdx != null ? pads[primaryIdx] : null;
+    const prevPrimary = state.pad;
+    if (primary) {
+      const same = prevPrimary && prevPrimary.connected && prevPrimary.id === primary.id && prevPrimary.axes === primary.axes;
+      state.pad = primary;
+      state.padLastSent = primary.lastSent || 0;
+      if (!same) refreshPadUi();
+    } else if (prevPrimary && prevPrimary.connected) {
+      state.pad = { connected: false, id: '', axes: [0, 0, 0, 0], buttons: new Array(17).fill(0), triggers: [0, 0] };
+      state.padLastSent = 0;
+      refreshPadUi();
     }
-    if (changed) {
-      const next = { connected: true, id: nextId, axes, buttons, triggers };
-      state.pad = next;
-      if (prev.connected !== true || prev.id !== nextId) refreshPadUi();
-      sendGamepadSnapshot(next, t);
-    } else if (!state.padLastSent || t - state.padLastSent >= GAMEPAD_KEEPALIVE_MS) {
-      sendGamepadSnapshot(prev, t);
+    if (state.padUiCount !== connectedNow.size) {
+      state.padUiCount = connectedNow.size;
+      refreshPadUi();
     }
   }
 
@@ -3504,6 +3726,57 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (els.hubGpSens) { els.hubGpSens.value = String(t.sensitivity); els.hubGpSensVal.textContent = `${t.sensitivity.toFixed(2)}×`; }
     if (els.hubGpInv) els.hubGpInv.checked = !!t.invertY;
     if (els.hubGpRumble) els.hubGpRumble.checked = t.rumble !== false;
+  }
+
+  function loadGamepadSlotPref() {
+    try {
+      const saved = localStorage.getItem(STORAGE.gamepadSlot);
+      if (saved === 'auto') return 'auto';
+      const n = Number(saved);
+      if (Number.isInteger(n) && n >= 1 && n <= GAMEPAD_MAX_SLOTS) return n;
+    } catch (_) { /* ignore */ }
+    return 'auto';
+  }
+  function saveGamepadSlotPref() {
+    try { localStorage.setItem(STORAGE.gamepadSlot, String(state.gamepadSlotPref)); } catch (_) { /* ignore */ }
+  }
+  function renderGamepadSlots() {
+    if (els.hubGpSlot) els.hubGpSlot.value = String(state.gamepadSlotPref);
+    const activeSlots = [];
+    for (const c of Object.values(state.gamepadClaims || {})) {
+      if (c && c.slot && !c.pending) activeSlots.push(Number(c.slot));
+    }
+    const unique = Array.from(new Set(activeSlots)).sort((a, b) => a - b);
+    if (els.hubGpSlotHint) {
+      const pref = state.gamepadSlotPref === 'auto' ? '自动分配' : `P${state.gamepadSlotPref}`;
+      els.hubGpSlotHint.textContent = unique.length ? `当前 ${unique.map((n) => `P${n}`).join(' / ')}` : `偏好 ${pref}`;
+    }
+    if (!els.hubGpSlots) return;
+    const slots = Array.isArray(state.gamepadSlots) ? state.gamepadSlots : [];
+    if (!slots.length) {
+      els.hubGpSlots.innerHTML = '<div class="gp-slot gp-slot-empty">连接主机后显示 P1–P4 槽位</div>';
+      return;
+    }
+    const mySlots = new Set();
+    for (const c of Object.values(state.gamepadClaims || {})) {
+      if (c && c.slot) mySlots.add(Number(c.slot));
+    }
+    els.hubGpSlots.innerHTML = slots.map((s) => {
+      const n = Number(s.slot) || 0;
+      const occupied = !!s.occupied;
+      const active = !!s.active;
+      const mine = mySlots.has(n);
+      const label = occupied ? (s.label || '已占用') : '空闲';
+      const shortLabel = label.length > 11 ? `${label.slice(0, 11)}…` : label;
+      let sub = '等待玩家';
+      if (s.error) sub = '设备异常';
+      else if (occupied) sub = `${active ? '活跃' : '待命'} · ${Number(s.packets) || 0} 包${s.attached ? ' · 虚拟手柄' : ''}`;
+      return `<div class="gp-slot${occupied ? ' is-occupied' : ''}${active ? ' is-active' : ''}${mine ? ' is-mine' : ''}" title="${escHtml(s.error || label)}">
+        <b>P${n}${mine ? ' <em>我</em>' : ''}</b>
+        <span>${escHtml(shortLabel)}</span>
+        <small>${escHtml(sub)}</small>
+      </div>`;
+    }).join('');
   }
 
   function loadTouchTune() {
@@ -4029,6 +4302,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     tuneInput(els.hubGpSens, (el) => { state.gamepadTune.sensitivity = clamp(parseFloat(el.value) || 1, 0.4, 2.5); });
     tuneInput(els.hubGpInv, (el) => { state.gamepadTune.invertY = !!el.checked; });
     tuneInput(els.hubGpRumble, (el) => { state.gamepadTune.rumble = !!el.checked; });
+    if (els.hubGpSlot) {
+      els.hubGpSlot.addEventListener('change', () => setGamepadSlotPref(els.hubGpSlot.value));
+    }
 
     if (els.hubGeCover) {
       els.hubGeCover.addEventListener('change', async () => {
@@ -4226,30 +4502,49 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (!els.gamepadChip) return;
     const backend = (state.gamepadInfo && state.gamepadInfo.backend) || 'off';
     const pad = state.pad;
-    const connected = !!pad.connected;
+    const physicalConnected = [];
+    for (const [key, p] of Object.entries(state.pads || {})) {
+      if (Number(key) !== VIRTUAL_PAD_INDEX && p && p.connected) physicalConnected.push({ idx: Number(key), pad: p });
+    }
+    physicalConnected.sort((a, b) => a.idx - b.idx);
+    const connected = !!pad.connected || physicalConnected.length > 0;
     const virtualActive = state.touchUi && state.touchMode === 'gamepad' && state.input.enabled;
+    const backendLabel = backend === 'vigem' ? 'Xbox 虚拟手柄' : '键鼠映射';
     els.gamepadChip.classList.toggle('connected', (connected || virtualActive) && backend !== 'off');
+    const primaryInfo = physicalConnected[0];
+    const physicalSlot = primaryInfo ? slotForPad(primaryInfo.idx) : 0;
+    const virtualSlot = slotForPad(VIRTUAL_PAD_INDEX);
     let text;
     if (backend === 'off') text = '手柄输入已关闭';
-    else if (virtualActive) text = backend === 'vigem' ? '触控手柄 · Xbox 虚拟手柄' : '触控手柄 · 键鼠映射';
-    else if (connected) text = backend === 'vigem' ? '手柄 · Xbox 虚拟手柄' : '手柄 · 键鼠映射';
-    else text = backend === 'vigem' ? '等待手柄 · ViGEm 就绪' : '未检测到手柄 · 键鼠映射';
+    else if (virtualActive) text = `触控手柄${virtualSlot ? ` · P${virtualSlot}` : ''} · ${backendLabel}`;
+    else if (connected) {
+      const primarySlot = physicalSlot || (pad.connected ? slotForPad(0) : 0);
+      const extra = physicalConnected.length > 1 ? ` · ${physicalConnected.length} 个手柄` : '';
+      text = `手柄 · ${primarySlot ? `P${primarySlot} · ` : '分配槽位… · '}${backendLabel}${extra}`;
+    } else text = backend === 'vigem' ? '等待手柄 · ViGEm 就绪' : '未检测到手柄 · 键鼠映射';
     els.gamepadChip.title = virtualActive
-      ? '屏幕虚拟手柄已启用：双摇杆、十字键、ABXY、LB / RB、LT / RT、BACK / START'
-      : (connected ? `浏览器已识别手柄：${pad.id}` : '连接 USB / 蓝牙手柄后按任意键，或使用手机触控手柄');
+      ? `屏幕虚拟手柄${virtualSlot ? `（P${virtualSlot}）` : ''}：双摇杆、十字键、ABXY、LB / RB、LT / RT、BACK / START`
+      : (connected ? `浏览器已识别手柄：${pad.id}${physicalSlot ? ` · 槽位 P${physicalSlot}` : ''}` : '连接 USB / 蓝牙手柄后按任意键，或使用手机触控手柄');
     els.gamepadLabel.textContent = text;
 
     els.helpPadStatus.classList.toggle('connected', connected || virtualActive);
-    if (virtualActive && !connected) {
+    if (virtualActive && !physicalConnected.length) {
       els.helpPadTitle.textContent = '触控手柄已启用';
-      els.helpPadSub.textContent = '屏幕虚拟手柄：双摇杆、十字键、ABXY、LB/RB、LT/RT、BACK/START';
-    } else if (connected) {
-      els.helpPadTitle.textContent = '已检测到手柄';
-      const id = pad.id || '标准手柄';
-      els.helpPadSub.textContent = id.length > 72 ? `${id.slice(0, 72)}…` : id;
+      els.helpPadSub.textContent = `屏幕虚拟手柄${virtualSlot ? ` · P${virtualSlot}` : ''}：双摇杆、十字键、ABXY、LB/RB、LT/RT、BACK/START`;
+    } else if (physicalConnected.length) {
+      els.helpPadTitle.textContent = physicalConnected.length > 1 ? `已检测到 ${physicalConnected.length} 个手柄` : '已检测到手柄';
+      els.helpPadSub.textContent = physicalConnected.map(({ idx, pad: p }) => {
+        const slot = slotForPad(idx);
+        const id = p.id || '标准手柄';
+        const short = id.length > 44 ? `${id.slice(0, 44)}…` : id;
+        return `${slot ? `P${slot}` : '分配中'} · ${short}`;
+      }).join(' ｜ ');
+    } else if (virtualActive) {
+      els.helpPadTitle.textContent = '触控手柄已启用';
+      els.helpPadSub.textContent = `屏幕虚拟手柄${virtualSlot ? ` · P${virtualSlot}` : ''}：双摇杆、十字键、ABXY、LB/RB、LT/RT、BACK/START`;
     } else {
       els.helpPadTitle.textContent = '未检测到手柄';
-      els.helpPadSub.textContent = '通过 USB 或蓝牙连接手柄，然后按任意键';
+      els.helpPadSub.textContent = '通过 USB 或蓝牙连接手柄，然后按任意键；最多支持 4 个手柄槽位（P1–P4）';
     }
   }
 
@@ -4622,11 +4917,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       toast(`检测到手柄：${id}`, 2800);
       refreshPadUi();
     });
-    window.addEventListener('gamepaddisconnected', () => {
-      state.pad = { connected: false, id: '', axes: [0, 0, 0, 0], buttons: new Array(17).fill(0), triggers: [0, 0] };
-      state.padLastSent = 0;
-      sendInputRecord({ kind: 'gamepad', connected: false }, recordGamepadDisconnected());
-      refreshPadUi();
+    window.addEventListener('gamepaddisconnected', (ev) => {
+      const idx = ev.gamepad && Number.isInteger(ev.gamepad.index) ? ev.gamepad.index : null;
+      if (idx != null) disconnectPhysicalPad(idx);
+      else refreshPadUi();
       toast('手柄已断开');
     });
   }
@@ -4688,6 +4982,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     setSettingsForm(state.settings);
     state.gamepadTune = loadGamepadTune();
     renderGamepadTune();
+    state.gamepadSlotPref = loadGamepadSlotPref();
+    renderGamepadSlots();
     state.touchTune = loadTouchTune();
     applyTouchTune();
     renderTouchTune();
@@ -4750,8 +5046,17 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         autoBitrate: state.settings.auto_bitrate !== false,
         spectate: !!state.spectate,
         gamepadTune: Object.assign({}, state.gamepadTune),
+        gamepadSlotPref: state.gamepadSlotPref,
+        gamepadSlots: state.gamepadSlots || [],
+        gamepadClaims: Object.fromEntries(Object.entries(state.gamepadClaims || {}).map(([k, c]) => [k, {
+          slot: c && c.slot ? c.slot : null,
+          pending: !!(c && c.pending),
+          requested: c && c.requested != null ? c.requested : null,
+          label: (c && c.label) || '',
+          error: (c && c.error) || '',
+        }])),
         touchTune: Object.assign({}, state.touchTune),
-        rumble: { packets: rumbleRuntime.packets, active: !!rumbleRuntime.active, left: rumbleRuntime.lastLeft, right: rumbleRuntime.lastRight },
+        rumble: { packets: rumbleRuntime.packets, active: !!rumbleRuntime.active, left: rumbleRuntime.lastLeft, right: rumbleRuntime.lastRight, slot: rumbleRuntime.slot || 0 },
         recording: state.hub.recording || null,
         resyncs: perf.resyncCount || 0,
         connection: {

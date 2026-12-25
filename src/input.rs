@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use serde_json::Value;
+use serde_json::{json, Value};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -45,7 +45,12 @@ mod tags {
     pub const FOCUS: u8 = 0x07;
     pub const RELEASE_ALL: u8 = 0x08;
     pub const TEXT: u8 = 0x09;
+    /// Multi-player gamepad record: carries an explicit slot (P1–P4) before the flags.
+    pub const GAMEPAD_SLOTTED: u8 = 0x0a;
 }
+
+/// Number of independent virtual gamepad slots (P1–P4) supported on the host.
+pub const MAX_GAMEPAD_SLOTS: usize = 4;
 
 /// Handles focus retries at most once per 250 ms for the same window. `ensure_foreground`
 /// uses `AttachThreadInput`, so hammering it from a 60–250 Hz input stream is wasteful and
@@ -94,6 +99,8 @@ pub enum InputEvent {
     Focus,
     ReleaseAll,
     Gamepad {
+        /// 1-based slot (1..=4 / P1–P4). Legacy packets without a slot map to P1.
+        slot: u8,
         connected: bool,
         axes: [f32; 4],
         buttons: [f32; 17],
@@ -105,6 +112,8 @@ pub enum InputEvent {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RumbleState {
+    /// 1-based gamepad slot so the browser routes the vibration to the matching controller.
+    pub slot: u8,
     pub left: f32,
     pub right: f32,
 }
@@ -113,8 +122,6 @@ struct InputState {
     pressed_keys: HashSet<String>,
     pressed_buttons: u8,
     mouse_frac: (f32, f32),
-    fallback_keys: HashSet<String>,
-    fallback_buttons: u8,
 }
 
 impl InputState {
@@ -123,6 +130,41 @@ impl InputState {
             pressed_keys: HashSet::new(),
             pressed_buttons: 0,
             mouse_frac: (0.0, 0.0),
+        }
+    }
+}
+
+/// Ownership record for one physical/virtual controller slot. Claims live independently of the
+/// injection backend so switching gamepad modes never forgets which browser owns P1–P4.
+#[derive(Clone, Debug)]
+pub struct GamepadSlotClaim {
+    /// 1-based slot (1..=4).
+    pub slot: u8,
+    pub client_id: u64,
+    pub pad_index: u8,
+    pub label: String,
+    pub claimed_at_ms: u64,
+}
+
+/// Per-slot state: each slot owns its own virtual Xbox 360 controller and keyboard-fallback state.
+struct GamepadSlotRuntime {
+    vigem: Option<vigem_client::Xbox360Wired<vigem_client::Client>>,
+    vigem_attached: bool,
+    last_packet: Option<Instant>,
+    has_state: bool,
+    last_error: Option<String>,
+    fallback_keys: HashSet<String>,
+    fallback_buttons: u8,
+}
+
+impl GamepadSlotRuntime {
+    fn new(vigem: Option<vigem_client::Xbox360Wired<vigem_client::Client>>) -> Self {
+        Self {
+            vigem,
+            vigem_attached: false,
+            last_packet: None,
+            has_state: false,
+            last_error: None,
             fallback_keys: HashSet::new(),
             fallback_buttons: 0,
         }
@@ -132,47 +174,52 @@ impl InputState {
 struct GamepadRuntime {
     backend: GamepadBackend,
     reason: String,
-    vigem: Option<vigem_client::Xbox360Wired<vigem_client::Client>>,
-    vigem_attached: bool,
-    last_packet: Option<Instant>,
-    has_state: bool,
-    last_error: Option<String>,
+    slots: [GamepadSlotRuntime; MAX_GAMEPAD_SLOTS],
 }
 
 fn build_gamepad_runtime(mode: GamepadMode) -> GamepadRuntime {
-    let mut vigem_target = None;
+    let mut targets: Vec<Option<vigem_client::Xbox360Wired<vigem_client::Client>>> = Vec::new();
     let (backend, reason) = match mode {
         GamepadMode::Off => (GamepadBackend::Off, "已在启动器设置中关闭手柄输入".to_string()),
         GamepadMode::Keyboard => (GamepadBackend::Keyboard, "已选择键鼠映射模式".to_string()),
-        GamepadMode::Auto | GamepadMode::Vigem => match vigem_client::Client::connect() {
-            Ok(client) => {
-                vigem_target = Some(vigem_client::Xbox360Wired::new(
-                    client,
-                    vigem_client::TargetId::XBOX360_WIRED,
-                ));
+        GamepadMode::Auto | GamepadMode::Vigem => {
+            // One ViGEm client/target per slot so up to four players can receive independent
+            // XInput devices (P1–P4). Connecting four bus handles is cheap when the driver exists.
+            let mut connect_err = None;
+            for _ in 0..MAX_GAMEPAD_SLOTS {
+                match vigem_client::Client::connect() {
+                    Ok(client) => targets.push(Some(vigem_client::Xbox360Wired::new(
+                        client,
+                        vigem_client::TargetId::XBOX360_WIRED,
+                    ))),
+                    Err(e) => {
+                        connect_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if connect_err.is_none() && targets.len() == MAX_GAMEPAD_SLOTS {
                 (
                     GamepadBackend::Vigem,
-                    "ViGEmBus 已就绪：首次收到手柄输入时会插入虚拟 Xbox 360 手柄".to_string(),
+                    "ViGEmBus 已就绪：支持最多 4 个独立虚拟 Xbox 360 手柄（P1–P4），首次收到各槽位输入时插入".to_string(),
                 )
-            }
-            Err(_) => {
+            } else {
+                targets.clear();
                 let why = if mode == GamepadMode::Vigem {
-                    "未检测到 ViGEmBus 驱动，已回退为键鼠映射（安装 ViGEmBus 后重启启动器，或在设置中重新保存）"
+                    "未检测到 ViGEmBus 驱动，已回退为键鼠映射（安装 ViGEmBus 后重启启动器，或在设置中重新保存）；键鼠映射仅响应 P1，多手柄独立控制需要 ViGEmBus"
                 } else {
-                    "未检测到 ViGEmBus 驱动，使用键鼠映射（安装 ViGEmBus 后重启启动器即可启用原生 Xbox 360 手柄）"
+                    "未检测到 ViGEmBus 驱动，使用键鼠映射（仅 P1 映射键鼠；安装 ViGEmBus 后重启启动器即可启用最多 4 个独立 Xbox 360 手柄）"
                 };
                 (GamepadBackend::Keyboard, why.to_string())
             }
-        },
+        }
     };
+    let mut iter = targets.into_iter();
+    let slots = std::array::from_fn(|_| GamepadSlotRuntime::new(iter.next().flatten()));
     GamepadRuntime {
         backend,
         reason,
-        vigem: vigem_target,
-        vigem_attached: false,
-        last_packet: None,
-        has_state: false,
-        last_error: None,
+        slots,
     }
 }
 
@@ -185,9 +232,12 @@ fn build_gamepad_runtime(mode: GamepadMode) -> GamepadRuntime {
 /// * `0x04 mouse_button`: `button u8`, `action u8` (1 = down)
 /// * `0x05 wheel`:        `dx i16le`, `dy i16le` (DOM deltas, +dy = scroll down)
 /// * `0x06 gamepad`:      `flags u8` (bit0 = connected); when connected followed by
-///                        `axes i16le × 4`, `triggers u16le × 2`, `buttons u8 × 17`
+///                        `axes i16le × 4`, `triggers u16le × 2`, `buttons u8 × 17`.
+///                        Legacy single-player record, implicitly slot P1.
+/// * `0x0a gamepad_slotted`: `slot u8` (1..=4 = P1–P4), `flags u8`; same connected payload.
 /// * `0x07 focus`:        no payload
 /// * `0x08 release_all`:  no payload
+/// * `0x09 text`:         `len u16le`, UTF-8 bytes
 pub fn decode_binary_packet(bytes: &[u8]) -> Result<Vec<InputEvent>, &'static str> {
     if bytes.len() < 4 || &bytes[..4] != BINARY_MAGIC {
         return Err("invalid input magic");
@@ -257,36 +307,16 @@ pub fn decode_binary_packet(bytes: &[u8]) -> Result<Vec<InputEvent>, &'static st
             }
             tags::GAMEPAD => {
                 let flags = take(&mut i, 1)?[0];
-                if flags & 1 == 0 {
-                    events.push(InputEvent::Gamepad {
-                        connected: false,
-                        axes: [0.0; 4],
-                        buttons: [0.0; 17],
-                        triggers: [0.0; 2],
-                    });
-                    continue;
+                events.push(decode_gamepad_body(bytes, &mut i, 1, flags)?);
+            }
+            tags::GAMEPAD_SLOTTED => {
+                let head = take(&mut i, 2)?;
+                let slot = head[0];
+                let flags = head[1];
+                if !(1..=MAX_GAMEPAD_SLOTS as u8).contains(&slot) {
+                    return Err("invalid gamepad slot");
                 }
-                let mut axes = [0.0f32; 4];
-                for slot in axes.iter_mut() {
-                    let b = take(&mut i, 2)?;
-                    *slot = (i16::from_le_bytes([b[0], b[1]]) as f32 / 32767.0).clamp(-1.0, 1.0);
-                }
-                let mut triggers = [0.0f32; 2];
-                for slot in triggers.iter_mut() {
-                    let b = take(&mut i, 2)?;
-                    *slot = u16::from_le_bytes([b[0], b[1]]) as f32 / 65535.0;
-                }
-                let mut buttons = [0.0f32; 17];
-                let b = take(&mut i, 17)?;
-                for (slot, raw) in buttons.iter_mut().zip(b.iter()) {
-                    *slot = *raw as f32 / 255.0;
-                }
-                events.push(InputEvent::Gamepad {
-                    connected: true,
-                    axes,
-                    buttons,
-                    triggers,
-                });
+                events.push(decode_gamepad_body(bytes, &mut i, slot, flags)?);
             }
             tags::FOCUS => events.push(InputEvent::Focus),
             tags::RELEASE_ALL => events.push(InputEvent::ReleaseAll),
@@ -306,6 +336,48 @@ pub fn decode_binary_packet(bytes: &[u8]) -> Result<Vec<InputEvent>, &'static st
         }
     }
     Ok(events)
+}
+
+fn decode_gamepad_body(bytes: &[u8], i: &mut usize, slot: u8, flags: u8) -> Result<InputEvent, &'static str> {
+    if flags & 1 == 0 {
+        return Ok(InputEvent::Gamepad {
+            slot,
+            connected: false,
+            axes: [0.0; 4],
+            buttons: [0.0; 17],
+            triggers: [0.0; 2],
+        });
+    }
+    let mut take = |n: usize| -> Result<&[u8], &'static str> {
+        if *i + n > bytes.len() {
+            return Err("truncated input record");
+        }
+        let slice = &bytes[*i..*i + n];
+        *i += n;
+        Ok(slice)
+    };
+    let mut axes = [0.0f32; 4];
+    for axis in axes.iter_mut() {
+        let b = take(2)?;
+        *axis = (i16::from_le_bytes([b[0], b[1]]) as f32 / 32767.0).clamp(-1.0, 1.0);
+    }
+    let mut triggers = [0.0f32; 2];
+    for trigger in triggers.iter_mut() {
+        let b = take(2)?;
+        *trigger = u16::from_le_bytes([b[0], b[1]]) as f32 / 65535.0;
+    }
+    let mut buttons = [0.0f32; 17];
+    let b = take(17)?;
+    for (button, raw) in buttons.iter_mut().zip(b.iter()) {
+        *button = *raw as f32 / 255.0;
+    }
+    Ok(InputEvent::Gamepad {
+        slot,
+        connected: true,
+        axes,
+        buttons,
+        triggers,
+    })
 }
 
 /// Translate one legacy JSON `{"type":"input", ...}` message into an [`InputEvent`].
@@ -370,6 +442,10 @@ pub fn parse_json_input(value: &Value) -> Option<InputEvent> {
         "focus" => Some(InputEvent::Focus),
         "release_all" => Some(InputEvent::ReleaseAll),
         "gamepad" => {
+            let slot = value.get("slot").and_then(Value::as_u64).unwrap_or(1) as u8;
+            if !(1..=MAX_GAMEPAD_SLOTS as u8).contains(&slot) {
+                return None;
+            }
             let connected = value.get("connected").and_then(Value::as_bool).unwrap_or(true);
             let mut axes = [0.0f32; 4];
             if let Some(arr) = value.get("axes").and_then(Value::as_array) {
@@ -402,6 +478,7 @@ pub fn parse_json_input(value: &Value) -> Option<InputEvent> {
                 }
             }
             Some(InputEvent::Gamepad {
+                slot,
                 connected,
                 axes,
                 buttons,
@@ -415,6 +492,7 @@ pub fn parse_json_input(value: &Value) -> Option<InputEvent> {
 pub struct InputController {
     state: Mutex<InputState>,
     gamepad: Mutex<GamepadRuntime>,
+    claims: Mutex<[Option<GamepadSlotClaim>; MAX_GAMEPAD_SLOTS]>,
     rumble_tx: tokio::sync::broadcast::Sender<RumbleState>,
     dry_run: bool,
     started: Instant,
@@ -423,6 +501,7 @@ pub struct InputController {
     keys_injected: AtomicU64,
     mouse_injected: AtomicU64,
     gamepad_packets: AtomicU64,
+    slot_packets: [AtomicU64; MAX_GAMEPAD_SLOTS],
     input_packets: AtomicU64,
     binary_packets: AtomicU64,
     input_events: AtomicU64,
@@ -440,6 +519,7 @@ impl InputController {
         Self {
             state: Mutex::new(InputState::new()),
             gamepad: Mutex::new(build_gamepad_runtime(mode)),
+            claims: Mutex::new(std::array::from_fn(|_| None)),
             rumble_tx,
             dry_run,
             started: Instant::now(),
@@ -448,6 +528,7 @@ impl InputController {
             keys_injected: AtomicU64::new(0),
             mouse_injected: AtomicU64::new(0),
             gamepad_packets: AtomicU64::new(0),
+            slot_packets: std::array::from_fn(|_| AtomicU64::new(0)),
             input_packets: AtomicU64::new(0),
             binary_packets: AtomicU64::new(0),
             input_events: AtomicU64::new(0),
@@ -468,9 +549,9 @@ impl InputController {
     }
 
     /// Re-detect / switch the gamepad backend at runtime (settings change or driver install).
+    /// Slot claims survive a backend switch so browsers keep their P1–P4 identities.
     pub fn set_mode(&self, mode: GamepadMode) {
-        // Release anything currently held and unplug a virtual Xbox controller first.
-        self.release_gamepad(true);
+        self.release_all_gamepads(true);
         let runtime = build_gamepad_runtime(mode);
         *self.gamepad.lock() = runtime;
     }
@@ -488,6 +569,158 @@ impl InputController {
             backend: gp.backend,
             backend_reason: gp.reason.clone(),
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Multi-player gamepad slots (P1–P4)
+    // ------------------------------------------------------------------
+
+    /// Claim (or keep) a controller slot for a browser tab. `requested` is a 1-based slot
+    /// (`Some(1..=4)`); `None` asks the host to auto-assign the lowest free slot.
+    /// Returns the assigned 1-based slot. Re-claiming the same `(client_id, pad_index)` keeps
+    /// its current slot unless a different free slot was explicitly requested.
+    pub fn claim_gamepad_slot(
+        &self,
+        client_id: u64,
+        pad_index: u8,
+        requested: Option<u8>,
+        label: &str,
+    ) -> Result<u8, String> {
+        let label = sanitize_slot_label(label);
+        let now = epoch_ms();
+        let mut claims = self.claims.lock();
+        let existing = claims.iter().position(|c| {
+            matches!(c, Some(x) if x.client_id == client_id && x.pad_index == pad_index)
+        });
+        if let Some(cur) = existing {
+            if requested.is_none() || requested == Some(cur as u8 + 1) {
+                if let Some(c) = claims[cur].as_mut() {
+                    c.label = label;
+                }
+                return Ok(cur as u8 + 1);
+            }
+        }
+        let want_idx = match requested {
+            Some(slot) => {
+                if slot == 0 || slot as usize > MAX_GAMEPAD_SLOTS {
+                    return Err(format!("无效的手柄槽位：P{slot}（可用 P1–P{MAX_GAMEPAD_SLOTS}）"));
+                }
+                let idx = slot as usize - 1;
+                if let Some(owner) = &claims[idx] {
+                    if !(owner.client_id == client_id && owner.pad_index == pad_index) {
+                        return Err(format!("手柄槽位 P{slot} 已被其他玩家占用"));
+                    }
+                }
+                idx
+            }
+            None => (0..MAX_GAMEPAD_SLOTS)
+                .find(|&i| claims[i].is_none() || existing == Some(i))
+                .ok_or_else(|| {
+                    format!("{MAX_GAMEPAD_SLOTS} 个手柄槽位（P1–P{MAX_GAMEPAD_SLOTS}）已全部占用")
+                })?,
+        };
+        let moved_from = existing.filter(|&old| old != want_idx);
+        if let Some(old) = moved_from {
+            claims[old] = None;
+            // Reset the old slot while still holding the claims lock (lock order: claims → gamepad).
+            self.release_gamepad_slot(old, true);
+        }
+        claims[want_idx] = Some(GamepadSlotClaim {
+            slot: want_idx as u8 + 1,
+            client_id,
+            pad_index,
+            label,
+            claimed_at_ms: now,
+        });
+        Ok(want_idx as u8 + 1)
+    }
+
+    pub fn gamepad_claim_for(&self, client_id: u64, pad_index: u8) -> Option<u8> {
+        let claims = self.claims.lock();
+        claims
+            .iter()
+            .flatten()
+            .find(|c| c.client_id == client_id && c.pad_index == pad_index)
+            .map(|c| c.slot)
+    }
+
+    /// Release one browser gamepad's slot (physical disconnect or explicit release).
+    pub fn release_gamepad_claim(&self, client_id: u64, pad_index: u8) -> Option<u8> {
+        let mut claims = self.claims.lock();
+        let idx = claims.iter().position(|c| {
+            matches!(c, Some(x) if x.client_id == client_id && x.pad_index == pad_index)
+        })?;
+        claims[idx] = None;
+        self.release_gamepad_slot(idx, true);
+        Some(idx as u8 + 1)
+    }
+
+    /// Release every slot owned by a disconnected browser session.
+    pub fn release_client_gamepads(&self, client_id: u64) -> Vec<u8> {
+        let mut claims = self.claims.lock();
+        let mut freed = Vec::new();
+        for idx in 0..MAX_GAMEPAD_SLOTS {
+            let owned = matches!(&claims[idx], Some(c) if c.client_id == client_id);
+            if owned {
+                claims[idx] = None;
+                self.release_gamepad_slot(idx, true);
+                freed.push(idx as u8 + 1);
+            }
+        }
+        freed
+    }
+
+    /// Auto-heal a missing claim when a slotted packet arrives (e.g. after a claim race).
+    /// Returns false when another browser owns `slot` and this packet must be ignored.
+    fn ensure_gamepad_slot_owner(&self, slot: u8, client_id: Option<u64>) -> bool {
+        let Some(cid) = client_id else {
+            // Legacy / direct API clients without a session id keep pre-multiplayer behavior.
+            return true;
+        };
+        if slot == 0 || slot as usize > MAX_GAMEPAD_SLOTS {
+            return false;
+        }
+        let idx = slot as usize - 1;
+        let mut claims = self.claims.lock();
+        match &claims[idx] {
+            Some(c) => c.client_id == cid,
+            None => {
+                claims[idx] = Some(GamepadSlotClaim {
+                    slot,
+                    client_id: cid,
+                    pad_index: slot - 1,
+                    label: "手柄".to_string(),
+                    claimed_at_ms: epoch_ms(),
+                });
+                true
+            }
+        }
+    }
+
+    /// Slot overview for `/api/status`, the Native GUI and Host Hub.
+    pub fn gamepad_slots_json(&self) -> Vec<Value> {
+        let claims = self.claims.lock().clone();
+        let gp = self.gamepad.lock();
+        (0..MAX_GAMEPAD_SLOTS)
+            .map(|idx| {
+                let claim = claims[idx].as_ref();
+                let slot = &gp.slots[idx];
+                json!({
+                    "slot": idx + 1,
+                    "name": format!("P{}", idx + 1),
+                    "occupied": claim.is_some(),
+                    "client_id": claim.map(|c| c.client_id),
+                    "pad_index": claim.map(|c| c.pad_index),
+                    "label": claim.map(|c| c.label.clone()).unwrap_or_default(),
+                    "claimed_at_ms": claim.map(|c| c.claimed_at_ms),
+                    "attached": slot.vigem_attached,
+                    "active": slot.has_state,
+                    "packets": self.slot_packets[idx].load(Ordering::Relaxed),
+                    "last_packet_age_ms": slot.last_packet.map(|t| t.elapsed().as_millis() as u64),
+                    "error": slot.last_error,
+                })
+            })
+            .collect()
     }
 
     // ------------------------------------------------------------------
@@ -673,17 +906,37 @@ impl InputController {
 
     /// Handle one legacy `{"type":"input", ...}` JSON message from the browser client.
     pub fn handle_message(&self, value: &Value, geometry: &TargetGeometry) {
+        self.handle_message_for_client(value, geometry, None);
+    }
+
+    /// JSON input bound to a specific browser session (used for per-client gamepad ownership).
+    pub fn handle_message_for_client(
+        &self,
+        value: &Value,
+        geometry: &TargetGeometry,
+        client_id: Option<u64>,
+    ) {
         let Some(event) = parse_json_input(value) else {
             return;
         };
         self.input_packets.fetch_add(1, Ordering::Relaxed);
         self.input_events.fetch_add(1, Ordering::Relaxed);
-        self.handle_events(&[event], geometry);
+        self.handle_events_for_client(&[event], geometry, client_id);
     }
 
     /// Handle one binary `LUI1` packet. A single packet is decoded and injected as one
     /// batch, so e.g. `key down + key up` only performs one `SendInput` call.
     pub fn handle_binary(&self, bytes: &[u8], geometry: &TargetGeometry) {
+        self.handle_binary_for_client(bytes, geometry, None);
+    }
+
+    /// Binary `LUI1` packet bound to a browser session, enforcing per-client gamepad slots.
+    pub fn handle_binary_for_client(
+        &self,
+        bytes: &[u8],
+        geometry: &TargetGeometry,
+        client_id: Option<u64>,
+    ) {
         self.binary_packets.fetch_add(1, Ordering::Relaxed);
         self.input_packets.fetch_add(1, Ordering::Relaxed);
         let events = match decode_binary_packet(bytes) {
@@ -694,7 +947,7 @@ impl InputController {
             return;
         }
         self.input_events.fetch_add(events.len() as u64, Ordering::Relaxed);
-        self.handle_events(&events, geometry);
+        self.handle_events_for_client(&events, geometry, client_id);
     }
 
     /// Handle one Unicode text payload (clipboard paste / hub text box / `kind:"text"`).
@@ -711,6 +964,15 @@ impl InputController {
     /// Apply a decoded batch in order, coalescing all keyboard / mouse work into one
     /// `SendInput` submission at the end of the batch.
     pub fn handle_events(&self, events: &[InputEvent], geometry: &TargetGeometry) {
+        self.handle_events_for_client(events, geometry, None);
+    }
+
+    fn handle_events_for_client(
+        &self,
+        events: &[InputEvent],
+        geometry: &TargetGeometry,
+        client_id: Option<u64>,
+    ) {
         if events.is_empty() {
             return;
         }
@@ -768,13 +1030,21 @@ impl InputController {
                     self.release_all();
                 }
                 InputEvent::Gamepad {
+                    slot,
                     connected,
                     axes,
                     buttons,
                     triggers,
                 } => {
+                    let slot = *slot;
+                    if slot == 0
+                        || slot as usize > MAX_GAMEPAD_SLOTS
+                        || !self.ensure_gamepad_slot_owner(slot, client_id)
+                    {
+                        continue;
+                    }
                     self.flush_inputs(&mut pending);
-                    self.apply_gamepad(*connected, axes, buttons, triggers, geometry);
+                    self.apply_gamepad(slot, *connected, axes, buttons, triggers, geometry);
                 }
                 InputEvent::Text(text) => {
                     self.flush_inputs(&mut pending);
@@ -792,19 +1062,25 @@ impl InputController {
 
     fn apply_gamepad(
         &self,
+        slot: u8,
         connected: bool,
         axes: &[f32; 4],
         buttons: &[f32; 17],
         triggers: &[f32; 2],
         geometry: &TargetGeometry,
     ) {
+        if slot == 0 || slot as usize > MAX_GAMEPAD_SLOTS {
+            return;
+        }
+        let idx = slot as usize - 1;
         let backend = self.gamepad.lock().backend;
         if backend == GamepadBackend::Off {
             return;
         }
         self.gamepad_packets.fetch_add(1, Ordering::Relaxed);
+        self.slot_packets[idx].fetch_add(1, Ordering::Relaxed);
         if !connected {
-            self.release_gamepad(false);
+            self.release_gamepad_slot(idx, false);
             return;
         }
 
@@ -812,24 +1088,29 @@ impl InputController {
         match backend {
             GamepadBackend::Vigem => {
                 let mut gp = self.gamepad.lock();
-                gp.last_packet = Some(now);
-                gp.has_state = true;
-                if gp.vigem.is_none() {
+                let gs = &mut gp.slots[idx];
+                gs.last_packet = Some(now);
+                gs.has_state = true;
+                if gs.vigem.is_none() {
                     return;
                 }
                 let report = build_x360_report(axes, buttons, triggers);
-                if !gp.vigem_attached {
+                if !gs.vigem_attached {
                     let mut attached_now = false;
-                    if let Some(target) = gp.vigem.as_mut() {
+                    let mut plugin_error = None;
+                    if let Some(target) = gs.vigem.as_mut() {
                         match target.plugin() {
                             Ok(()) => {
                                 let _ = target.wait_ready();
                                 attached_now = true;
-                                // Forward rumble packets from the virtual controller to browsers.
+                                // Forward rumble packets from this slot's virtual controller to
+                                // browsers; the browser matches `slot` to the owning gamepad.
                                 if let Ok(notif) = target.request_notification() {
                                     let tx = self.rumble_tx.clone();
+                                    let slot_no = slot;
                                     notif.spawn_thread(move |_, n: vigem_client::XNotification| {
                                         let _ = tx.send(RumbleState {
+                                            slot: slot_no,
                                             left: n.large_motor as f32 / 255.0,
                                             right: n.small_motor as f32 / 255.0,
                                         });
@@ -837,21 +1118,25 @@ impl InputController {
                                 }
                             }
                             Err(e) => {
-                                gp.last_error = Some(format!("插入虚拟手柄失败：{:?}", e));
-                                return;
+                                plugin_error = Some(format!("P{slot} 插入虚拟手柄失败：{:?}", e));
                             }
                         }
                     }
+                    if let Some(err) = plugin_error {
+                        gs.last_error = Some(err);
+                        return;
+                    }
                     if attached_now {
-                        gp.vigem_attached = true;
+                        gs.vigem_attached = true;
+                        gs.last_error = None;
                     }
                 }
-                if let Some(target) = gp.vigem.as_mut() {
+                if let Some(target) = gs.vigem.as_mut() {
                     if let Err(e) = target.update(&report) {
                         // The device may still be enumerating right after plug-in; retry once.
                         std::thread::sleep(Duration::from_millis(15));
                         if let Err(e2) = target.update(&report) {
-                            gp.last_error = Some(format!("更新虚拟手柄失败：{:?}", e2));
+                            gs.last_error = Some(format!("P{slot} 更新虚拟手柄失败：{:?}", e2));
                         } else {
                             let _ = e;
                         }
@@ -859,16 +1144,16 @@ impl InputController {
                 }
             }
             GamepadBackend::Keyboard => {
-                let mut gp = self.gamepad.lock();
-                let dt = gp
-                    .last_packet
-                    .map(|t| now.duration_since(t).as_secs_f32())
-                    .unwrap_or(1.0 / 60.0)
-                    .clamp(0.004, 0.1);
-                gp.last_packet = Some(now);
-                gp.has_state = true;
-                drop(gp);
-
+                // Keyboard/mouse fallback is inherently single-player: only P1 maps onto
+                // keys/mouse. P2–P4 still track their virtual state and packet counters so
+                // the host UI can show them, but do not steal P1's keyboard.
+                if slot != 1 {
+                    let mut gp = self.gamepad.lock();
+                    let gs = &mut gp.slots[idx];
+                    gs.last_packet = Some(now);
+                    gs.has_state = true;
+                    return;
+                }
                 // Build the desired fallback state.
                 let mut desired: HashSet<&'static str> = HashSet::new();
                 let dz = |v: f32| -> f32 {
@@ -893,7 +1178,7 @@ impl InputController {
                 if lx > 0.3 {
                     desired.insert("KeyD");
                 }
-                let held = |idx: usize| buttons.get(idx).copied().unwrap_or(0.0) > 0.5;
+                let held = |btn: usize| buttons.get(btn).copied().unwrap_or(0.0) > 0.5;
                 if held(12) {
                     desired.insert("ArrowUp");
                 }
@@ -952,168 +1237,216 @@ impl InputController {
                 let rx = dz(axes[2]);
                 let ry = dz(axes[3]);
 
-                self.focus_target(geometry);
+                let (dt, to_release, to_press, changed_down, changed_up) = {
+                    let mut gp = self.gamepad.lock();
+                    let gs = &mut gp.slots[0];
+                    let dt = gs
+                        .last_packet
+                        .map(|t| now.duration_since(t).as_secs_f32())
+                        .unwrap_or(1.0 / 60.0)
+                        .clamp(0.004, 0.1);
+                    gs.last_packet = Some(now);
+                    gs.has_state = true;
+                    let to_release: Vec<String> = gs
+                        .fallback_keys
+                        .iter()
+                        .filter(|k| !desired.contains(k.as_str()))
+                        .cloned()
+                        .collect();
+                    for k in &to_release {
+                        gs.fallback_keys.remove(k);
+                    }
+                    let mut to_press: Vec<String> = Vec::new();
+                    for k in &desired {
+                        if !gs.fallback_keys.contains(*k) {
+                            gs.fallback_keys.insert((*k).to_string());
+                            to_press.push((*k).to_string());
+                        }
+                    }
+                    let changed_down = desired_mouse & !gs.fallback_buttons;
+                    let changed_up = gs.fallback_buttons & !desired_mouse;
+                    gs.fallback_buttons = desired_mouse;
+                    (dt, to_release, to_press, changed_down, changed_up)
+                };
 
+                self.focus_target(geometry);
                 let mut pending: Vec<INPUT> = Vec::with_capacity(8);
-                let mut st = self.state.lock();
-                // Key diff
-                let to_release: Vec<String> = st
-                    .fallback_keys
-                    .iter()
-                    .filter(|k| !desired.contains(k.as_str()))
-                    .cloned()
-                    .collect();
                 for k in to_release {
-                    st.fallback_keys.remove(&k);
                     self.send_key_code(&mut pending, &k, false);
                 }
-                for k in &desired {
-                    if !st.fallback_keys.contains(*k) {
-                        st.fallback_keys.insert((*k).to_string());
-                        self.send_key_code(&mut pending, k, true);
-                    }
+                for k in to_press {
+                    self.send_key_code(&mut pending, &k, true);
                 }
-                // Mouse button diff
-                let changed_down = desired_mouse & !st.fallback_buttons;
-                let changed_up = st.fallback_buttons & !desired_mouse;
                 for b in 0..3u8 {
                     let bit = 1 << b;
                     if changed_up & bit != 0 {
                         let (flag, xdata) = state_button_flag(b, false);
                         self.push_mouse_raw(&mut pending, 0, 0, xdata, flag);
-                        st.fallback_buttons &= !bit;
                     }
                     if changed_down & bit != 0 {
                         let (flag, xdata) = state_button_flag(b, true);
                         self.push_mouse_raw(&mut pending, 0, 0, xdata, flag);
-                        st.fallback_buttons |= bit;
                     }
                 }
                 // Right stick -> relative mouse. Scale by packet delta time.
                 if rx != 0.0 || ry != 0.0 {
                     let dx = rx * 1500.0 * dt;
                     let dy = ry * 1100.0 * dt;
+                    let mut st = self.state.lock();
                     self.inject_relative_pixels(&mut st, &mut pending, dx as f64, dy as f64);
                 }
-                drop(st);
                 self.flush_inputs(&mut pending);
             }
             GamepadBackend::Off => {}
         }
     }
 
-    /// Release every key and button currently held by any client and neutralize gamepad state.
-    pub fn release_all(&self) {
-        {
-            let mut st = self.state.lock();
-            let mut pending: Vec<INPUT> = Vec::new();
-            let keys: Vec<String> = st.pressed_keys.drain().collect();
-            for k in keys {
-                self.send_key_code(&mut pending, &k, false);
-            }
-            let fb: Vec<String> = st.fallback_keys.drain().collect();
-            for k in fb {
-                self.send_key_code(&mut pending, &k, false);
-            }
-            for b in 0..5u8 {
-                let bit = 1u8 << b;
-                if st.pressed_buttons & bit != 0 {
-                    self.inject_mouse_button(&mut st, &mut pending, b, false);
-                }
-                if st.fallback_buttons & bit != 0 {
-                    let (flag, xdata) = state_button_flag(b, false);
-                    self.push_mouse_raw(&mut pending, 0, 0, xdata, flag);
-                }
-            }
-            st.pressed_buttons = 0;
-            st.fallback_buttons = 0;
-            st.mouse_frac = (0.0, 0.0);
-            self.flush_inputs(&mut pending);
+    /// Release keyboard/mouse state shared by all clients (and reset mouse sub-pixel state).
+    fn release_shared_inputs(&self) {
+        let mut st = self.state.lock();
+        let mut pending: Vec<INPUT> = Vec::new();
+        let keys: Vec<String> = st.pressed_keys.drain().collect();
+        for k in keys {
+            self.send_key_code(&mut pending, &k, false);
         }
-        let mut gp = self.gamepad.lock();
-        let attached = gp.vigem_attached;
-        let has_state = gp.has_state;
-        if attached && has_state {
-            if let Some(target) = gp.vigem.as_mut() {
-                let neutral = vigem_client::XGamepad::default();
-                let _ = target.update(&neutral);
+        for b in 0..5u8 {
+            let bit = 1u8 << b;
+            if st.pressed_buttons & bit != 0 {
+                self.inject_mouse_button(&mut st, &mut pending, b, false);
             }
         }
-        gp.has_state = false;
-        gp.last_packet = None;
+        st.pressed_buttons = 0;
+        st.mouse_frac = (0.0, 0.0);
+        self.flush_inputs(&mut pending);
     }
 
-    fn release_gamepad(&self, unplug: bool) {
-        // Release fallback keys/buttons.
-        {
-            let mut st = self.state.lock();
+    /// Neutralize and optionally unplug one slot's virtual controller (1-based slot index-1).
+    /// Releases any keyboard/mouse events that slot's fallback mapping was holding.
+    fn release_gamepad_slot(&self, idx: usize, unplug: bool) {
+        if idx >= MAX_GAMEPAD_SLOTS {
+            return;
+        }
+        let (fb_keys, fb_buttons) = {
+            let mut gp = self.gamepad.lock();
+            let gs = &mut gp.slots[idx];
+            let keys: Vec<String> = gs.fallback_keys.drain().collect();
+            let buttons = gs.fallback_buttons;
+            gs.fallback_buttons = 0;
+            (keys, buttons)
+        };
+        if !fb_keys.is_empty() || fb_buttons != 0 {
             let mut pending: Vec<INPUT> = Vec::new();
-            let fb: Vec<String> = st.fallback_keys.drain().collect();
-            for k in fb {
+            for k in fb_keys {
                 self.send_key_code(&mut pending, &k, false);
             }
             for b in 0..5u8 {
-                if st.fallback_buttons & (1u8 << b) != 0 {
+                if fb_buttons & (1u8 << b) != 0 {
                     let (flag, xdata) = state_button_flag(b, false);
                     self.push_mouse_raw(&mut pending, 0, 0, xdata, flag);
                 }
             }
-            st.fallback_buttons = 0;
             self.flush_inputs(&mut pending);
         }
         let mut gp = self.gamepad.lock();
-        let attached = gp.vigem_attached;
-        if attached {
-            if let Some(target) = gp.vigem.as_mut() {
+        let gs = &mut gp.slots[idx];
+        if gs.vigem_attached && gs.has_state {
+            if let Some(target) = gs.vigem.as_mut() {
                 let neutral = vigem_client::XGamepad::default();
                 let _ = target.update(&neutral);
             }
         }
-        gp.has_state = false;
+        gs.has_state = false;
         if unplug {
-            if attached {
-                if let Some(target) = gp.vigem.as_mut() {
+            if gs.vigem_attached {
+                if let Some(target) = gs.vigem.as_mut() {
                     let _ = target.unplug();
                 }
             }
-            gp.vigem_attached = false;
-            gp.last_packet = None;
+            gs.vigem_attached = false;
+            gs.last_packet = None;
         }
     }
 
-    /// Called by the housekeeping task to clear stale gamepad state.
+    /// Release fallback keys and neutralize every active slot without dropping claims/virtual pads.
+    fn release_all_gamepads(&self, unplug: bool) {
+        for idx in 0..MAX_GAMEPAD_SLOTS {
+            self.release_gamepad_slot(idx, unplug);
+        }
+    }
+
+    /// Release every key / mouse button currently held and neutralize all gamepads (keeps claims).
+    pub fn release_all(&self) {
+        self.release_shared_inputs();
+        self.release_all_gamepads(false);
+    }
+
+    /// Called by the housekeeping task to clear stale gamepad state without touching live slots.
     pub fn housekeeping(&self) {
-        let should_neutral = {
+        let now = Instant::now();
+        let (neutral, unplug) = {
             let gp = self.gamepad.lock();
-            gp.has_state
-                && gp
+            let mut neutral = Vec::new();
+            let mut unplug = Vec::new();
+            for idx in 0..MAX_GAMEPAD_SLOTS {
+                let gs = &gp.slots[idx];
+                let stale_state = gs
                     .last_packet
-                    .map(|t| t.elapsed() > Duration::from_millis(1500))
-                    .unwrap_or(true)
-        };
-        if should_neutral {
-            self.release_gamepad(false);
-        }
-        let should_unplug = {
-            let gp = self.gamepad.lock();
-            gp.vigem_attached
-                && gp
+                    .map(|t| now.duration_since(t) > Duration::from_millis(1500))
+                    .unwrap_or(true);
+                let stale_device = gs
                     .last_packet
-                    .map(|t| t.elapsed() > Duration::from_secs(25))
-                    .unwrap_or(true)
-        };
-        if should_unplug {
-            let mut gp = self.gamepad.lock();
-            if let Some(target) = gp.vigem.as_mut() {
-                let _ = target.unplug();
+                    .map(|t| now.duration_since(t) > Duration::from_secs(25))
+                    .unwrap_or(true);
+                if gs.has_state && stale_state {
+                    neutral.push(idx);
+                } else if gs.vigem_attached && stale_device {
+                    unplug.push(idx);
+                }
             }
-            gp.vigem_attached = false;
+            (neutral, unplug)
+        };
+        for idx in neutral {
+            self.release_gamepad_slot(idx, false);
+        }
+        for idx in unplug {
+            self.release_gamepad_slot(idx, true);
         }
     }
 
+    /// Global reset (host shutdown / kick everyone): drop all slots, unplug virtual pads and
+    /// release every held key.
     pub fn on_client_disconnect(&self) {
-        self.release_all();
-        self.release_gamepad(true);
+        self.release_shared_inputs();
+        self.claims.lock().fill(None);
+        self.release_all_gamepads(true);
+    }
+
+    /// Per-session disconnect: release shared held keys and only this client's controller slots.
+    /// Controllers owned by other players stay connected and keep their state.
+    pub fn on_client_disconnect_for(&self, client_id: u64) {
+        self.release_shared_inputs();
+        let _ = self.release_client_gamepads(client_id);
+    }
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn sanitize_slot_label(label: &str) -> String {
+    let cleaned: String = label
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(48)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "手柄".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -1255,11 +1588,13 @@ mod tests {
         assert_eq!(events.len(), 1);
         match &events[0] {
             InputEvent::Gamepad {
+                slot,
                 connected,
                 axes,
                 buttons,
                 triggers,
             } => {
+                assert_eq!(*slot, 1);
                 assert!(*connected);
                 assert!((axes[0] - 0.5).abs() < 0.001);
                 assert!((axes[1] + 1.0).abs() < 0.001);
@@ -1376,5 +1711,144 @@ mod tests {
         assert_eq!(m.keys_injected, 1);
         assert_eq!(m.mouse_injected, 3);
         assert_eq!(m.sendinput_batches, 4);
+    }
+
+    fn slotted_gamepad_packet(
+        slot: u8,
+        connected: bool,
+        axes: [f32; 4],
+        triggers: [f32; 2],
+        buttons: [u8; 17],
+    ) -> Vec<u8> {
+        let mut p = BINARY_MAGIC.to_vec();
+        p.extend_from_slice(&[tags::GAMEPAD_SLOTTED, slot, u8::from(connected)]);
+        if connected {
+            for a in axes {
+                p.extend_from_slice(&((a * 32767.0).round() as i16).to_le_bytes());
+            }
+            for t in triggers {
+                p.extend_from_slice(&((t * 65535.0).round() as u16).to_le_bytes());
+            }
+            p.extend_from_slice(&buttons);
+        }
+        p
+    }
+
+    #[test]
+    fn slotted_gamepad_record_decodes_slot_and_rejects_invalid() {
+        let mut buttons = [0u8; 17];
+        buttons[0] = 255;
+        let p = slotted_gamepad_packet(3, true, [0.5, -0.5, 0.0, 0.25], [0.4, 0.7], buttons);
+        let events = decode_binary_packet(&p).expect("decodes");
+        match &events[0] {
+            InputEvent::Gamepad {
+                slot,
+                connected,
+                axes,
+                buttons,
+                triggers,
+            } => {
+                assert_eq!(*slot, 3);
+                assert!(*connected);
+                assert!((axes[0] - 0.5).abs() < 0.001);
+                assert!((axes[1] + 0.5).abs() < 0.001);
+                assert!((triggers[1] - 0.7).abs() < 0.001);
+                assert_eq!(buttons[0], 1.0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let disconnect = decode_binary_packet(&packet(&[tags::GAMEPAD_SLOTTED, 4, 0])).expect("decodes");
+        assert!(matches!(
+            disconnect.as_slice(),
+            [InputEvent::Gamepad { slot: 4, connected: false, .. }]
+        ));
+        // Slot 0 and slot 5 are outside P1–P4 and must be rejected.
+        assert!(decode_binary_packet(&packet(&[tags::GAMEPAD_SLOTTED, 0, 0])).is_err());
+        assert!(decode_binary_packet(&packet(&[tags::GAMEPAD_SLOTTED, 5, 0])).is_err());
+        // JSON fallback accepts an explicit slot and rejects invalid ones.
+        let js = parse_json_input(&serde_json::json!({"kind":"gamepad","slot":2,"connected":true})).expect("parses");
+        assert!(matches!(js, InputEvent::Gamepad { slot: 2, .. }));
+        assert!(parse_json_input(&serde_json::json!({"kind":"gamepad","slot":9,"connected":true})).is_none());
+    }
+
+    #[test]
+    fn gamepad_slots_assign_auto_switch_and_release_independently() {
+        let input = InputController::with_dry_run(GamepadMode::Keyboard, true);
+        assert_eq!(input.claim_gamepad_slot(101, 0, None, "Xbox 手柄").unwrap(), 1);
+        assert_eq!(input.claim_gamepad_slot(202, 0, None, "DualSense").unwrap(), 2);
+        // Re-claiming auto keeps the existing slot.
+        assert_eq!(input.claim_gamepad_slot(101, 0, None, "Xbox 手柄").unwrap(), 1);
+        // Asking for an occupied slot fails and leaves the old claim intact.
+        let err = input.claim_gamepad_slot(101, 0, Some(2), "Xbox 手柄").unwrap_err();
+        assert!(err.contains("P2") && err.contains("占用"), "{err}");
+        assert_eq!(input.gamepad_claim_for(101, 0), Some(1));
+        // Moving to a free slot works and frees the old slot.
+        assert_eq!(input.claim_gamepad_slot(101, 0, Some(3), "Xbox 手柄").unwrap(), 3);
+        assert_eq!(input.gamepad_claim_for(101, 0), Some(3));
+        // Another client can auto-assign the freed P1, then P4 is the last free slot.
+        assert_eq!(input.claim_gamepad_slot(303, 0, None, "Switch Pro").unwrap(), 1);
+        assert_eq!(input.claim_gamepad_slot(404, 0, None, "手柄 4").unwrap(), 4);
+        let full = input.claim_gamepad_slot(505, 0, None, "第五个").unwrap_err();
+        assert!(full.contains("全部占用"), "{full}");
+        // Slots snapshot is 1-based and reflects owners.
+        let slots = input.gamepad_slots_json();
+        assert_eq!(slots.len(), 4);
+        assert_eq!(slots[0]["slot"], 1);
+        assert_eq!(slots[0]["occupied"], true);
+        assert_eq!(slots[0]["client_id"], 303);
+        assert_eq!(slots[2]["client_id"], 101);
+        // Disconnecting one client frees only its slots.
+        let freed = input.release_client_gamepads(202);
+        assert_eq!(freed, vec![2]);
+        assert_eq!(input.gamepad_claim_for(202, 0), None);
+        assert_eq!(input.gamepad_claim_for(101, 0), Some(3));
+        assert_eq!(input.claim_gamepad_slot(505, 0, None, "第五个").unwrap(), 2);
+        // Explicit gateway/off mode rebuilds keep ownership claims.
+        input.set_mode(GamepadMode::Off);
+        assert_eq!(input.gamepad_claim_for(101, 0), Some(3));
+        input.set_mode(GamepadMode::Keyboard);
+        assert_eq!(input.gamepad_claim_for(505, 0), Some(2));
+    }
+
+    #[test]
+    fn slotted_gamepad_packets_are_isolated_per_browser_and_slot() {
+        let input = InputController::with_dry_run(GamepadMode::Keyboard, true);
+        let geom = test_geometry();
+        let a = input.claim_gamepad_slot(11, 0, None, "P1 手柄").unwrap();
+        let b = input.claim_gamepad_slot(22, 0, None, "P2 手柄").unwrap();
+        assert_eq!((a, b), (1, 2));
+        let mut buttons = [0u8; 17];
+        buttons[0] = 255;
+        buttons[12] = 255;
+        // Client 22 tries to drive slot 1 (owned by client 11): must be ignored.
+        let spoof = slotted_gamepad_packet(1, true, [0.0, -1.0, 0.0, 0.0], [0.0, 0.9], buttons);
+        input.handle_binary_for_client(&spoof, &geom, Some(22));
+        assert_eq!(input.metrics().gamepad_packets, 0);
+        assert_eq!(input.metrics().keys_injected, 0);
+        // Client 22 drives its own P2: counted, but keyboard fallback only maps P1.
+        let p2 = slotted_gamepad_packet(2, true, [0.0, -1.0, 0.0, 0.0], [0.0, 0.9], buttons);
+        input.handle_binary_for_client(&p2, &geom, Some(22));
+        let m = input.metrics();
+        assert_eq!(m.gamepad_packets, 1);
+        assert_eq!(m.keys_injected, 0);
+        let slots = input.gamepad_slots_json();
+        assert_eq!(slots[1]["packets"], 1);
+        assert_eq!(slots[0]["packets"], 0);
+        // Client 11 drives P1: mapped to keys/mouse in one batch.
+        let p1 = slotted_gamepad_packet(1, true, [0.0, -1.0, 0.0, 0.0], [0.0, 0.9], buttons);
+        input.handle_binary_for_client(&p1, &geom, Some(11));
+        let m = input.metrics();
+        assert_eq!(m.gamepad_packets, 2);
+        assert_eq!(m.keys_injected, 3);
+        assert_eq!(m.mouse_injected, 1);
+        // Disconnect client 11: its slot is released and keys are released; P2 claim remains.
+        input.on_client_disconnect_for(11);
+        assert_eq!(input.gamepad_claim_for(11, 0), None);
+        assert_eq!(input.gamepad_claim_for(22, 0), Some(2));
+        // Client 33 now gets the freed P1 automatically.
+        assert_eq!(input.claim_gamepad_slot(33, 0, None, "新 P1").unwrap(), 1);
+        // Explicit release frees P2 and drops ownership.
+        assert_eq!(input.release_gamepad_claim(22, 0), Some(2));
+        assert_eq!(input.claim_gamepad_slot(33, 1, None, "同浏览器第二只手柄").unwrap(), 2);
     }
 }

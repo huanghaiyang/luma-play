@@ -2292,9 +2292,72 @@ impl LauncherApp {
                 stat_tile(ui, tile_w, "手柄数据包", &format_count(metrics.gamepad_packets), C_ACCENT_LIGHT);
             });
             ui.add_space(12.0);
+            let slots = self.state.input.gamepad_slots_json();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("多玩家手柄槽位").size(12.0).strong().color(C_TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new("最多 4 个独立虚拟手柄（需 ViGEmBus）").size(10.5).color(C_MUTED_2));
+                });
+            });
+            ui.add_space(6.0);
+            let slot_gap = 6.0;
+            let slot_w = ((ui.available_width() - slot_gap * 3.0) / 4.0).floor();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = slot_gap;
+                for s in &slots {
+                    let slot_no = s["slot"].as_u64().unwrap_or(0);
+                    let occupied = s["occupied"].as_bool().unwrap_or(false);
+                    let active = s["active"].as_bool().unwrap_or(false);
+                    let attached = s["attached"].as_bool().unwrap_or(false);
+                    let label = s["label"].as_str().unwrap_or("");
+                    let packets = s["packets"].as_u64().unwrap_or(0);
+                    let err = s["error"].as_str().unwrap_or("");
+                    let (fg, dot) = if occupied && active && err.is_empty() {
+                        (C_TEXT, C_OK)
+                    } else if occupied {
+                        (C_TEXT, C_ACCENT_LIGHT)
+                    } else {
+                        (C_MUTED_2, C_MUTED_2)
+                    };
+                    Frame::NONE
+                        .fill(C_INPUT)
+                        .stroke(Stroke::new(1.0, if active { rgba(C_OK.r(), C_OK.g(), C_OK.b(), 90) } else { C_LINE_SOFT }))
+                        .corner_radius(rounded(9))
+                        .inner_margin(Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.set_min_width(slot_w - 16.0);
+                            ui.set_max_width(slot_w - 16.0);
+                            ui.horizontal(|ui| {
+                                let (d, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+                                ui.painter().circle_filled(d.center(), 3.0, dot);
+                                ui.label(RichText::new(format!("P{slot_no}")).size(11.5).strong().color(C_TEXT));
+                                if attached {
+                                    ui.label(RichText::new("虚拟").size(9.5).color(C_OK));
+                                }
+                            });
+                            let short: String = if occupied {
+                                if label.is_empty() || label == "手柄" { "已占用".to_string() } else { truncate_chars(label, 9) }
+                            } else {
+                                "空闲".to_string()
+                            };
+                            ui.label(RichText::new(short).size(10.5).color(fg));
+                            let status = if !err.is_empty() {
+                                "错误".to_string()
+                            } else if active {
+                                format!("活跃 · {} 包", format_count(packets))
+                            } else if occupied {
+                                format!("待命 · {} 包", format_count(packets))
+                            } else {
+                                "等待玩家".to_string()
+                            };
+                            ui.label(RichText::new(status).size(9.5).color(if !err.is_empty() { C_WARN } else { C_MUTED_2 }));
+                        });
+                }
+            });
+            ui.add_space(12.0);
             if backend == GamepadBackend::Vigem {
                 ui.label(
-                    RichText::new("原生 XInput 手柄已启用：浏览器手柄的按键、扳机与双摇杆会直接映射为虚拟 Xbox 360 手柄。")
+                    RichText::new("原生 XInput 手柄已启用：每个槽位（P1–P4）对应一个独立虚拟 Xbox 360 手柄；多台浏览器或同一浏览器接入多个手柄可分别控制不同玩家，震动反馈按槽位独立回传。")
                         .size(12.0)
                         .color(C_MUTED),
                 );
@@ -3229,6 +3292,15 @@ fn nav_item(ui: &mut Ui, selected: bool, label: &str, icon: NavIcon, trailing: &
         );
     }
     resp
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn stat_tile(ui: &mut Ui, width: f32, label: &str, value: &str, color: Color32) {

@@ -504,6 +504,18 @@
         <section class="hub-section">
           <h4><svg><use href="#i-gamepad"/></svg> 手柄调校与震动</h4>
           <div class="field">
+            <div class="field-head"><label for="hub-gp-slot">我的玩家槽位（多手柄）</label><span id="hub-gp-slot-hint">偏好 自动分配</span></div>
+            <select id="hub-gp-slot">
+              <option value="auto">自动分配（推荐）</option>
+              <option value="1">P1 · 玩家 1</option>
+              <option value="2">P2 · 玩家 2</option>
+              <option value="3">P3 · 玩家 3</option>
+              <option value="4">P4 · 玩家 4</option>
+            </select>
+            <p class="field-hint">每台浏览器或同一浏览器接入的每个手柄都会在主机占用独立槽位（P1–P4）。主机安装 ViGEmBus 后，每个槽位对应一个独立虚拟 Xbox 360 手柄，可本地双人 / 多人合作。</p>
+          </div>
+          <div id="hub-gp-slots" class="gp-slot-grid" aria-live="polite"></div>
+          <div class="field">
             <div class="field-head"><label for="hub-gp-dz">摇杆死区</label><span id="hub-gp-dz-val">0.08</span></div>
             <input id="hub-gp-dz" type="range" min="0" max="0.4" step="0.01" value="0.08">
           </div>
