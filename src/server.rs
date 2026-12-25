@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +28,7 @@ use crate::winutil;
 
 const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
+const OPUS_DECODER_JS: &str = include_str!("../web/vendor/opus-decoder.min.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 const FAVICON_SVG: &str = include_str!("../web/favicon.svg");
 const MANIFEST: &str = include_str!("../web/manifest.webmanifest");
@@ -40,6 +41,7 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/assets/app.js", get(app_js))
+        .route("/assets/opus-decoder.min.js", get(opus_decoder_js))
         .route("/assets/style.css", get(style_css))
         .route("/favicon.svg", get(favicon))
         .route("/manifest.webmanifest", get(manifest))
@@ -50,6 +52,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/connect", get(api_connect))
         .route("/api/status", get(api_status))
         .route("/api/audio", get(api_audio).post(api_audio_control))
+        .route("/api/wol", get(api_wol_info).post(api_wol_send))
         .route("/api/games", get(api_games).post(api_add_game))
         .route("/api/games/{id}", patch(api_update_game).delete(api_delete_game))
         .route("/api/games/{id}/launch", post(api_launch_game))
@@ -97,6 +100,9 @@ async fn index() -> Response {
 }
 async fn app_js() -> Response {
     asset_response(APP_JS, "application/javascript; charset=utf-8")
+}
+async fn opus_decoder_js() -> Response {
+    asset_response(OPUS_DECODER_JS, "application/javascript; charset=utf-8")
 }
 async fn style_css() -> Response {
     asset_response(STYLE_CSS, "text/css; charset=utf-8")
@@ -241,6 +247,89 @@ async fn api_audio_control(
     match state.audio.handle_control(&body) {
         Ok(v) => Json(v).into_response(),
         Err(e) => bad_request(e),
+    }
+}
+
+async fn api_wol_info(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    Json(crate::wol::info_json()).into_response()
+}
+
+async fn api_wol_send(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    let mac_input = body.get("mac").and_then(Value::as_str).unwrap_or("");
+    let mac = match crate::wol::parse_mac(mac_input) {
+        Ok(m) => m,
+        Err(e) => return bad_request(e),
+    };
+    let broadcast_input = body.get("broadcast").and_then(Value::as_str);
+    let broadcast = match crate::wol::parse_broadcast(broadcast_input) {
+        Ok(b) => b,
+        Err(e) => return bad_request(e),
+    };
+    let port_input = match body.get("port") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64().and_then(|p| u16::try_from(p).ok()) {
+            Some(p) => Some(p),
+            None => return bad_request("无效的端口号（应为 1–65535）".to_string()),
+        },
+    };
+    let port = match crate::wol::parse_port(port_input) {
+        Ok(p) => p,
+        Err(e) => return bad_request(e),
+    };
+    let password_input = body.get("password").and_then(Value::as_str).unwrap_or("");
+    let password = match crate::wol::parse_password(password_input) {
+        Ok(p) => p,
+        Err(e) => return bad_request(e),
+    };
+    let repeat = match body.get("repeat") {
+        None | Some(Value::Null) => crate::wol::DEFAULT_WOL_REPEAT,
+        Some(v) => match v.as_u64().and_then(|n| u8::try_from(n).ok()) {
+            Some(n) if (1..=10).contains(&n) => n,
+            _ => return bad_request("重复次数需在 1–10 之间".to_string()),
+        },
+    };
+    // UDP send is quick but blocking; keep it off the async executor's core threads.
+    let wake_mac = mac;
+    let pw = password.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        crate::wol::wake_and_record(wake_mac, broadcast, port, pw.as_deref(), repeat)
+    })
+    .await;
+    match result {
+        Ok(Ok(report)) => Json(json!({
+            "ok": true,
+            "mac": report.mac,
+            "broadcast": report.broadcast,
+            "port": report.port,
+            "packet_bytes": report.packet_bytes,
+            "packets_sent": report.packets_sent,
+            "secure_on": report.secure_on,
+            "last": crate::wol::last_wake_json(),
+        }))
+        .into_response(),
+        Ok(Err(e)) => bad_request(e),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": format!("网络唤醒任务异常：{e}")})),
+        )
+            .into_response(),
     }
 }
 
@@ -1008,11 +1097,22 @@ fn binary_message(frame: &EncodedFrame) -> Message {
     Message::Binary(buf.into())
 }
 
+const AUDIO_CODEC_PCM: u8 = 0;
+const AUDIO_CODEC_OPUS: u8 = 1;
+
+/// Builds the `audio_config` text for the codec this client selected. Falls back to PCM
+/// when Opus is unavailable (endpoint loopback mode or encoder init failure).
+fn audio_config_text(state: &Arc<AppState>, codec: u8) -> Option<String> {
+    state.audio.config_json_for(codec == AUDIO_CODEC_OPUS)
+}
+
 enum NextOut {
     Text(String),
     Init(Arc<StreamInit>),
     Frame(Arc<EncodedFrame>),
     Audio(Arc<Vec<u8>>),
+    /// Raw Opus packet (`LMA2`, 10 ms stereo frame).
+    AudioOpus(Arc<Vec<u8>>),
     Ping,
     Kick(String, &'static str),
 }
@@ -1400,6 +1500,8 @@ async fn handle_socket(
     // Subscribe before registering the client so no init/frame published concurrently is missed.
     let mut stream_rx = state.capture.subscribe_stream();
     let mut audio_rx = state.audio.subscribe();
+    // Per-client audio codec: legacy clients start on PCM until they negotiate Opus (`LMA2`).
+    let audio_codec = Arc::new(AtomicU8::new(AUDIO_CODEC_PCM));
     let backlog = state.capture.on_client_connected();
     let mut kick_rx = state.kick_tx.subscribe();
     let (reply_tx, mut reply_rx) = mpsc::channel::<String>(64);
@@ -1410,9 +1512,9 @@ async fn handle_socket(
         cleanup_client(&state, client_id, handshake_end(e)).await;
         return;
     }
-    // Late joiners need the current audio format before the first LMA1 packet.
-    if let Some(cfg) = state.audio.config() {
-        if let Err(e) = send_ws(&mut sender, Message::Text(cfg.to_json().to_string().into())).await {
+    // Late joiners need the current audio format before the first LMA1/LMA2 packet.
+    if let Some(cfg_text) = audio_config_text(&state, AUDIO_CODEC_PCM) {
+        if let Err(e) = send_ws(&mut sender, Message::Text(cfg_text.into())).await {
             cleanup_client(&state, client_id, handshake_end(e)).await;
             return;
         }
@@ -1520,8 +1622,29 @@ async fn handle_socket(
                 // Audio is tiny and latency-critical: service it before video even when
                 // both are queued, so sound never waits behind a large frame write.
                 r = audio_rx.recv() => match r {
-                    Ok(crate::audio::AudioEvent::Config(cfg)) => NextOut::Text(cfg.to_json().to_string()),
-                    Ok(crate::audio::AudioEvent::Frame(pcm)) => NextOut::Audio(pcm),
+                    Ok(crate::audio::AudioEvent::Config(_cfg)) => {
+                        if audio_codec.load(Ordering::Relaxed) == AUDIO_CODEC_OPUS && !state.audio.opus_available() {
+                            audio_codec.store(AUDIO_CODEC_PCM, Ordering::Relaxed);
+                        }
+                        match audio_config_text(&state, audio_codec.load(Ordering::Relaxed)) {
+                            Some(t) => NextOut::Text(t),
+                            None => continue 'writer,
+                        }
+                    }
+                    // Each client only receives the codec it negotiated; the other stream is
+                    // skipped without touching the shared broadcast channel.
+                    Ok(crate::audio::AudioEvent::Frame(pcm)) => {
+                        if audio_codec.load(Ordering::Relaxed) == AUDIO_CODEC_OPUS {
+                            continue 'writer;
+                        }
+                        NextOut::Audio(pcm)
+                    }
+                    Ok(crate::audio::AudioEvent::Opus(pkt)) => {
+                        if audio_codec.load(Ordering::Relaxed) != AUDIO_CODEC_OPUS {
+                            continue 'writer;
+                        }
+                        NextOut::AudioOpus(pkt)
+                    }
                     // Dropping stale audio is preferable to stalling the connection.
                     Err(broadcast::error::RecvError::Lagged(_)) => continue 'writer,
                     Err(broadcast::error::RecvError::Closed) => break 'writer ClientEnd::new("server_shutdown", "音频通道关闭"),
@@ -1580,7 +1703,7 @@ async fn handle_socket(
                 _ = stats_tick.tick() => NextOut::Text(protocol::stats_json(&state).to_string()),
             };
             let is_frame = matches!(&next, NextOut::Frame(_));
-            let is_audio = matches!(&next, NextOut::Audio(_));
+            let is_audio = matches!(&next, NextOut::Audio(_) | NextOut::AudioOpus(_));
             let send_started = tokio::time::Instant::now();
             let (msg, out_bytes) = match next {
                 NextOut::Text(t) => {
@@ -1599,6 +1722,13 @@ async fn handle_socket(
                     let mut buf = Vec::with_capacity(4 + pcm.len());
                     buf.extend_from_slice(b"LMA1");
                     buf.extend_from_slice(&pcm);
+                    let n = buf.len() as u64;
+                    (Message::Binary(buf.into()), n)
+                }
+                NextOut::AudioOpus(pkt) => {
+                    let mut buf = Vec::with_capacity(4 + pkt.len());
+                    buf.extend_from_slice(b"LMA2");
+                    buf.extend_from_slice(&pkt);
                     let n = buf.len() as u64;
                     (Message::Binary(buf.into()), n)
                 }
@@ -1666,7 +1796,23 @@ async fn handle_socket(
                     state.mark_client_activity(client_id);
                     match msg {
                         Message::Text(text) => {
-                            if spectate {
+                            let mut handled_codec = false;
+                            if let Ok(v) = serde_json::from_str::<Value>(text.as_str()) {
+                                if v.get("type").and_then(Value::as_str) == Some("audio_codec") {
+                                    let want = v.get("codec").and_then(Value::as_str).unwrap_or("pcm");
+                                    let want_opus = want.eq_ignore_ascii_case("opus") && state.audio.opus_available();
+                                    let sel = if want_opus { AUDIO_CODEC_OPUS } else { AUDIO_CODEC_PCM };
+                                    audio_codec.store(sel, Ordering::Relaxed);
+                                    if let Some(cfg_text) = audio_config_text(&state, sel) {
+                                        let _ = reply_tx.try_send(cfg_text);
+                                    }
+                                    handled_codec = true;
+                                }
+                            }
+                            if handled_codec {
+                                // Per-client codec negotiation is allowed for spectators too;
+                                // it only changes which audio packets this socket receives.
+                            } else if spectate {
                                 // Spectators are read-only: only keepalive / keyframe requests are honoured.
                                 if let Ok(v) = serde_json::from_str::<Value>(text.as_str()) {
                                     match v.get("type").and_then(Value::as_str).unwrap_or("") {

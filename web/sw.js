@@ -1,9 +1,10 @@
 /* LumaPlay service worker: installable PWA shell with stale-while-revalidate.
    API, WebSocket and recordings are never cached so a stale stream/UI can never be served. */
-const CACHE = 'lumaplay-shell-v3';
+const CACHE = 'lumaplay-shell-v4';
 const SHELL = [
   '/',
   '/assets/app.js',
+  '/assets/opus-decoder.min.js',
   '/assets/style.css',
   '/favicon.svg',
   '/manifest.webmanifest',

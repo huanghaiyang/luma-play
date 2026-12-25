@@ -20,10 +20,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::num::NonZeroU32;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use opus1::{Application, Bitrate, Channels, OpusEncoder, SampleRate};
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
@@ -61,6 +63,10 @@ const SESSION_REFRESH: Duration = Duration::from_millis(400);
 const MAX_QUEUE_FRAMES: usize = 2_400; // 50 ms; oldest frames are dropped to bound latency
 const MAX_SOURCES: usize = 16;
 const MAX_GAIN: f32 = 2.0;
+/// Opus compression for browsers that support WebCodecs `AudioDecoder`.
+const OPUS_BITRATE_BPS: u32 = 96_000;
+const OPUS_FRAME_MS: u64 = 10;
+const OPUS_MAX_PACKET_BYTES: usize = 4000;
 
 /// Minimal RAII wrapper for a Win32 HANDLE.
 struct HandleGuard(HANDLE);
@@ -93,13 +99,30 @@ impl AudioConfig {
             "format": "s16le",
         })
     }
+
+    /// Per-client configuration: `codec` is either `"pcm"` (`LMA1`) or `"opus"` (`LMA2`,
+    /// 10 ms stereo packets decoded by WebCodecs `AudioDecoder` in the browser).
+    pub fn to_json_for(&self, codec: &str, opus_available: bool) -> Value {
+        json!({
+            "type": "audio_config",
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+            "format": if codec == "opus" { "opus" } else { "s16le" },
+            "codec": codec,
+            "opus_available": opus_available,
+            "opus_frame_ms": OPUS_FRAME_MS,
+            "opus_bitrate_kbps": OPUS_BITRATE_BPS / 1000,
+        })
+    }
 }
 
 #[derive(Clone)]
 pub enum AudioEvent {
     Config(AudioConfig),
-    /// Interleaved stereo i16 little-endian PCM.
+    /// Interleaved stereo i16 little-endian PCM (`LMA1`).
     Frame(Arc<Vec<u8>>),
+    /// Raw Opus packet for one 10 ms stereo block (`LMA2`).
+    Opus(Arc<Vec<u8>>),
 }
 
 #[derive(Clone)]
@@ -167,6 +190,9 @@ struct Shared {
     host_endpoint_muted: AtomicBool,
     host_endpoint_volume_bits: AtomicU32,
     process_loopback: AtomicBool,
+    opus_available: AtomicBool,
+    opus_packets: AtomicU64,
+    opus_bytes: AtomicU64,
 }
 
 /// Broadcasts host audio captured via WASAPI (per-process stems with endpoint fallback).
@@ -188,6 +214,9 @@ impl AudioStream {
             host_endpoint_muted: AtomicBool::new(false),
             host_endpoint_volume_bits: AtomicU32::new(1.0f32.to_bits()),
             process_loopback: AtomicBool::new(false),
+            opus_available: AtomicBool::new(false),
+            opus_packets: AtomicU64::new(0),
+            opus_bytes: AtomicU64::new(0),
         });
         let thread_shared = shared.clone();
         if let Err(e) = std::thread::Builder::new()
@@ -205,6 +234,19 @@ impl AudioStream {
 
     pub fn config(&self) -> Option<AudioConfig> {
         *self.shared.config.read()
+    }
+
+    /// True while the host mixer is encoding Opus packets (`LMA2`) alongside PCM.
+    pub fn opus_available(&self) -> bool {
+        self.shared.opus_available.load(Ordering::Relaxed)
+    }
+
+    /// Audio config JSON tailored to a client's negotiated codec (`"pcm"` or `"opus"`).
+    pub fn config_json_for(&self, want_opus: bool) -> Option<String> {
+        let cfg = self.config()?;
+        let opus = self.opus_available();
+        let codec = if want_opus && opus { "opus" } else { "pcm" };
+        Some(cfg.to_json_for(codec, opus).to_string())
     }
 
     pub fn status_json(&self) -> Value {
@@ -228,6 +270,14 @@ impl AudioStream {
             "host_endpoint": {
                 "muted": self.shared.host_endpoint_muted.load(Ordering::Relaxed),
                 "volume": f32::from_bits(self.shared.host_endpoint_volume_bits.load(Ordering::Relaxed)),
+            },
+            "opus_available": self.shared.opus_available.load(Ordering::Relaxed),
+            "opus": {
+                "available": self.shared.opus_available.load(Ordering::Relaxed),
+                "bitrate_kbps": OPUS_BITRATE_BPS / 1000,
+                "frame_ms": OPUS_FRAME_MS,
+                "packets": self.shared.opus_packets.load(Ordering::Relaxed),
+                "bytes": self.shared.opus_bytes.load(Ordering::Relaxed),
             },
             "sources": list,
         })
@@ -340,6 +390,7 @@ fn audio_thread(shared: Arc<Shared>) {
             Err(e) => {
                 stop_all_sources(&shared);
                 clear_config(&shared);
+                shared.opus_available.store(false, Ordering::Relaxed);
                 *shared.mode.write() = "endpoint".to_string();
                 shared.process_loopback.store(false, Ordering::Relaxed);
                 if last_warn.elapsed() >= Duration::from_secs(5) {
@@ -744,18 +795,68 @@ fn reconcile_sources(
     Ok(())
 }
 
+/// Pure-Rust Opus encoder (opus1, a libopus 1.6 port) turning each 10 ms stereo block
+/// into a standalone Opus packet for browsers using WebCodecs `AudioDecoder`.
+struct OpusStreamEncoder {
+    enc: OpusEncoder,
+    input: [i16; MIX_FRAMES_PER_TICK * PROCESS_CHANNELS as usize],
+    out: Vec<u8>,
+}
+
+impl OpusStreamEncoder {
+    fn new(bitrate_bps: u32) -> Result<Self, String> {
+        let mut enc = OpusEncoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio)
+            .map_err(|e| format!("创建 Opus 编码器失败: {e:?}"))?;
+        let bps = NonZeroU32::new(bitrate_bps.clamp(16_000, 256_000)).unwrap_or(NonZeroU32::new(96_000).unwrap());
+        enc.set_bitrate(Bitrate::BitsPerSecond(bps));
+        enc.set_complexity(5).map_err(|e| format!("设置 Opus 复杂度失败: {e:?}"))?;
+        enc.set_vbr(true);
+        enc.set_vbr_constraint(false);
+        Ok(Self {
+            enc,
+            input: [0i16; MIX_FRAMES_PER_TICK * PROCESS_CHANNELS as usize],
+            out: vec![0u8; OPUS_MAX_PACKET_BYTES],
+        })
+    }
+
+    /// Encode one 10 ms stereo block (`MIX_FRAMES_PER_TICK * 2` i16le samples).
+    fn encode_pcm(&mut self, pcm: &[u8]) -> Result<Option<Vec<u8>>, String> {
+        let expected = MIX_FRAMES_PER_TICK * PROCESS_CHANNELS as usize * 2;
+        if pcm.len() != expected {
+            return Err(format!("Opus 输入长度 {} 无效（期望 {}）", pcm.len(), expected));
+        }
+        for (i, slot) in self.input.iter_mut().enumerate() {
+            *slot = i16::from_le_bytes([pcm[i * 2], pcm[i * 2 + 1]]);
+        }
+        match self.enc.encode_i16(&self.input, MIX_FRAMES_PER_TICK, &mut self.out) {
+            Ok(0) => Ok(None),
+            Ok(n) => Ok(Some(self.out[..n].to_vec())),
+            Err(e) => Err(format!("Opus 编码失败: {e:?}")),
+        }
+    }
+}
+
 fn run_process_mode(shared: Arc<Shared>) -> Result<(), String> {
     unsafe {
         probe_endpoint_volume(&shared);
     }
     // Process loopback always uses the fixed PCM format we request at Initialize time.
     shared.process_loopback.store(true, Ordering::Relaxed);
+    let mut opus_enc = match OpusStreamEncoder::new(OPUS_BITRATE_BPS) {
+        Ok(e) => Some(e),
+        Err(e) => {
+            tracing::warn!("{e}；浏览器将回退到未压缩 PCM 音频");
+            None
+        }
+    };
+    shared.opus_available.store(opus_enc.is_some(), Ordering::Relaxed);
     let cfg = AudioConfig { sample_rate: PROCESS_SAMPLE_RATE, channels: PROCESS_CHANNELS };
     let changed = update_config(&shared, cfg);
     if changed {
         tracing::info!(
-            "进程级音频分轨已启用: {} Hz 立体声 s16le（独立于 Windows 主机静音/音量，支持按进程分轨调节）",
-            PROCESS_SAMPLE_RATE
+            "进程级音频分轨已启用: {} Hz 立体声 s16le{}（独立于 Windows 主机静音/音量，支持按进程分轨调节）",
+            PROCESS_SAMPLE_RATE,
+            if opus_enc.is_some() { " + Opus 96 kbps（每包 10 ms，供支持 WebCodecs AudioDecoder 的浏览器）" } else { "" }
         );
     }
 
@@ -767,6 +868,7 @@ fn run_process_mode(shared: Arc<Shared>) -> Result<(), String> {
     let mut started_count = 0u32;
     let mut reconcile_err_streak = 0u32;
     let mut last_reconcile_err = Instant::now() - Duration::from_secs(60);
+    let mut last_opus_err = Instant::now() - Duration::from_secs(60);
     let started_at = Instant::now();
 
     loop {
@@ -824,7 +926,25 @@ fn run_process_mode(shared: Arc<Shared>) -> Result<(), String> {
                 let bytes = pcm.len() as u64;
                 shared.packets.fetch_add(1, Ordering::Relaxed);
                 shared.bytes.fetch_add(bytes, Ordering::Relaxed);
+                let opus_pkt = match opus_enc.as_mut() {
+                    Some(enc) => match enc.encode_pcm(&pcm) {
+                        Ok(pkt) => pkt,
+                        Err(e) => {
+                            if last_opus_err.elapsed() >= Duration::from_secs(10) {
+                                last_opus_err = Instant::now();
+                                tracing::warn!("{e}");
+                            }
+                            None
+                        }
+                    },
+                    None => None,
+                };
                 let _ = shared.tx.send(AudioEvent::Frame(Arc::new(pcm)));
+                if let Some(pkt) = opus_pkt {
+                    shared.opus_packets.fetch_add(1, Ordering::Relaxed);
+                    shared.opus_bytes.fetch_add(pkt.len() as u64, Ordering::Relaxed);
+                    let _ = shared.tx.send(AudioEvent::Opus(Arc::new(pkt)));
+                }
             }
             next_tick += Duration::from_millis(TICK_MS);
             if next_tick + Duration::from_millis(40) < now {
@@ -1200,7 +1320,68 @@ mod tests {
             host_endpoint_muted: AtomicBool::new(true),
             host_endpoint_volume_bits: AtomicU32::new(0f32.to_bits()),
             process_loopback: AtomicBool::new(true),
+            opus_available: AtomicBool::new(false),
+            opus_packets: AtomicU64::new(0),
+            opus_bytes: AtomicU64::new(0),
         })
+    }
+
+    #[test]
+    fn opus_encoder_produces_compact_decodable_packets() {
+        let mut enc = OpusStreamEncoder::new(OPUS_BITRATE_BPS).expect("opus encoder init");
+        let mut dec = opus1::OpusDecoder::new(SampleRate::Hz48000, Channels::Stereo).expect("opus decoder init");
+        let frames = 60usize; // 600 ms
+        let mut total_packet_bytes = 0usize;
+        let mut decoded = Vec::<f32>::new();
+        for block in 0..frames {
+            let mut pcm = vec![0u8; MIX_FRAMES_PER_TICK * PROCESS_CHANNELS as usize * 2];
+            for n in 0..MIX_FRAMES_PER_TICK {
+                let t = (block * MIX_FRAMES_PER_TICK + n) as f32 / PROCESS_SAMPLE_RATE as f32;
+                let s_l = ((t * 440.0 * std::f32::consts::TAU).sin() * 0.4 * 32767.0) as i16;
+                let s_r = ((t * 660.0 * std::f32::consts::TAU).sin() * 0.4 * 32767.0) as i16;
+                let i = n * 4;
+                pcm[i..i + 2].copy_from_slice(&s_l.to_le_bytes());
+                pcm[i + 2..i + 4].copy_from_slice(&s_r.to_le_bytes());
+            }
+            let pkt = enc.encode_pcm(&pcm).expect("encode").expect("packet");
+            assert!(pkt.len() > 1, "packet too small: {}", pkt.len());
+            assert!(pkt.len() < 600, "10 ms packet should be far smaller than 1920 B PCM, got {}", pkt.len());
+            total_packet_bytes += pkt.len();
+            let mut out = vec![0f32; MIX_FRAMES_PER_TICK * PROCESS_CHANNELS as usize];
+            // `decode` reports frames per channel (480); output holds 480 * 2 floats.
+            let samples = dec.decode(&pkt, MIX_FRAMES_PER_TICK, &mut out).expect("decode");
+            assert_eq!(samples, MIX_FRAMES_PER_TICK);
+            decoded.extend_from_slice(&out);
+        }
+        // 600 ms @ 48 kHz stereo: ~57.6 kB raw PCM vs ~7.2 kB Opus @ 96 kbps.
+        let raw = frames * MIX_FRAMES_PER_TICK * 4;
+        assert!(total_packet_bytes * 5 < raw, "opus {} B vs pcm {} B", total_packet_bytes, raw);
+        // Skip codec delay / convergence, then verify the decoded signal is audible & aligned.
+        let start = 20 * MIX_FRAMES_PER_TICK * 2;
+        let tail = &decoded[start..];
+        let rms = (tail.iter().map(|v| v * v).sum::<f32>() / tail.len() as f32).sqrt();
+        assert!(rms > 0.15, "decoded opus RMS too low: {rms}");
+    }
+
+    #[test]
+    fn opus_config_json_switches_format_and_keeps_pcm_fields() {
+        let cfg = AudioConfig { sample_rate: 48000, channels: 2 };
+        let pcm = cfg.to_json_for("pcm", true);
+        assert_eq!(pcm["type"], "audio_config");
+        assert_eq!(pcm["format"], "s16le");
+        assert_eq!(pcm["codec"], "pcm");
+        assert_eq!(pcm["opus_available"], true);
+        assert_eq!(pcm["opus_frame_ms"], 10);
+        assert_eq!(pcm["opus_bitrate_kbps"], 96);
+        let opus = cfg.to_json_for("opus", true);
+        assert_eq!(opus["format"], "opus");
+        assert_eq!(opus["codec"], "opus");
+        assert_eq!(opus["sample_rate"], 48000);
+        assert_eq!(opus["channels"], 2);
+        // Legacy payload remains unchanged for old clients.
+        let legacy = cfg.to_json();
+        assert_eq!(legacy["format"], "s16le");
+        assert!(legacy.get("codec").is_none());
     }
 
     #[test]

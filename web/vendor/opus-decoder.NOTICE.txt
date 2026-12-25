@@ -1,0 +1,9 @@
+opus-decoder v0.7.12 (dist/opus-decoder.min.js)
+Copyright 2021-2026 Ethan Halsall
+License: MIT
+Source: https://github.com/eshaz/wasm-audio-decoders (src/opus-decoder)
+Bundled libopus (via @wasm-audio-decoders/common 9.0.7, MIT).
+
+Vendored unmodified so LumaPlay can decode host LMA2 Opus packets in browsers on
+plain-HTTP LAN origins (where WebCodecs AudioDecoder is not a secure-context feature).
+The decoder runs entirely in the browser (WebAssembly); no audio leaves the LAN.

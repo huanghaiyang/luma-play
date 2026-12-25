@@ -11,6 +11,7 @@
 
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
@@ -191,17 +192,26 @@ async function main() {
     ws.binaryType = 'arraybuffer';
     const seen = new Set();
     let hello = null, init = null, frame = null, pong = null, closeInfo = null, audioCfg = null, audioPackets = 0;
+    let opusCfg = null, opusPackets = 0, opusBytes = 0;
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
         const m = JSON.parse(ev.data);
         seen.add(m.type);
         if (m.type === 'hello') hello = m;
         if (m.type === 'pong') pong = m;
-        if (m.type === 'audio_config') audioCfg = m;
+        if (m.type === 'audio_config') {
+          audioCfg = m;
+          if (m.codec === 'opus') opusCfg = m;
+        }
       } else {
         const buf = Buffer.from(ev.data);
         if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'LMA1') {
           audioPackets++;
+          return;
+        }
+        if (buf.length > 4 && buf.subarray(0, 4).toString('ascii') === 'LMA2') {
+          opusPackets++;
+          opusBytes += buf.length - 4;
           return;
         }
         if (buf.length < 16) return;
@@ -248,6 +258,23 @@ async function main() {
     check('WS answers ping with pong', !!pong, JSON.stringify(pong));
     if (hello?.audio?.available) {
       check('WS sends audio_config before LMA1 PCM', !!audioCfg && audioCfg.sample_rate > 8000 && audioCfg.channels === 2 && audioCfg.format === 's16le', JSON.stringify(audioCfg));
+      check('initial audio_config advertises Opus availability', typeof audioCfg?.opus_available === 'boolean' && audioCfg.opus_frame_ms === 10 && audioCfg.opus_bitrate_kbps === 96, JSON.stringify({ opus_available: audioCfg?.opus_available }));
+      if (audioCfg?.opus_available) {
+        const pcmBefore = audioPackets;
+        ws.send(JSON.stringify({ type: 'audio_codec', codec: 'opus' }));
+        await waitUntil(() => !!opusCfg, 3000, 'opus audio_config').catch(() => {});
+        check('WS negotiates per-client Opus config (codec=opus)', opusCfg?.codec === 'opus' && opusCfg?.format === 'opus' && opusCfg?.sample_rate === 48000 && opusCfg?.channels === 2, JSON.stringify(opusCfg));
+        if (pcmBefore > 0) {
+          await waitUntil(() => opusPackets >= 2, 2500, 'LMA2 opus packets').catch(() => {});
+          await sleep(280);
+          const pcmAfterSwitch = audioPackets;
+          check('WS streams compact LMA2 Opus packets after switch', opusPackets >= 2 && opusBytes / opusPackets < 800 && opusBytes / opusPackets > 10, `lma2=${opusPackets} avg=${opusPackets ? (opusBytes / opusPackets).toFixed(0) : 0}B`);
+          check('LMA1 PCM stops once client is on Opus', pcmAfterSwitch === pcmBefore, `pcm ${pcmBefore} -> ${pcmAfterSwitch}`);
+        }
+        ws.send(JSON.stringify({ type: 'audio_codec', codec: 'pcm' }));
+        await waitUntil(() => audioCfg && audioCfg.codec === 'pcm' && audioCfg.format === 's16le' && audioCfg.opus_available === true && audioCfg !== opusCfg, 3000, 'pcm config after opus').catch(() => {});
+        check('WS switches back to PCM (LMA1) on request', audioCfg?.codec === 'pcm' && audioCfg?.format === 's16le' && audioCfg?.opus_available === true, JSON.stringify({ codec: audioCfg?.codec, format: audioCfg?.format }));
+      }
     } else {
       check('WS audio marked unavailable without endpoint', hello?.audio && hello.audio.available === false, JSON.stringify(hello?.audio));
     }
@@ -959,6 +986,7 @@ async function main() {
     const ep = j.host_endpoint || {};
     const validMode = ['starting', 'process', 'endpoint'].includes(j.mode);
     check('GET /api/audio reports stem mixer state', a.status === 200 && j.ok === true && validMode && j.format === 's16le' && j.channels === 2 && (j.sample_rate === 48000 || j.sample_rate === 0) && typeof j.process_loopback === 'boolean' && typeof ep.muted === 'boolean' && typeof ep.volume === 'number' && Array.isArray(j.sources), JSON.stringify({ mode: j.mode, process: j.process_loopback, sr: j.sample_rate, ch: j.channels, host: ep, sources: (j.sources || []).length }));
+    check('GET /api/audio exposes Opus encoder telemetry', j.opus_available === true && j.opus && j.opus.available === true && j.opus.bitrate_kbps === 96 && j.opus.frame_ms === 10 && typeof j.opus.packets === 'number' && typeof j.opus.bytes === 'number', JSON.stringify(j.opus || null));
     const empty = await api('POST', '/api/audio', { body: {} });
     check('POST /api/audio rejects body without target/gain', empty.status === 400 && empty.json?.ok === false && typeof empty.json?.error === 'string', JSON.stringify(empty.json));
     const unknown = await api('POST', '/api/audio', { body: { pid: 999999, gain: 0.5 } });
@@ -976,6 +1004,46 @@ async function main() {
       const row2 = (back.json?.sources || []).find((s) => s.pid === first.pid);
       check('POST /api/audio reset restores gain 1.0 + unmuted', back.status === 200 && (!row2 || (Math.abs(row2.gain - 1) < 1e-3 && row2.muted === false)), JSON.stringify(row2 || null));
     }
+  }
+
+  // ---- Wake-on-LAN: info, validation, real UDP magic packet on loopback ----
+  {
+    const unauth = await api('GET', '/api/wol', { auth: false });
+    check('GET /api/wol requires pairing key', unauth.status === 401, `status=${unauth.status}`);
+    const info = await api('GET', '/api/wol');
+    const ij = info.json || {};
+    check('GET /api/wol reports adapters and defaults', info.status === 200 && ij.ok === true && ij.default_port === 9 && ij.default_broadcast === '255.255.255.255' && Array.isArray(ij.adapters), JSON.stringify({ adapters: (ij.adapters || []).length, last: ij.last }));
+    const adapterShape = (ij.adapters || []).every((ad) => typeof ad.mac === 'string' && /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(ad.mac) && Array.isArray(ad.ipv4) && Array.isArray(ad.broadcast) && Array.isArray(ad.gateway));
+    check('WoL adapters carry MAC/IPv4/broadcast/gateway', adapterShape, JSON.stringify((ij.adapters || [])[0] || null));
+    const badMac = await api('POST', '/api/wol', { body: { mac: 'not-a-mac' } });
+    check('POST /api/wol rejects invalid MAC', badMac.status === 400 && badMac.json?.ok === false && typeof badMac.json?.error === 'string', JSON.stringify(badMac.json));
+    const badBcast = await api('POST', '/api/wol', { body: { mac: 'AA:BB:CC:DD:EE:FF', broadcast: '300.1.1.1' } });
+    check('POST /api/wol rejects invalid broadcast', badBcast.status === 400 && badBcast.json?.ok === false, JSON.stringify(badBcast.json));
+    const badPw = await api('POST', '/api/wol', { body: { mac: 'AA:BB:CC:DD:EE:FF', password: '1234' } });
+    check('POST /api/wol rejects invalid SecureOn password', badPw.status === 400 && badPw.json?.ok === false, JSON.stringify(badPw.json));
+
+    const listener = dgram.createSocket('udp4');
+    const got = new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(null), 2500);
+      listener.on('message', (msg) => { clearTimeout(timer); resolve(msg); });
+    });
+    await new Promise((resolve) => listener.bind(0, '127.0.0.1', resolve));
+    const udpPort = listener.address().port;
+    const send = await api('POST', '/api/wol', { body: { mac: 'AA:BB:CC:DD:EE:FF', broadcast: '127.0.0.1', port: udpPort, password: 'A1B2C3D4', repeat: 1 } });
+    const pkt = await got;
+    try { listener.close(); } catch {}
+    const expectedMac = Buffer.from('AABBCCDDEEFF', 'hex');
+    let payloadOk = !!pkt && pkt.length === 106 && pkt.subarray(0, 6).every((b) => b === 0xFF);
+    if (payloadOk) {
+      for (let i = 0; i < 16; i++) {
+        if (!pkt.subarray(6 + i * 6, 12 + i * 6).equals(expectedMac)) { payloadOk = false; break; }
+      }
+      if (!pkt.subarray(102).equals(Buffer.from('A1B2C3D4', 'hex'))) payloadOk = false;
+    }
+    check('POST /api/wol sends valid 106-byte SecureOn magic packet over UDP', send.status === 200 && send.json?.ok === true && send.json?.packets_sent === 1 && send.json?.packet_bytes === 106 && send.json?.secure_on === true && payloadOk, JSON.stringify({ pktLen: pkt?.length || 0, resp: send.json }));
+    const info2 = await api('GET', '/api/wol');
+    const last = info2.json?.last;
+    check('GET /api/wol remembers last wake target', last && last.mac === 'AA:BB:CC:DD:EE:FF' && last.port === udpPort && last.secure_on === true && typeof last.at_ms === 'number', JSON.stringify(last || null));
   }
 
   // ---- pairing code rotation (last: changes the host's code) ----

@@ -18,6 +18,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 local-ip-address = "0.6"
 open = "5"
+opus1 = { version = "0.3", default-features = false, features = ["std", "heap"] }
 parking_lot = "0.12"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 rayon = "1"
@@ -45,6 +46,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Media_MediaFoundation",
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

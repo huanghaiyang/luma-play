@@ -495,6 +495,20 @@
             <button type="button" class="hub-btn" data-hub="monitor-off">关闭主机显示器</button>
           </div>
           <p class="field-hint">有浏览器连接时主机保持唤醒（不锁屏 / 不休眠）；关闭显示器后移动鼠标或按任意键即可唤醒。</p>
+          <div class="hub-subhead"><span>网络唤醒（Wake-on-LAN）</span><button type="button" class="mini-btn" data-hub="wol-refresh">刷新网卡</button></div>
+          <div id="hub-wol-adapters" class="hub-wol-adapters"></div>
+          <div class="hub-wol-grid">
+            <label>目标 MAC<input id="hub-wol-mac" type="text" placeholder="AA:BB:CC:DD:EE:FF" autocomplete="off" spellcheck="false"></label>
+            <label>广播地址<input id="hub-wol-broadcast" type="text" placeholder="255.255.255.255" value="255.255.255.255" autocomplete="off" spellcheck="false"></label>
+            <label>UDP 端口<input id="hub-wol-port" type="number" min="1" max="65535" value="9"></label>
+            <label>SecureOn 密码（可选）<input id="hub-wol-password" type="text" placeholder="8 或 12 位十六进制" autocomplete="off" spellcheck="false"></label>
+          </div>
+          <div class="hub-btn-row">
+            <button type="button" class="hub-btn primary" data-hub="wol-send">发送唤醒魔术包</button>
+          </div>
+          <div id="hub-wol-result" class="hub-note"></div>
+          <div id="hub-wol-last" class="hub-note"></div>
+          <p class="field-hint">目标电脑需在 BIOS/UEFI 与网卡驱动中启用 Wake-on-LAN（魔术包唤醒）并开启“关机后网络唤醒”；上方列出本机网卡及子网广播地址，点击可填入广播地址，本机 MAC 可用于从其他设备唤醒本机。</p>
         </section>
 
         <section class="hub-section">
