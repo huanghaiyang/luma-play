@@ -722,11 +722,17 @@ impl AppState {
         Some(record)
     }
 
-    pub fn clients_json(&self) -> Vec<Value> {
-        let now = library::now_ms() as u64;
+    /// Snapshot of currently connected clients sorted by session id (oldest first).
+    pub fn clients_snapshot(&self) -> Vec<ClientInfo> {
         let mut list: Vec<ClientInfo> = self.client_list.lock().values().cloned().collect();
         list.sort_by_key(|c| c.id);
-        list.into_iter()
+        list
+    }
+
+    pub fn clients_json(&self) -> Vec<Value> {
+        let now = library::now_ms() as u64;
+        self.clients_snapshot()
+            .into_iter()
             .map(|c| {
                 let metrics = serde_json::to_value(&c.metrics).unwrap_or(Value::Null);
                 serde_json::json!({
@@ -777,7 +783,7 @@ impl AppState {
         for rec in hist.iter() {
             let normal = matches!(
                 rec.end_reason.as_str(),
-                "client_close" | "client_disconnect" | "kicked" | "kick_all" | "host_shutdown"
+                "client_close" | "client_disconnect" | "kicked" | "kick_all" | "host_shutdown" | "server_shutdown"
             );
             if !normal {
                 abnormal_total += 1;

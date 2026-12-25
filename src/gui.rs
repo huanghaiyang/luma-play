@@ -1,7 +1,7 @@
 //! Native launcher UI built with eframe / egui 0.38.
 //!
-//! The window hosts three pages (游戏库 / 串流与连接 / 设置). All real work lives in
-//! [`AppState`]; this module is a thin, good-looking control surface over it.
+//! The window hosts four pages (游戏库 / 串流与连接 / 连接记录 / 设置). All real work
+//! lives in [`AppState`]; this module is a thin, good-looking control surface over it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 use serde_json::json;
 
-use crate::app::AppState;
+use crate::app::{AppState, ClientInfo, ClientMetrics, ClientReport, ConnectionRecord};
 use crate::library;
 use crate::models::{
     CaptureTarget, GameEntry, GamepadBackend, GamepadMode, MonitorInfo, RunningGame, Settings, WindowInfo, APP_NAME,
@@ -70,6 +70,7 @@ fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
 enum Page {
     Library,
     Stream,
+    Connections,
     Settings,
 }
 
@@ -77,8 +78,39 @@ enum Page {
 enum NavIcon {
     Library,
     Stream,
+    History,
     Settings,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnFilter {
+    All,
+    Abnormal,
+    Reconnected,
+    Normal,
+}
+
+impl ConnFilter {
+    fn label(self) -> &'static str {
+        match self {
+            ConnFilter::All => "全部",
+            ConnFilter::Abnormal => "异常断开",
+            ConnFilter::Reconnected => "自动重连",
+            ConnFilter::Normal => "正常结束",
+        }
+    }
+
+    fn matches(self, abnormal: bool, reconnected: bool) -> bool {
+        match self {
+            ConnFilter::All => true,
+            ConnFilter::Abnormal => abnormal,
+            ConnFilter::Reconnected => reconnected,
+            ConnFilter::Normal => !abnormal && !reconnected,
+        }
+    }
+}
+
+const CONN_HISTORY_PAGE_SIZE: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ToastKind {
@@ -148,6 +180,9 @@ pub struct LauncherApp {
     qr: Option<(String, TextureHandle)>,
     toast: Option<Toast>,
     last_running_id: Option<String>,
+    conn_filter: ConnFilter,
+    conn_visible: usize,
+    conn_clear_armed: bool,
     dev_shot_path: Option<PathBuf>,
     dev_frames: u32,
     dev_shot_requested: bool,
@@ -161,6 +196,7 @@ impl LauncherApp {
         let selected_game = state.games.read().first().map(|g| g.id.clone());
         let page = match std::env::var("LUMAPLAY_UI_PAGE").ok().as_deref() {
             Some("stream") => Page::Stream,
+            Some("connections") | Some("history") => Page::Connections,
             Some("settings") => Page::Settings,
             _ => Page::Library,
         };
@@ -190,6 +226,9 @@ impl LauncherApp {
             qr: None,
             toast: None,
             last_running_id: None,
+            conn_filter: ConnFilter::All,
+            conn_visible: CONN_HISTORY_PAGE_SIZE,
+            conn_clear_armed: false,
             dev_shot_path: std::env::var_os("LUMAPLAY_UI_SHOT").map(PathBuf::from),
             dev_frames: 0,
             dev_shot_requested: false,
@@ -511,6 +550,7 @@ impl LauncherApp {
             .show(ui, |ui| match self.page {
                 Page::Library => self.library_page(ui),
                 Page::Stream => self.stream_page(ui),
+                Page::Connections => self.connections_page(ui),
                 Page::Settings => self.settings_page(ui),
             });
 
@@ -576,6 +616,23 @@ impl LauncherApp {
         let stream_trailing = if clients > 0 { format!("{clients} 台") } else { String::new() };
         if nav_item(ui, self.page == Page::Stream, "串流与连接", NavIcon::Stream, &stream_trailing).clicked() {
             goto = Some(Page::Stream);
+        }
+        ui.add_space(4.0);
+        let recent_abnormal = self
+            .state
+            .clients_summary()
+            .get("recent_abnormal")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let conn_trailing = if clients > 0 {
+            format!("{clients} 在线")
+        } else if recent_abnormal > 0 {
+            format!("异常 {recent_abnormal}")
+        } else {
+            String::new()
+        };
+        if nav_item(ui, self.page == Page::Connections, "连接记录", NavIcon::History, &conn_trailing).clicked() {
+            goto = Some(Page::Connections);
         }
         ui.add_space(4.0);
         if nav_item(ui, self.page == Page::Settings, "设置", NavIcon::Settings, "").clicked() {
@@ -1090,9 +1147,11 @@ impl LauncherApp {
         let mut new_code: Option<String> = None;
         let mut kicked = false;
         let mut disconnect_id: Option<u64> = None;
+        let mut goto_connections = false;
         let online_rows = self.state.clients_json();
         let history_rows = self.state.clients_history_json(5);
         let summary = self.state.clients_summary();
+        let history_total = summary["history_total"].as_u64().unwrap_or(0);
         let online_count = online_rows.len();
         let recent_disconnects = summary["recent_disconnects"].as_u64().unwrap_or(0);
         let recent_abnormal = summary["recent_abnormal"].as_u64().unwrap_or(0);
@@ -1305,7 +1364,14 @@ impl LauncherApp {
                 ui.add_space(4.0);
             }
             ui.add_space(6.0);
-            ui.label(RichText::new("最近断开记录").size(12.0).color(C_MUTED));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("最近断开记录").size(12.0).color(C_MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if small_button(ui, &format!("查看全部状态与记录（{history_total}）")).clicked() {
+                        goto_connections = true;
+                    }
+                });
+            });
             if history_rows.is_empty() {
                 ui.label(RichText::new("还没有断开记录。").size(11.0).color(C_MUTED_2));
             }
@@ -1313,7 +1379,7 @@ impl LauncherApp {
                 let reason = r["end_reason"].as_str().unwrap_or("");
                 let (label, tone) = client_end_reason_label(reason);
                 let ip = r["ip"].as_str().unwrap_or("未知地址");
-                let ua = short_ua(r["user_agent"].as_str().unwrap_or(""), 38);
+                let ua = short_ua(r["user_agent"].as_str().unwrap_or(""), 32);
                 let dur_ms = r["duration_ms"].as_u64().unwrap_or(0);
                 let ended = format_local_clock(r["disconnected_at_ms"].as_u64().unwrap_or(0));
                 let detail = r["end_detail"].as_str().unwrap_or("");
@@ -1362,6 +1428,8 @@ impl LauncherApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(label).size(11.0).color(tone));
                             ui.label(RichText::new(format!("{ip} · {ua}")).size(11.0).color(C_TEXT));
+                        });
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(RichText::new(format!("在线 {}", format_duration_ms(dur_ms))).size(10.5).color(C_MUTED));
                             ui.label(RichText::new(format!("{ended} 断开")).size(10.5).color(C_MUTED_2));
                             for tag in tags {
@@ -1394,6 +1462,533 @@ impl LauncherApp {
             if self.state.disconnect_client(id) {
                 self.toast(format!("已断开客户端 #{id}"), ToastKind::Info);
             }
+        }
+        if goto_connections {
+            self.page = Page::Connections;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Connections page (host-side live status + persisted history)
+    // ------------------------------------------------------------------
+
+    fn connections_page(&mut self, ui: &mut Ui) {
+        let online: Vec<ClientInfo> = self.state.clients_snapshot();
+        let summary = self.state.clients_summary();
+        let history: Vec<ConnectionRecord> = {
+            let h = self.state.connection_history.lock();
+            h.iter().rev().cloned().collect()
+        };
+        let now = library::now_ms() as u64;
+        let online_count = online.len();
+        let recent_disconnects = summary["recent_disconnects"].as_u64().unwrap_or(0);
+        let recent_abnormal = summary["recent_abnormal"].as_u64().unwrap_or(0);
+        let recent_reconnects = summary["recent_reconnects"].as_u64().unwrap_or(0);
+        let history_total = summary["history_total"].as_u64().unwrap_or(0);
+        let abnormal_total = summary["abnormal_total"].as_u64().unwrap_or(0);
+
+        let filter = self.conn_filter;
+        let visible_limit = self.conn_visible;
+        let clear_armed = self.conn_clear_armed;
+
+        let is_abnormal = |r: &ConnectionRecord| !is_normal_end_reason(&r.end_reason);
+        let abnormal_count = history.iter().filter(|r| is_abnormal(r)).count();
+        let reconnected_count = history.iter().filter(|r| r.reconnect_count > 0).count();
+        let normal_count = history
+            .iter()
+            .filter(|r| ConnFilter::Normal.matches(is_abnormal(r), r.reconnect_count > 0))
+            .count();
+        let filtered: Vec<&ConnectionRecord> = history
+            .iter()
+            .filter(|r| filter.matches(is_abnormal(r), r.reconnect_count > 0))
+            .collect();
+        let shown = filtered.len().min(visible_limit);
+
+        let mut kick_all_clicked = false;
+        let mut disconnect_id: Option<u64> = None;
+        let mut filter_clicked: Option<ConnFilter> = None;
+        let mut load_more = false;
+        let mut arm_clear = false;
+        let mut cancel_clear = false;
+        let mut confirm_clear = false;
+
+        page_header(
+            ui,
+            "连接记录",
+            "在宿主机实时查看浏览器连接状态、断线原因与历史会话（最多保留 200 条）",
+            |ui| {
+                if online_count > 0 && ghost_button(ui, &format!("断开全部设备（{online_count}）")).clicked() {
+                    kick_all_clicked = true;
+                }
+            },
+        );
+
+        ScrollArea::vertical()
+            .id_salt("connections-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let avail = ui.available_width();
+                let gap = 10.0;
+                let tile_w = ((avail - gap * 5.0) / 6.0).floor().max(96.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    stat_tile(
+                        ui,
+                        tile_w,
+                        "在线设备",
+                        &online_count.to_string(),
+                        if online_count > 0 { C_OK } else { C_TEXT },
+                    );
+                    stat_tile(
+                        ui,
+                        tile_w,
+                        "近 10 分钟断开",
+                        &recent_disconnects.to_string(),
+                        if recent_disconnects > 0 { C_WARN } else { C_TEXT },
+                    );
+                    stat_tile(
+                        ui,
+                        tile_w,
+                        "其中异常",
+                        &recent_abnormal.to_string(),
+                        if recent_abnormal > 0 { C_DANGER } else { C_OK },
+                    );
+                    stat_tile(
+                        ui,
+                        tile_w,
+                        "自动重连",
+                        &recent_reconnects.to_string(),
+                        if recent_reconnects > 0 { C_ACCENT_LIGHT } else { C_TEXT },
+                    );
+                    stat_tile(ui, tile_w, "历史会话", &history_total.to_string(), C_TEXT);
+                    stat_tile(
+                        ui,
+                        tile_w,
+                        "累计异常",
+                        &abnormal_total.to_string(),
+                        if abnormal_total > 0 { C_DANGER } else { C_TEXT },
+                    );
+                });
+                ui.add_space(14.0);
+
+                // ---- Live client status ----
+                card_box(ui, avail, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("实时连接状态").size(16.0).strong().color(C_TEXT));
+                            ui.label(
+                                RichText::new("数据来自主机内存中的活动 WebSocket 会话，每 200 ms 刷新")
+                                    .size(11.5)
+                                    .color(C_MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot.center(), 3.5, if online_count > 0 { C_OK } else { C_MUTED_2 });
+                            ui.label(
+                                RichText::new(if online_count > 0 {
+                                    format!("{online_count} 台设备在线")
+                                } else {
+                                    "暂无设备在线".to_string()
+                                })
+                                .size(12.0)
+                                .color(if online_count > 0 { C_OK } else { C_MUTED }),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    if online.is_empty() {
+                        Frame::NONE
+                            .fill(C_INPUT)
+                            .stroke(Stroke::new(1.0, C_LINE_SOFT))
+                            .corner_radius(rounded(12))
+                            .inner_margin(Margin::symmetric(14, 18))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    ui.label(RichText::new("暂无浏览器连接").size(13.0).strong().color(C_TEXT));
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "在另一台设备的浏览器中打开配对地址并输入配对码后，连接状态、实时遥测与输入通道状态会立即显示在这里。",
+                                        )
+                                        .size(11.0)
+                                        .color(C_MUTED),
+                                    );
+                                });
+                            });
+                    }
+                    for c in &online {
+                        let duration = now.saturating_sub(c.connected_at_ms);
+                        let idle = now.saturating_sub(c.last_activity_ms);
+                        let metrics_text = metrics_summary(&c.metrics);
+                        Frame::NONE
+                            .fill(C_INPUT)
+                            .stroke(Stroke::new(1.0, C_LINE_SOFT))
+                            .corner_radius(rounded(12))
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                let row_w = ui.available_width();
+                                let left_w = (row_w - 96.0).max(180.0);
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width(left_w);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), Sense::hover());
+                                            ui.painter().circle_filled(dot.center(), 3.5, C_OK);
+                                            ui.label(RichText::new(&c.ip).size(13.5).strong().color(C_TEXT));
+                                            if c.spectate {
+                                                pill(ui, "只读观战", C_ACCENT_LIGHT, rgba(124, 92, 255, 28));
+                                            } else {
+                                                pill(ui, "键鼠控制", C_OK, rgba(62, 230, 168, 22));
+                                            }
+                                            if c.input_connected {
+                                                pill(ui, "输入通道正常", C_OK, rgba(62, 230, 168, 20));
+                                            } else {
+                                                pill(ui, "输入回退主通道", C_WARN, rgba(255, 191, 90, 24));
+                                            }
+                                            if c.input_drops > 0 {
+                                                pill(
+                                                    ui,
+                                                    format!("输入中断 {} 次", c.input_drops),
+                                                    C_WARN,
+                                                    rgba(255, 191, 90, 24),
+                                                );
+                                            }
+                                            if c.reconnect_count > 0 {
+                                                pill(
+                                                    ui,
+                                                    format!("10 分钟内重连 {} 次", c.reconnect_count),
+                                                    C_WARN,
+                                                    rgba(255, 191, 90, 24),
+                                                );
+                                            }
+                                        });
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(short_ua(&c.user_agent, 88)).size(11.0).color(C_MUTED_2),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "会话 #{} · 连接于 {} · 已连接 {} · 最近活动 {} 秒前",
+                                                c.id,
+                                                format_local_clock(c.connected_at_ms),
+                                                format_duration_ms(duration),
+                                                idle / 1000
+                                            ))
+                                            .size(11.0)
+                                            .color(C_MUTED),
+                                        );
+                                        let mut counters = format!(
+                                            "已发 {} / {} 帧 · 输入包 {}",
+                                            format_bytes(c.bytes_sent),
+                                            format_count(c.frames_sent),
+                                            format_count(c.input_packets)
+                                        );
+                                        if c.keyframe_requests > 0 {
+                                            counters.push_str(&format!(" · 关键帧请求 {}", c.keyframe_requests));
+                                        }
+                                        ui.label(RichText::new(counters).size(11.0).color(C_MUTED));
+                                        if metrics_text.is_empty() {
+                                            ui.label(RichText::new("实时遥测：等待浏览器上报…").size(11.0).color(C_MUTED_2));
+                                        } else {
+                                            ui.label(
+                                                RichText::new(format!("实时遥测：{metrics_text}"))
+                                                    .size(11.0)
+                                                    .color(C_ACCENT_LIGHT),
+                                            );
+                                        }
+                                        let mut input_line =
+                                            format!("输入通道：连接 {} 次 · 中断 {} 次", c.input_connects, c.input_drops);
+                                        if !c.input_last_drop.is_empty() {
+                                            input_line.push_str(&format!(
+                                                " · 最近中断：{}",
+                                                truncate_text(&c.input_last_drop, 64)
+                                            ));
+                                        }
+                                        ui.label(RichText::new(input_line).size(10.5).color(if c.input_drops > 0 {
+                                            C_WARN
+                                        } else {
+                                            C_MUTED_2
+                                        }));
+                                        if let Some(rep) = &c.last_client_report {
+                                            ui.label(
+                                                RichText::new(format!("上次断开：{}", client_report_summary(rep)))
+                                                    .size(10.5)
+                                                    .color(C_MUTED_2),
+                                            );
+                                        }
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                        if small_danger_button(ui, "强制断开").clicked() {
+                                            disconnect_id = Some(c.id);
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(8.0);
+                    }
+                });
+                ui.add_space(14.0);
+
+                // ---- Persisted history ----
+                card_box(ui, avail, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("连接历史").size(16.0).strong().color(C_TEXT));
+                            ui.label(
+                                RichText::new(format!(
+                                    "共保存 {} 条会话（持久化于 data/connection_history.json）· 当前筛选 {} 条",
+                                    history.len(),
+                                    filtered.len()
+                                ))
+                                .size(11.5)
+                                .color(C_MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if clear_armed {
+                                if small_danger_button(ui, "确认清空").clicked() {
+                                    confirm_clear = true;
+                                }
+                                if small_button(ui, "取消").clicked() {
+                                    cancel_clear = true;
+                                }
+                                ui.label(RichText::new("将删除全部历史记录").size(10.5).color(C_WARN));
+                            } else if !history.is_empty() && small_button(ui, "清空记录").clicked() {
+                                arm_clear = true;
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let counts = [
+                            (ConnFilter::All, history.len()),
+                            (ConnFilter::Abnormal, abnormal_count),
+                            (ConnFilter::Reconnected, reconnected_count),
+                            (ConnFilter::Normal, normal_count),
+                        ];
+                        for (f, n) in counts {
+                            if filter_chip(ui, filter == f, f.label(), n).clicked() && filter != f {
+                                filter_clicked = Some(f);
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+
+                    if history.is_empty() {
+                        Frame::NONE
+                            .fill(C_INPUT)
+                            .stroke(Stroke::new(1.0, C_LINE_SOFT))
+                            .corner_radius(rounded(12))
+                            .inner_margin(Margin::symmetric(14, 20))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    ui.label(RichText::new("暂无连接记录").size(13.0).strong().color(C_TEXT));
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "设备连入并断开后，这里会记录断开原因、在线时长、发送数据量、遥测快照与浏览器上报的客户端观察。",
+                                        )
+                                        .size(11.0)
+                                        .color(C_MUTED),
+                                    );
+                                });
+                            });
+                    } else if filtered.is_empty() {
+                        Frame::NONE
+                            .fill(C_INPUT)
+                            .stroke(Stroke::new(1.0, C_LINE_SOFT))
+                            .corner_radius(rounded(12))
+                            .inner_margin(Margin::symmetric(14, 18))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    ui.label(RichText::new("当前筛选条件下没有记录").size(12.5).color(C_MUTED));
+                                });
+                            });
+                    } else {
+                        for r in &filtered[..shown] {
+                            let abnormal = is_abnormal(r);
+                            let (label, tone) = client_end_reason_label(&r.end_reason);
+                            let stroke = if abnormal {
+                                Stroke::new(1.0, rgba(tone.r(), tone.g(), tone.b(), 78))
+                            } else {
+                                Stroke::new(1.0, C_LINE_SOFT)
+                            };
+                            Frame::NONE
+                                .fill(C_INPUT)
+                                .stroke(stroke)
+                                .corner_radius(rounded(12))
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 7.0;
+                                        pill(ui, label, tone, rgba(tone.r(), tone.g(), tone.b(), 26));
+                                        ui.label(
+                                            RichText::new(format!("#{} {}", r.id, r.ip))
+                                                .size(13.0)
+                                                .strong()
+                                                .color(C_TEXT),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("在线 {}", format_duration_ms(r.duration_ms)))
+                                                .size(11.0)
+                                                .color(C_TEXT),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("{} 断开", format_local_datetime(r.disconnected_at_ms)))
+                                                .size(10.5)
+                                                .color(C_MUTED),
+                                        );
+                                        if !r.tab_id.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!("标签页 {}", truncate_text(&r.tab_id, 22)))
+                                                    .size(10.0)
+                                                    .color(C_MUTED_2),
+                                            );
+                                        }
+                                    });
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(short_ua(&r.user_agent, 96)).size(10.5).color(C_MUTED_2),
+                                        )
+                                        .truncate(),
+                                    );
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if r.spectate {
+                                            pill(ui, "只读观战", C_ACCENT_LIGHT, rgba(124, 92, 255, 26));
+                                        }
+                                        if r.reconnect_count > 0 {
+                                            pill(
+                                                ui,
+                                                format!("重连 {} 次", r.reconnect_count),
+                                                C_WARN,
+                                                rgba(255, 191, 90, 24),
+                                            );
+                                        }
+                                        if r.input_drops > 0 {
+                                            pill(
+                                                ui,
+                                                format!("输入中断 {} 次", r.input_drops),
+                                                C_WARN,
+                                                rgba(255, 191, 90, 24),
+                                            );
+                                        }
+                                        let mut bits: Vec<String> = Vec::new();
+                                        if r.input_connects > 0 {
+                                            bits.push(format!("输入连接 {} 次", r.input_connects));
+                                        }
+                                        bits.push(format!(
+                                            "已发 {} / {} 帧",
+                                            format_bytes(r.bytes_sent),
+                                            format_count(r.frames_sent)
+                                        ));
+                                        if r.input_packets > 0 {
+                                            bits.push(format!("输入包 {}", format_count(r.input_packets)));
+                                        }
+                                        if let Some(code) = r.ws_close_code {
+                                            bits.push(format!("WS 关闭码 {code}"));
+                                        }
+                                        ui.label(RichText::new(bits.join(" · ")).size(10.5).color(C_MUTED));
+                                    });
+
+                                    let metrics_text = metrics_summary(&r.metrics);
+                                    if !metrics_text.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!("断开时遥测：{metrics_text}"))
+                                                .size(10.5)
+                                                .color(C_ACCENT_LIGHT),
+                                        );
+                                    }
+                                    if let Some(rep) = &r.client_report {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(client_report_summary(rep)).size(10.5).color(C_TEXT),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    if !r.input_last_drop.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!("最近输入中断：{}", truncate_text(&r.input_last_drop, 96)))
+                                                .size(10.5)
+                                                .color(C_WARN),
+                                        );
+                                    }
+                                    if !r.end_detail.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("服务端记录：{}", truncate_text(&r.end_detail, 180)))
+                                                    .size(10.5)
+                                                    .color(C_MUTED_2),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            ui.add_space(6.0);
+                        }
+                        if filtered.len() > shown {
+                            ui.add_space(4.0);
+                            ui.vertical_centered(|ui| {
+                                if small_button(ui, &format!("加载更多（还有 {} 条）", filtered.len() - shown)).clicked() {
+                                    load_more = true;
+                                }
+                            });
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "判定说明：正常结束 = 浏览器主动关闭、主机移出 / 断开全部、主机停止；连接突然丢失、读取 / 发送错误、发送超时、心跳超时、握手失败计为异常。客户端观察来自浏览器下一次重连时的上报。",
+                        )
+                        .size(10.5)
+                        .color(C_MUTED_2),
+                    );
+                });
+                ui.add_space(12.0);
+            });
+
+        if kick_all_clicked {
+            self.state.kick_all_clients();
+            self.toast("已断开全部浏览器客户端", ToastKind::Info);
+        }
+        if let Some(id) = disconnect_id {
+            if self.state.disconnect_client(id) {
+                self.toast(format!("已断开客户端 #{id}"), ToastKind::Info);
+            }
+        }
+        if let Some(f) = filter_clicked {
+            self.conn_filter = f;
+            self.conn_visible = CONN_HISTORY_PAGE_SIZE;
+            self.conn_clear_armed = false;
+        }
+        if load_more {
+            self.conn_visible = self.conn_visible.saturating_add(CONN_HISTORY_PAGE_SIZE);
+        }
+        if arm_clear {
+            self.conn_clear_armed = true;
+        }
+        if cancel_clear {
+            self.conn_clear_armed = false;
+        }
+        if confirm_clear {
+            self.state.clear_client_history();
+            self.conn_clear_armed = false;
+            self.conn_visible = CONN_HISTORY_PAGE_SIZE;
+            self.toast("已清空连接历史记录", ToastKind::Info);
         }
     }
 
@@ -2249,6 +2844,12 @@ impl eframe::App for LauncherApp {
 
 pub fn run(state: Arc<AppState>, port: u16) -> Result<(), String> {
     let app_state = state.clone();
+    // Developer aid for automated UI screenshots: print the pairing code so a test client
+    // can connect while the screenshot is being captured.
+    if std::env::var_os("LUMAPLAY_UI_SHOT").is_some() {
+        println!("Pairing code: {}", state.pairing_code.read());
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1240.0, 820.0])
         .with_min_inner_size([1000.0, 680.0])
@@ -2438,6 +3039,23 @@ fn pill(ui: &mut Ui, label: impl Into<String>, fg: Color32, bg: Color32) {
         .show(ui, |ui| {
             ui.label(RichText::new(label.into()).size(11.0).color(fg));
         });
+}
+
+fn filter_chip(ui: &mut Ui, selected: bool, label: &str, count: usize) -> Response {
+    let fg = if selected { Color32::WHITE } else { C_MUTED };
+    let fill = if selected { C_ACCENT } else { rgba(255, 255, 255, 8) };
+    let stroke = if selected {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0, C_LINE_SOFT)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(format!("{label} {count}")).size(11.5).color(fg))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(rounded(8))
+            .min_size(egui::vec2(0.0, 28.0)),
+    )
 }
 
 fn toggle_switch(ui: &mut Ui, on: &mut bool) -> Response {
@@ -2732,6 +3350,22 @@ fn draw_nav_icon(painter: &egui::Painter, c: Pos2, icon: NavIcon, color: Color32
             painter.line_segment([pos(c.x, c.y + 4.0), pos(c.x, c.y + 7.0)], s);
             draw_play_triangle(painter, pos(c.x + 0.5, c.y - 1.5), 4.6, color);
         }
+        NavIcon::History => {
+            // Small pulse line inside a rounded square: represents connection activity history.
+            let r = Rect::from_min_size(pos(c.x - 8.0, c.y - 8.0), egui::vec2(16.0, 16.0));
+            painter.rect_stroke(r, rounded(3), s, StrokeKind::Inside);
+            let pts = vec![
+                pos(c.x - 5.5, c.y + 1.0),
+                pos(c.x - 2.4, c.y + 1.0),
+                pos(c.x - 1.0, c.y - 3.2),
+                pos(c.x + 1.2, c.y + 3.8),
+                pos(c.x + 2.8, c.y + 1.0),
+                pos(c.x + 5.5, c.y + 1.0),
+            ];
+            for pair in pts.windows(2) {
+                painter.line_segment([pair[0], pair[1]], Stroke::new(1.6, color));
+            }
+        }
         NavIcon::Settings => {
             for (i, dy) in [-6.0f32, 0.0, 6.0].iter().enumerate() {
                 painter.line_segment([pos(c.x - 8.0, c.y + dy), pos(c.x + 8.0, c.y + dy)], s);
@@ -2930,6 +3564,14 @@ fn format_duration_ms(ms: u64) -> String {
     }
 }
 
+/// End reasons that are considered a normal finish (not counted as an abnormal disconnect).
+fn is_normal_end_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "client_close" | "client_disconnect" | "kicked" | "kick_all" | "host_shutdown" | "server_shutdown"
+    )
+}
+
 /// Human label + tone colour for a persisted connection `end_reason`.
 fn client_end_reason_label(reason: &str) -> (&'static str, Color32) {
     match reason {
@@ -2958,6 +3600,151 @@ fn format_local_clock(ms: u64) -> String {
     format!("{:02}:{:02}:{:02}", tod / 3600, (tod % 3600) / 60, tod % 60)
 }
 
+/// Proleptic Gregorian date from days since 1970-01-01 (Howard Hinnant's civil_from_days).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// Full local timestamp `YYYY-MM-DD HH:MM:SS` (UTC+8) for persisted history rows.
+fn format_local_datetime(ms: u64) -> String {
+    let secs = (ms / 1000) as i64 + 8 * 3600;
+    let days = secs.div_euclid(86400);
+    let tod = secs.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let n = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if n < MIB {
+        format!("{:.1} KB", n / KIB)
+    } else if n < GIB {
+        format!("{:.1} MB", n / MIB)
+    } else {
+        format!("{:.2} GB", n / GIB)
+    }
+}
+
+fn truncate_text(text: &str, max: usize) -> String {
+    let cleaned = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.chars().count() > max {
+        let mut out: String = cleaned.chars().take(max).collect();
+        out.push('…');
+        out
+    } else {
+        cleaned
+    }
+}
+
+/// One-line summary of browser telemetry (used by both live status and history rows).
+fn metrics_summary(m: &ClientMetrics) -> String {
+    let mut bits: Vec<String> = Vec::new();
+    if let Some(rtt) = m.rtt_ms {
+        bits.push(format!("RTT {rtt:.0} ms"));
+    }
+    if let Some(fps) = m.fps {
+        if let Some(target) = m.target_fps {
+            bits.push(format!("{fps:.0}/{target:.0} fps"));
+        } else {
+            bits.push(format!("{fps:.0} fps"));
+        }
+    }
+    if let Some(mbps) = m.bitrate_mbps {
+        bits.push(format!("{mbps:.1} Mbps"));
+    }
+    if !m.mode.is_empty() {
+        let mode = match m.mode.as_str() {
+            "webcodecs" => "WebCodecs",
+            "mse" => "MSE",
+            other => other,
+        };
+        bits.push(format!("解码 {mode}"));
+    }
+    if let Some(q) = m.queue {
+        bits.push(format!("队列 {q}"));
+    }
+    if let Some(auto) = m.auto_bitrate {
+        bits.push(format!("自动码率 {}", if auto { "开" } else { "关" }));
+    }
+    if m.resync == Some(true) {
+        bits.push("正在重新同步".to_string());
+    }
+    bits.join(" · ")
+}
+
+/// Human-readable summary of the close observation reported by the browser on its next connect.
+fn client_report_summary(rep: &ClientReport) -> String {
+    let mut bits: Vec<String> = Vec::new();
+    if let Some(code) = rep.code {
+        bits.push(format!("关闭码 {code}"));
+    }
+    if !rep.was_clean {
+        bits.push("非正常关闭".to_string());
+    }
+    if let Some(age) = rep.last_rx_age_ms {
+        bits.push(format!("断开前 {} 秒无主机数据", age / 1000));
+    }
+    match rep.hidden {
+        Some(true) => bits.push("页面在后台".to_string()),
+        Some(false) => bits.push("页面在前台".to_string()),
+        None => {}
+    }
+    match rep.online {
+        Some(false) => bits.push("浏览器离线".to_string()),
+        Some(true) => bits.push("浏览器在线".to_string()),
+        None => {}
+    }
+    if let Some(et) = &rep.effective_type {
+        if !et.is_empty() {
+            bits.push(format!("网络制式 {et}"));
+        }
+    }
+    if let Some(dl) = rep.downlink_mbps {
+        bits.push(format!("下行估算 {dl:.1} Mbps"));
+    }
+    if let Some(rtt) = rep.rtt_ms {
+        bits.push(format!("当时 RTT {rtt:.0} ms"));
+    }
+    if let Some(fps) = rep.fps {
+        bits.push(format!("当时 {fps:.0} fps"));
+    }
+    if let Some(mbps) = rep.bitrate_mbps {
+        bits.push(format!("当时 {mbps:.1} Mbps"));
+    }
+    if let Some(t) = &rep.input_transport {
+        if !t.is_empty() {
+            bits.push(format!("输入通道 {t}"));
+        }
+    }
+    if !rep.reason.is_empty() {
+        bits.push(format!("浏览器原因：{}", truncate_text(&rep.reason, 48)));
+    }
+    if bits.is_empty() {
+        "已上报关闭观察".to_string()
+    } else {
+        format!("客户端观察：{}", bits.join(" · "))
+    }
+}
+
 fn short_ua(ua: &str, max: usize) -> String {
     let cleaned = ua.split_whitespace().collect::<Vec<_>>().join(" ");
     if cleaned.is_empty() {
@@ -2969,5 +3756,73 @@ fn short_ua(ua: &str, max: usize) -> String {
         s
     } else {
         cleaned
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_datetime_formats_utc8() {
+        assert_eq!(format_local_datetime(0), "1970-01-01 08:00:00");
+        // 2024-02-29 00:00:00 UTC (leap day) -> 08:00:00 in UTC+8.
+        assert_eq!(format_local_datetime(1_709_164_800_000), "2024-02-29 08:00:00");
+    }
+
+    #[test]
+    fn connection_filter_matches_abnormal_and_reconnect() {
+        assert!(ConnFilter::All.matches(true, true));
+        assert!(ConnFilter::Abnormal.matches(true, false));
+        assert!(!ConnFilter::Abnormal.matches(false, true));
+        assert!(ConnFilter::Reconnected.matches(false, true));
+        assert!(ConnFilter::Reconnected.matches(true, true));
+        assert!(ConnFilter::Normal.matches(false, false));
+        assert!(!ConnFilter::Normal.matches(false, true));
+        assert!(!ConnFilter::Normal.matches(true, false));
+    }
+
+    #[test]
+    fn end_reason_normal_classification() {
+        for r in ["client_close", "kicked", "kick_all", "host_shutdown", "server_shutdown"] {
+            assert!(is_normal_end_reason(r), "{r} should be normal");
+        }
+        for r in ["idle_timeout", "write_timeout", "connection_lost", "read_error", "handshake_error"] {
+            assert!(!is_normal_end_reason(r), "{r} should be abnormal");
+        }
+    }
+
+    #[test]
+    fn client_report_and_metrics_summary_are_readable() {
+        let rep = ClientReport {
+            code: Some(1006),
+            reason: "e2e simulated drop".to_string(),
+            was_clean: false,
+            last_rx_age_ms: Some(7300),
+            hidden: Some(false),
+            online: Some(true),
+            effective_type: Some("4g".to_string()),
+            ..Default::default()
+        };
+        let text = client_report_summary(&rep);
+        assert!(text.contains("关闭码 1006"));
+        assert!(text.contains("非正常关闭"));
+        assert!(text.contains("断开前 7 秒无主机数据"));
+        assert!(text.contains("网络制式 4g"));
+        let m = ClientMetrics {
+            rtt_ms: Some(12.5),
+            fps: Some(60.0),
+            target_fps: Some(60.0),
+            bitrate_mbps: Some(9.5),
+            queue: Some(0),
+            mode: "webcodecs".to_string(),
+            auto_bitrate: Some(true),
+            ..Default::default()
+        };
+        let line = metrics_summary(&m);
+        assert!(line.contains("RTT 12 ms"));
+        assert!(line.contains("60/60 fps"));
+        assert!(line.contains("解码 WebCodecs"));
+        assert!(line.contains("自动码率 开"));
     }
 }
