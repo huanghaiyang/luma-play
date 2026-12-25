@@ -224,6 +224,24 @@ impl AppState {
         Ok(games[idx].clone())
     }
 
+    /// Import an uploaded image (raw PNG / JPEG / WebP bytes) as the game's cover.
+    pub fn set_cover_bytes(&self, id: &str, bytes: &[u8]) -> Result<GameEntry, String> {
+        let mut games = self.games.write();
+        let idx = games.iter().position(|g| g.id == id).ok_or_else(|| "游戏不存在".to_string())?;
+        let filename = library::import_cover_bytes(&self.data_dir, id, bytes)?;
+        let old_cover = games[idx].cover.clone();
+        games[idx].cover = Some(filename.clone());
+        let updated = games[idx].clone();
+        library::save_games(&self.data_dir, &games)?;
+        if let Some(old) = old_cover {
+            if old != filename && old.starts_with("cover_") {
+                let _ = std::fs::remove_file(library::cover_path(&self.data_dir, &old));
+            }
+        }
+        let _ = std::fs::remove_file(library::cover_path(&self.data_dir, &format!("icon_{}.png", id)));
+        Ok(updated)
+    }
+
     /// Removes the custom cover (or extracted icon) and falls back to the generated gradient card.
     pub fn clear_cover(&self, id: &str) -> Result<GameEntry, String> {
         let mut games = self.games.write();
@@ -420,6 +438,9 @@ impl AppState {
                 }
                 if let Some(q) = profile.quality {
                     next.quality = q;
+                }
+                if let Some(abr) = profile.auto_bitrate {
+                    next.auto_bitrate = abr;
                 }
                 let applied = self.set_live_config(next);
                 if applied != before {

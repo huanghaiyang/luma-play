@@ -404,12 +404,49 @@
         <section class="hub-section">
           <h4><svg><use href="#i-play"/></svg> 游戏库</h4>
           <div id="hub-games" class="hub-list"></div>
+          <div id="hub-game-editor" class="hub-editor" hidden>
+            <div class="hub-editor-head">
+              <b>编辑游戏 · <span id="hub-ge-title"></span></b>
+              <button type="button" class="mini-btn" data-hub="game-edit-cancel">收起</button>
+            </div>
+            <div class="hub-edit-grid">
+              <label class="wide">显示名称<input id="hub-ge-name" type="text" maxlength="80" autocomplete="off"></label>
+              <label class="wide">启动参数<input id="hub-ge-args" type="text" maxlength="1024" placeholder="例如 --windowed -novid" autocomplete="off" spellcheck="false"></label>
+              <label class="wide">工作目录<input id="hub-ge-cwd" type="text" maxlength="512" placeholder="留空 = 游戏所在目录" autocomplete="off" spellcheck="false"></label>
+              <label>帧率（15–120）<input id="hub-ge-fps" type="number" min="15" max="120" step="5" placeholder="跟随全局"></label>
+              <label>分辨率上限<select id="hub-ge-width">
+                <option value="">跟随全局</option>
+                <option value="0">原始分辨率</option>
+                <option value="960">960 px · 540p 级</option>
+                <option value="1280">1280 px · 720p 级</option>
+                <option value="1600">1600 px · 900p 级</option>
+                <option value="1920">1920 px · 1080p 级</option>
+                <option value="2560">2560 px · 2K 级</option>
+                <option value="3840">3840 px · 4K 级</option>
+              </select></label>
+              <label>画质（40–95）<input id="hub-ge-quality" type="number" min="40" max="95" step="1" placeholder="跟随全局"></label>
+              <label>自动码率<select id="hub-ge-abr">
+                <option value="">跟随全局</option>
+                <option value="on">开启 ABR</option>
+                <option value="off">关闭 ABR（固定码率）</option>
+              </select></label>
+            </div>
+            <label class="check-row" for="hub-ge-autocap"><input id="hub-ge-autocap" type="checkbox" checked><span><b>启动后自动切换到游戏窗口</b></span></label>
+            <label class="check-row" for="hub-ge-admin"><input id="hub-ge-admin" type="checkbox"><span><b>以管理员身份启动（触发 UAC）</b></span></label>
+            <div class="hub-btn-row">
+              <button type="button" class="hub-btn primary" data-hub="game-save">保存设置</button>
+              <button type="button" class="hub-btn" data-hub="game-cover-pick">上传封面</button>
+              <button type="button" class="hub-btn" data-hub="game-cover-clear">恢复默认封面</button>
+              <input id="hub-ge-cover" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+            </div>
+            <p class="field-hint">该游戏启动时会临时应用以上帧率 / 分辨率 / 画质 / 自动码率，退出后恢复全局设置。上传图片支持 PNG / JPEG / WebP（≤10 MB），居中裁切为 960×600 封面。</p>
+          </div>
           <div class="hub-add-row">
             <input id="hub-game-path" type="text" placeholder="D:\Games\Game\game.exe 或 .lnk" autocomplete="off" spellcheck="false">
             <input id="hub-game-name" type="text" placeholder="显示名称（可选）" autocomplete="off">
             <button type="button" class="hub-btn primary" data-hub="game-add">添加游戏</button>
           </div>
-          <p class="field-hint">路径是 Windows 主机上的本地路径；封面、单个游戏的帧率/分辨率配置与管理员启动可在 Windows 启动器里继续设置。</p>
+          <p class="field-hint">路径是 Windows 主机上的本地路径；点击游戏卡片上的「配置」可编辑参数、单游戏画质与管理员启动，并可上传封面或恢复默认封面。</p>
         </section>
 
         <section class="hub-section">
@@ -473,6 +510,19 @@
           </div>
           <label class="check-row" for="hub-gp-inv"><input id="hub-gp-inv" type="checkbox"><span><b>反转 Y 轴</b><small>反转左 / 右摇杆的上下方向。</small></span></label>
           <label class="check-row" for="hub-gp-rumble"><input id="hub-gp-rumble" type="checkbox" checked><span><b>手柄震动反馈</b><small>把游戏发往虚拟 Xbox 360 手柄的震动转发到浏览器连接的真实手柄；手机端用短促触觉震动提示。</small></span></label>
+        </section>
+
+        <section class="hub-section touch-only-section">
+          <h4><svg><use href="#i-touch"/></svg> 触控控件调校</h4>
+          <div class="field">
+            <div class="field-head"><label for="hub-touch-scale">触控控件大小</label><span id="hub-touch-scale-val">100%</span></div>
+            <input id="hub-touch-scale" type="range" min="0.8" max="1.1" step="0.01" value="1">
+          </div>
+          <div class="field">
+            <div class="field-head"><label for="hub-touch-opacity">触控控件不透明度</label><span id="hub-touch-opacity-val">100%</span></div>
+            <input id="hub-touch-opacity" type="range" min="0.4" max="1" step="0.01" value="1">
+          </div>
+          <p class="field-hint">只影响手机 / 平板的虚拟手柄与触控板，设置保存在本机浏览器；觉得按键挡画面时可调小或降低不透明度。</p>
         </section>
       </div>
     </aside>

@@ -579,8 +579,46 @@ async function main() {
   console.log('mobile hub:', JSON.stringify(hubMobile));
   check('host hub opens as scrollable in-viewport bottom sheet', !hubMobile.hidden && hubMobile.display !== 'none' && hubMobile.targets > 0 && /开机自启/.test(hubMobile.host) && !hubMobile.dockOpen && hubMobile.controlsDisplay === 'none' && hubMobile.overflowX <= 1 && hubMobile.rect[0] >= 7 && hubMobile.rect[0] + hubMobile.rect[2] <= hubMobile.inner[0] - 7 && hubMobile.rect[1] >= 0 && hubMobile.rect[1] + hubMobile.rect[3] <= hubMobile.inner[1] + 1, JSON.stringify(hubMobile));
   if (args['hub-shot']) { await evaluate(`(() => { try { document.getAnimations().forEach(a => a.finish()); } catch (_) {} })()`); await sleep(150); await captureShot(args['hub-shot']); }
+
+  // Touch control tuning: sliders update CSS vars immediately, persist, scale controls in viewport.
+  const touchTune = await evaluate(`(() => {
+    const s = document.querySelector('#hub-touch-scale'); const o = document.querySelector('#hub-touch-opacity');
+    s.value = '0.9'; s.dispatchEvent(new Event('input', { bubbles: true }));
+    o.value = '0.6'; o.dispatchEvent(new Event('input', { bubbles: true }));
+    return {
+      savedScale: localStorage.getItem('lumaplay.touchScale.v1'),
+      savedOpacity: localStorage.getItem('lumaplay.touchOpacity.v1'),
+      scaleLabel: document.querySelector('#hub-touch-scale-val')?.textContent?.trim(),
+      opacityLabel: document.querySelector('#hub-touch-opacity-val')?.textContent?.trim(),
+      scaleVar: getComputedStyle(document.documentElement).getPropertyValue('--touch-scale').trim(),
+      opacityVar: getComputedStyle(document.documentElement).getPropertyValue('--touch-opacity').trim(),
+    };
+  })()`);
   await clickSelector('#panel-hub [data-close-panel]');
-  await sleep(180);
+  await sleep(350);
+  const applied = await evaluate(`(() => {
+    const layer = document.querySelector('#mobile-controls');
+    const cs = getComputedStyle(layer);
+    const ctrls = [...layer.querySelectorAll('.vg-btn, .vg-stick, .tp-btn')].filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+    const rects = ctrls.map((el) => el.getBoundingClientRect());
+    const inView = rects.length > 0 && rects.every((r) => r.left >= -1 && r.top >= -1 && r.right <= innerWidth + 1 && r.bottom <= innerHeight + 1);
+    return { opacity: parseFloat(cs.opacity), transform: ctrls.length ? getComputedStyle(ctrls[0]).transform : '', inView, count: ctrls.length };
+  })()`);
+  check('mobile touch tuning persists + fades control layer', Math.abs(parseFloat(touchTune.savedScale) - 0.9) < 1e-6 && Math.abs(parseFloat(touchTune.savedOpacity) - 0.6) < 1e-6 && touchTune.scaleLabel === '90%' && touchTune.opacityLabel === '60%' && touchTune.scaleVar === '0.9' && Math.abs(parseFloat(touchTune.opacityVar) - 0.6) < 1e-6, JSON.stringify(touchTune));
+  check('mobile touch tuning scales controls (0.9x) and keeps them in viewport', Math.abs(applied.opacity - 0.6) < 0.05 && /^matrix\(0\.9, 0, 0, 0\.9/.test(applied.transform) && applied.inView, JSON.stringify(applied));
+  await evaluate(`(() => {
+    const s = document.querySelector('#hub-touch-scale'); const o = document.querySelector('#hub-touch-opacity');
+    s.value = '1'; s.dispatchEvent(new Event('input', { bubbles: true }));
+    o.value = '1'; o.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await sleep(300);
+  await evaluate(`(() => { try { document.getAnimations().forEach((a) => a.finish()); } catch (_) {} })()`);
+  const resettled = await evaluate(`(() => {
+    const cs = getComputedStyle(document.querySelector('#mobile-controls'));
+    const ctrls = [...document.querySelectorAll('#mobile-controls .vg-btn, #mobile-controls .vg-stick, #mobile-controls .tp-btn')].filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+    return { opacity: parseFloat(cs.opacity), transform: ctrls.length ? getComputedStyle(ctrls[0]).transform : '', savedScale: localStorage.getItem('lumaplay.touchScale.v1'), savedOpacity: localStorage.getItem('lumaplay.touchOpacity.v1') };
+  })()`);
+  check('mobile touch tuning resets to 100% defaults', Math.abs(resettled.opacity - 1) < 0.02 && /^matrix\(1, 0, 0, 1/.test(resettled.transform) && parseFloat(resettled.savedScale) === 1 && parseFloat(resettled.savedOpacity) === 1, JSON.stringify(resettled));
 
   // ------------------------------------------------------------------
   // 7. Portrait layout containment (virtual gamepad)

@@ -6,8 +6,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path as AxPath, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path as AxPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -52,7 +53,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/games/{id}", patch(api_update_game).delete(api_delete_game))
         .route("/api/games/{id}/launch", post(api_launch_game))
         .route("/api/games/{id}/stop", post(api_stop_game))
-        .route("/api/games/{id}/cover", get(api_game_cover))
+        .route("/api/games/{id}/cover", get(api_game_cover).post(api_game_cover_upload).delete(api_game_cover_delete).layer(DefaultBodyLimit::max(12 * 1024 * 1024)))
         .route("/api/targets", get(api_targets))
         .route("/api/target", post(api_set_target))
         .route("/api/config", post(api_set_config))
@@ -410,6 +411,48 @@ async fn api_game_cover(
     resp
 }
 
+async fn api_game_cover_upload(
+    State(state): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    if body.is_empty() {
+        return bad_request("没有收到图片数据");
+    }
+    if body.len() > 10 * 1024 * 1024 {
+        return bad_request("图片过大（上限 10 MB）");
+    }
+    let st = state.clone();
+    let gid = id.clone();
+    match tokio::task::spawn_blocking(move || st.set_cover_bytes(&gid, &body)).await {
+        Ok(Ok(game)) => Json(json!({"ok": true, "game": game})).into_response(),
+        Ok(Err(e)) => bad_request(e),
+        Err(e) => bad_request(format!("保存封面失败：{e}")),
+    }
+}
+
+async fn api_game_cover_delete(
+    State(state): State<Arc<AppState>>,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = check_auth(&state, &headers, &q, addr.ip()) {
+        return resp;
+    }
+    match state.clear_cover(&id) {
+        Ok(game) => Json(json!({"ok": true, "game": game})).into_response(),
+        Err(e) => bad_request(e),
+    }
+}
+
 async fn api_targets(
     State(state): State<Arc<AppState>>,
     Query(q): Query<HashMap<String, String>>,
@@ -626,6 +669,39 @@ async fn api_recordings_list(
         .into_response()
 }
 
+/// Parses a single HTTP byte range (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`).
+/// Returns inclusive `(start, end)` clamped to the file length.
+fn parse_byte_range(spec: &str, len: u64) -> Result<(u64, u64), ()> {
+    if len == 0 {
+        return Err(());
+    }
+    let spec = spec.trim();
+    let rest = spec.strip_prefix("bytes=").ok_or(())?;
+    let part = rest.split(',').next().unwrap_or("").trim();
+    let (a, b) = part.split_once('-').ok_or(())?;
+    if a.is_empty() {
+        let suffix: u64 = b.trim().parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        let start = len.saturating_sub(suffix);
+        return Ok((start, len - 1));
+    }
+    let start: u64 = a.trim().parse().map_err(|_| ())?;
+    if start >= len {
+        return Err(());
+    }
+    let end = if b.trim().is_empty() {
+        len - 1
+    } else {
+        b.trim().parse::<u64>().map_err(|_| ())?.min(len - 1)
+    };
+    if end < start {
+        return Err(());
+    }
+    Ok((start, end))
+}
+
 async fn api_recording_file(
     State(state): State<Arc<AppState>>,
     AxPath(name): AxPath<String>,
@@ -642,12 +718,45 @@ async fn api_recording_file(
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return (StatusCode::NOT_FOUND, Json(json!({"ok": false, "error": "录制文件不存在"}))).into_response();
     };
+    let total = bytes.len() as u64;
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    if let Some(spec) = range_header {
+        let Ok((start, end)) = parse_byte_range(spec, total) else {
+            let mut resp = (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                Json(json!({"ok": false, "error": "请求的字节范围无效"})),
+            )
+                .into_response();
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total}")) {
+                resp.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            resp.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            return resp;
+        };
+        let slice = bytes[start as usize..=end as usize].to_vec();
+        let mut resp = slice.into_response();
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+        if let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+            resp.headers_mut().insert(header::CONTENT_RANGE, v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&(end - start + 1).to_string()) {
+            resp.headers_mut().insert(header::CONTENT_LENGTH, v);
+        }
+        resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+        resp.headers_mut()
+            .insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
+        resp.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        resp.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        return resp;
+    }
     let mut resp = bytes.into_response();
     resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
     resp.headers_mut()
         .insert(header::CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut().insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     resp
 }
 
@@ -1345,4 +1454,22 @@ pub fn spawn_backend(state: Arc<AppState>, requested_port: u16, ready_tx: std::s
                 }
             });
         });
+}
+#[cfg(test)]
+mod tests {
+    use super::parse_byte_range;
+
+    #[test]
+    fn byte_range_parsing_handles_open_suffix_and_invalid_ranges() {
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Ok((0, 99)));
+        assert_eq!(parse_byte_range("bytes=500-", 1000), Ok((500, 999)));
+        assert_eq!(parse_byte_range("bytes=-120", 1000), Ok((880, 999)));
+        assert_eq!(parse_byte_range("bytes=900-5000", 1000), Ok((900, 999)));
+        assert_eq!(parse_byte_range("bytes=0-0, 5-10", 1000), Ok((0, 0)));
+        assert!(parse_byte_range("bytes=1000-", 1000).is_err());
+        assert!(parse_byte_range("bytes=20-10", 1000).is_err());
+        assert!(parse_byte_range("bytes=-0", 1000).is_err());
+        assert!(parse_byte_range("items=0-10", 1000).is_err());
+        assert!(parse_byte_range("bytes=0-10", 0).is_err());
+    }
 }

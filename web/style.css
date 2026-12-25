@@ -1075,6 +1075,31 @@ body.is-touch .hub-btn, body.is-touch .mini-btn { min-height: 36px; }
 body.is-touch .hub-add-row input, body.is-touch .hub-text { font-size: 16px; min-height: 40px; }
 body.is-touch .hub-target { padding: 10px; }
 
+/* hub game editor */
+.hub-game.is-editing { border-color: rgba(154, 138, 255, 0.65); background: rgba(124, 92, 255, 0.1); }
+.hub-editor { margin-top: 9px; padding: 11px; border-radius: 13px; background: rgba(124, 92, 255, 0.08); border: 1px solid rgba(124, 92, 255, 0.28); }
+.hub-editor[hidden] { display: none; }
+.hub-editor-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 9px; font-size: 12.5px; color: #eef1ff; }
+.hub-editor-head b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hub-edit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+.hub-edit-grid label { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 11px; color: var(--muted-2); }
+.hub-edit-grid label.wide { grid-column: 1 / -1; }
+.hub-edit-grid input, .hub-edit-grid select {
+  width: 100%; min-width: 0; height: 36px; padding: 0 9px; border-radius: 9px; border: 1px solid var(--line);
+  background: rgba(8, 10, 20, 0.72); color: #eef1ff; font-size: 12.5px; outline: none;
+}
+.hub-edit-grid input:focus, .hub-edit-grid select:focus { border-color: rgba(124, 92, 255, 0.75); }
+.hub-editor .check-row { margin: 0 0 6px; padding: 7px 9px; }
+.hub-editor .check-row b { font-size: 11.5px; }
+body.is-touch .hub-edit-grid { grid-template-columns: 1fr; }
+body.is-touch .hub-edit-grid input, body.is-touch .hub-edit-grid select { font-size: 16px; min-height: 42px; }
+
+/* touch control tuning: scale around each control centre, fade the whole layer */
+.mobile-controls { opacity: var(--touch-opacity, 1); transition: opacity 0.15s ease; }
+.vg-btn, .vg-stick, .tp-btn { transform-origin: center; transform: scale(var(--touch-scale, 1)); }
+.vg-btn.pressed { transform: scale(calc(var(--touch-scale, 1) * 0.93)); }
+.tp-btn.pressed { transform: scale(calc(var(--touch-scale, 1) * 0.95)); }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; }
 }

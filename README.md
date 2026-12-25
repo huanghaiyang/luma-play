@@ -12,7 +12,7 @@
 
 - **原生 Windows 启动器（egui / eframe）**
   - 游戏库：添加 `.exe`、`.bat`、`.cmd`、`.com`、`.lnk` 快捷方式或 `.url` 网络快捷方式（按钮选择或直接拖放文件到窗口）。
-  - 自动提取 exe 图标作为封面；支持导入自定义封面（居中裁切为 16:10 / 960×600）、更换封面、恢复默认封面。
+  - 自动提取 exe 图标作为封面；支持导入自定义封面（居中裁切为 16:10 / 960×600）、更换封面、恢复默认封面，可在 Windows 启动器、浏览器 Host Hub 或 API 中完成。
   - 编辑游戏名称、路径、启动参数、工作目录、是否自动切换采集窗口、是否以管理员权限启动，并为单个游戏保存画质配置（帧率 / 分辨率 / 画质 / 自动码率）；一键启动 / 停止，记录游玩次数与上次游玩时间，启动时临时应用该游戏配置，退出后自动恢复全局设置。
   - 启动游戏后自动把采集目标切换到游戏窗口，退出后自动切回主显示器。
   - 「串流与连接」页：二维码 + 6 位配对码、局域网地址一键复制、显示器 / 窗口采集目标切换、手柄后端状态与映射说明、实时画质统计。
@@ -32,11 +32,12 @@
     - **触控板鼠标**：单指滑动相对移动、轻点左键、双指轻点右键、双指滑动滚轮；工具栏提供按住左键 / 右键、`Esc` 与软键盘按钮。
     - **手机软键盘**：点击「键盘」聚焦隐藏输入框，按前后文本 diff 把字母、数字、空格、回车、Tab、常用符号（含 Shift 组合）转成扫描码发送，支持退格；软键盘输入与硬件键盘互不冲突。
     - 触控设备不请求 Pointer Lock；iPhone Safari 不支持页面全屏时提示横屏或「添加到主屏幕」，首选横屏游玩。
+    - **触控控件调校**：Host Hub 新增「触控控件调校」，可调虚拟手柄 / 触控板控件大小（80%–110%）与整层不透明度（40%–100%），通过 CSS 变量 `--touch-scale` / `--touch-opacity` 即时生效并保存到 `localStorage`（`lumaplay.touchScale.v1` / `lumaplay.touchOpacity.v1`）；缩小或半透明后按键更不容易遮挡画面，默认 100% 保持原布局。
     - **PWA / 主屏幕应用**：提供 `manifest.webmanifest`、192 / 512 图标、Apple Touch Icon 与 Service Worker（`sw.js`，导航请求忽略 `?key=`、`/api/` 永不缓存，静态外壳 stale-while-revalidate）。通过 HTTPS 或 localhost 访问时自动注册 Service Worker，可「添加到主屏幕」独立全屏启动；通过普通 `http://局域网 IP` 访问时安全降级为普通网页（浏览器限制 Service Worker / Wake Lock）。串流期间在支持 Wake Lock 的浏览器上请求保持屏幕常亮。
 - **主机中心（浏览器内 Host Hub，底部「主机」按钮）**
-  - **游戏库**：在浏览器中查看主机游戏列表与封面、添加游戏（输入 Windows 本地 `.exe` / 快捷方式路径与可选名称）、启动 / 停止、以管理员身份启动（UAC 提权）。封面裁切与单游戏画质配置仍在 Windows 启动器 / `PATCH /api/games/{id}` 中设置。
+  - **游戏库**：在浏览器中查看主机游戏列表与封面、添加游戏（输入 Windows 本地 `.exe` / 快捷方式路径与可选名称）、启动 / 停止。每张卡片新增「配置」按钮打开游戏编辑器：可修改显示名称、启动参数、工作目录、是否自动切换窗口、是否以管理员身份启动（UAC 提权），以及单游戏 `profile`（帧率 15–120、分辨率上限含「原始分辨率」、H.264 画质 40–95、自动码率 ABR 开 / 关 / 跟随全局）；启动该游戏时临时生效，退出后恢复全局配置。编辑器内可直接「上传封面」或「恢复默认封面」：上传支持 PNG / JPEG / WebP（≤10 MB），主机端居中裁切为 16:10 的 960×600 JPEG 落盘 `data/covers/cover_{id}.jpg`，卡片封面 URL 自动附加版本戳避免浏览器缓存旧图。
   - **采集目标**：列出主机显示器和可见窗口（含进程名与分辨率），点击即可切换采集目标或切回当前窗口，无需回到 Windows 桌面。
-  - **录制与即时回放**：主机后台录制器持续保留最近 30 秒 H.264 码流环形缓冲（从最近关键帧起），点击「开始录制 / 停止并保存」生成 fMP4 文件，或一键「保存最近 30 秒」生成回放；列表支持浏览器内播放与删除。录制/回放文件保存在 `data/recordings/`（仅视频轨，无音频；只在有浏览器连接、采集产生帧时写入）。
+  - **录制与即时回放**：主机后台录制器持续保留最近 30 秒 H.264 码流环形缓冲（从最近关键帧起），点击「开始录制 / 停止并保存」生成 fMP4 文件，或一键「保存最近 30 秒」生成回放；列表支持浏览器内播放与删除；`GET /api/recordings/{name}` 支持标准 HTTP Range（`bytes=a-b`、`bytes=a-`、`bytes=-n`），返回 `206 Partial Content` + `Content-Range` / `Content-Length`，非法或越界范围返回 `416` + `Content-Range: bytes */总长`，方便浏览器 `<video>` 拖动进度与分段缓冲。录制/回放文件保存在 `data/recordings/`（仅视频轨，无音频；只在有浏览器连接、采集产生帧时写入）。
   - **主机托管**：串流期间保持主机唤醒（阻止息屏/睡眠）、一键关闭主机显示器（移动鼠标或按任意键唤醒）、查看/切换当前用户的开机自启（写入 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`）。
   - **连接与安全**：查看在线浏览器（IP、User-Agent、连接时间、是否观战），单独断开某个客户端或断开全部；一键轮换 6 位配对码并生成新链接（旧配对码立即失效，新链接自动写入当前页面地址与本地存储）。**只读观战**：在分享地址末尾加 `&spectate=1`，观战端只接收画面、声音与状态，不能发送键鼠、手柄、配置或关键帧请求。
   - **文本与剪贴板**：向主机输入任意 Unicode 文本（中文、换行、Tab 等经 `KEYEVENTF_UNICODE` / 扫描码注入，移动端也可用 Hub 文本框发送中文）；读取主机剪贴板文本或把文本写入主机剪贴板。
@@ -210,11 +211,11 @@ scripts/
 - **控制消息（WebSocket 文本 JSON）**：`hello` / `status` / `capture_state` / `config` / `audio_config` / `stats` / `pong`（含 `server_time` 用于客户端时钟对齐）/ `rumble`（`left` / `right` 0–1 手柄震动回传）/ `recording`（录制状态实时推送）/ `notice` / `error`；客户端发送 `input`（`keyboard` / `mouse` / `gamepad` / `focus`）、`text`（Unicode 文本）、`ping`、`config`、`keyframe`（按需 IDR）、`release_all` 等。输入优先走 `/api/input` 的 `LUI1` 二进制帧（文本标签 `0x09` + u16 长度 + UTF-8），JSON 仅作为回退。WebSocket `/api/ws?key=...&spectate=1` 为只读观战模式，服务端忽略其输入、配置与关键帧请求。
 - **REST API**（除静态资源与 `/api/connect` 外均需 `?key=<配对码>` 或 `X-Luma-Key` 请求头；除 `/api/connect` 外成功响应均带 `"ok": true`）：
   - `GET /api/connect`、`GET /api/status`
-  - `GET/POST /api/games`、`PATCH/DELETE /api/games/{id}`、`POST /api/games/{id}/launch`、`POST /api/games/{id}/stop`、`GET /api/games/{id}/cover`（返回已保存的封面图）；`PATCH` 支持 `name` / `args` / `cwd` / `auto_capture` / `run_as_admin` / `profile`（`fps` / `max_width` / `quality` / `auto_bitrate`）
+  - `GET/POST /api/games`、`PATCH/DELETE /api/games/{id}`、`POST /api/games/{id}/launch`、`POST /api/games/{id}/stop`、`GET /api/games/{id}/cover`（返回已保存的封面图）、`POST /api/games/{id}/cover`（请求体为原始图片二进制，≤10 MB，裁切保存为 960×600 JPEG）、`DELETE /api/games/{id}/cover`（恢复默认封面并删除自定义封面文件）；`PATCH` 支持 `name` / `args` / `cwd` / `auto_capture` / `run_as_admin` / `profile`（`fps` / `max_width` / `quality` / `auto_bitrate`，均可为 `null` 表示跟随全局）
   - `POST /api/target`、`GET /api/targets`（当前目标 + 显示器与可见窗口列表）、`POST /api/config`（含 `fps` 最高 120 与 `auto_bitrate`）、`POST /api/capture`
   - `GET /api/clients`、`POST /api/clients/{id}/disconnect`（单独踢出，未知 / 已断开返回 404）、`POST /api/clients/disconnect`（断开全部）、`POST /api/pairing/rotate`（轮换配对码，返回新 `key` / `url` / `urls`，旧码立即失效）
   - `GET /api/host/startup`、`POST /api/host/startup`（`{enabled}` 切换开机自启）、`POST /api/host/monitor-off`（关闭显示器）
-  - `GET /api/recording`（录制/环形缓冲状态 + 文件列表）、`POST /api/recording/start`、`POST /api/recording/stop`、`POST /api/recording/replay`（保存最近 30 秒）、`GET /api/recordings`、`GET /api/recordings/{name}`（`video/mp4`，文件名白名单校验）、`DELETE /api/recordings/{name}`
+  - `GET /api/recording`（录制/环形缓冲状态 + 文件列表）、`POST /api/recording/start`、`POST /api/recording/stop`、`POST /api/recording/replay`（保存最近 30 秒）、`GET /api/recordings`、`GET /api/recordings/{name}`（`video/mp4`，文件名白名单校验，支持 `Range` 返回 206 / 416）、`DELETE /api/recordings/{name}`
   - `GET /api/clipboard`、`POST /api/clipboard`（`{text}`）、`POST /api/text`（`{text}`，Unicode 文本注入）
 - **采集目标**：在 GUI 或 API 中切换显示器 / 窗口；启动游戏后后台线程跟踪新窗口并自动切换采集，游戏退出后切回主显示器。
 - **输入注入**：键盘使用扫描码；鼠标支持绝对（桌面）/相对（锁定）移动；所有键鼠输入按批次合并为单次 `SendInput`；手柄在主机端通过 `vigem-client` 驱动虚拟 Xbox 360 手柄，或转换为键盘鼠标事件。
@@ -244,7 +245,7 @@ node scripts/e2e-browser.mjs --url "http://127.0.0.1:18765/?key=<配对码>&mse=
 node scripts/e2e-mobile.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --shot target\mobile-gamepad.png --connect-shot target\mobile-connect.png --dock-shot target\mobile-dock.png --trackpad-shot target\mobile-trackpad.png --panel-shot target\mobile-panel.png --portrait-shot target\mobile-portrait.png --hub-shot target\mobile-hub.png
 ```
 
-- 当前测试基线：`cargo test` **23 项**单元测试全部通过（LUI1 二进制编解码与文本标签、单批 `SendInput`、手柄键鼠映射批处理与畸形包安全测试、H.264 SPS VUI 改写与 `colr` 封装、5.1 / 7.1 下混与声道映射、游戏配置与管理员启动字段补丁、图标提取等）；`scripts/e2e-api.mjs` **75 项**（含 120 FPS / ABR 配置、采集目标列表、录制 / 回放 fMP4 落盘与下载、文本注入、剪贴板往返、观战隔离、单客户端踢出、配对码轮换、PWA 资源）；`scripts/e2e-browser.mjs` **21 项**（桌面串流、AudioWorklet 与 `--audio-fallback` 两种音频路径、浏览器音量和静音开关、二进制输入通道、Hub 面板加载与手柄调校持久化）；`scripts/e2e-mobile.mjs` **38 项**（触控自动识别、配对页移动适配、横 / 竖屏布局、虚拟手柄多点触控与主机 `gamepad_packets` / LUI1 通道、移动底部菜单与浏览器音量滑块、触控板拖拽 / 单击 / 双指右击 / 滚轮 / 按住左键 / Esc、软键盘字符 diff 与主机 `keys_injected`、设置 / 帮助 / Hub 底部 sheet 与面板打开时隐藏触控层、无 JS 错误）。
+- 当前测试基线：`cargo test` **25 项**单元测试全部通过（LUI1 二进制编解码与文本标签、单批 `SendInput`、手柄键鼠映射批处理与畸形包安全测试、H.264 SPS VUI 改写与 `colr` 封装、5.1 / 7.1 下混与声道映射、游戏配置 / `auto_bitrate` 与管理员启动字段补丁、封面上传解码裁切 960×600 与非法图片拒绝、HTTP Range 解析 206/416 边界、图标提取等）；`scripts/e2e-api.mjs` **90 项**（含 120 FPS / ABR 配置、采集目标列表、单游戏 profile / 封面上传与恢复默认、录制 / 回放 fMP4 落盘与下载、Range 206 分段 / 后缀 / 416 拒绝、文本注入、剪贴板往返、观战隔离、单客户端踢出、配对码轮换、PWA 资源）；`scripts/e2e-browser.mjs` **27 项**（桌面串流、AudioWorklet 与 `--audio-fallback` 两种音频路径、浏览器音量和静音开关、二进制输入通道、Hub 面板加载与手柄调校持久化、Hub 游戏编辑器保存单游戏 profile、通过文件输入上传封面 / 恢复默认封面、卡片版本戳封面 URL 与 profile 标签、触控调校滑杆持久化与 CSS 变量）；`scripts/e2e-mobile.mjs` **41 项**（触控自动识别、配对页移动适配、横 / 竖屏布局、虚拟手柄多点触控与主机 `gamepad_packets` / LUI1 通道、移动底部菜单与浏览器音量滑块、触控板拖拽 / 单击 / 双指右击 / 滚轮 / 按住左键 / Esc、软键盘字符 diff 与主机 `keys_injected`、设置 / 帮助 / Hub 底部 sheet 与面板打开时隐藏触控层、触控控件缩放 0.9× / 不透明度 0.6 实时生效并保持视口内、恢复默认、无 JS 错误）。
 
 - `scripts/e2e-api.mjs` 会用系统自带的 `csc.exe` 编译一个 900×620 的 WinForms 测试窗口（`LumaPlayTestGame.exe`）用于验证启动、运行状态与自动切换采集窗口；若 `csc.exe` 不存在会自动跳过启动相关用例。
 - `scripts/e2e-browser.mjs` 仅依赖 Node 22 原生 WebSocket（无 npm 依赖），使用 Edge（或 `--browser` 指定 Chrome）无头模式；在无桌面会话 / 远程会话中桌面画面可能为黑屏，此时 canvas 与统计仍应正常工作。
@@ -269,11 +270,11 @@ node scripts/e2e-mobile.mjs --url "http://127.0.0.1:18765/?key=<配对码>" --sh
   - 仅支持 **Windows 主机**；音频通过 WASAPI 共享模式回环采集默认播放端点的系统混音（Windows 10 1703+ 事件驱动回环，Windows 11 已验证），多声道（5.1 / 7.1）在主机端下混为立体声 16-bit/48 kHz PCM（约 1.55 Mbps）；若主机没有默认播放设备或混音格式不是 float32/PCM16/PCM32，音频会标记为不可用但不影响串流画面与输入。浏览器端需要 WebAudio（`AudioContext`）：优先使用 `AudioWorklet`（安全上下文），局域网 HTTP 或旧浏览器自动回退 `ScriptProcessorNode`，并需一次点击解锁自动播放。
   - 硬件 H.264 MFT（NVENC/AMF）：已实测枚举并激活 `NVIDIA H.264 Encoder MFT`，解锁异步属性后可完成类型协商，但在本机 RTX 3060 Laptop 驱动上即使绑定 `IMFDXGIDeviceManager` 并输入 D3D11 NV12 纹理，`ProcessOutput` 仍返回 `0x8000FFFF`；AMD MFT 激活失败。当前版本继续使用 GPU 缩放/转色（D3D11 pixel shader）+ 同步 inbox H.264 Encoder MFT，硬件编码可改为直接调用 NVENC/AMF SDK 的原生 API 实现零拷贝。尚未接入 WebRTC / WebTransport、HEVC / AV1 或 Opus 音频编码。
   - 仅支持单一运行中游戏与单一采集目标；支持多个浏览器同时观看同一画面与只读观战，但所有客户端共享同一套键鼠 / 手柄输入（不支持多手柄独立控制或进程级音频分轨）。
-  - 录制与回放仅包含 H.264 视频轨（无音频），且只在至少一个浏览器连接、采集持续产生帧时工作；录像文件按完整 fMP4 返回，下载与整段播放可用，HTTP Range 拖动进度尚未支持。
-  - 移动端触控为浏览器虚拟手柄 / 触控板方案，不含原生 App；触控设备上不使用 Pointer Lock，虚拟手柄与触控板在「串流页菜单 → 触控模式」之间切换，横屏体验更佳。移动端触控控件缩放 / 透明度设置尚未提供界面。
+  - 录制与回放仅包含 H.264 视频轨（无音频），且只在至少一个浏览器连接、采集持续产生帧时工作；`GET /api/recordings/{name}` 已支持 HTTP Range（206/416），可用浏览器 `<video>` 拖动进度；Range 响应目前一次性读入内存后切片返回，超长录像的流式分块读取尚未实现。
+  - 移动端触控为浏览器虚拟手柄 / 触控板方案，不含原生 App；触控设备上不使用 Pointer Lock，虚拟手柄与触控板在「串流页菜单 → 触控模式」之间切换，横屏体验更佳。触控控件大小（80%–110%）与不透明度（40%–100%）可在 Host Hub「触控控件调校」中调整并保存到浏览器本地。
   - 无 TLS 加密，仅面向可信局域网使用，请勿把端口暴露到公网。PWA Service Worker 与 Wake Lock 仅在 HTTPS 或 localhost 等安全上下文生效；普通局域网 HTTP 下自动降级为普通网页。开机自启写入当前用户注册表 `HKCU\...\Run`（无需管理员权限）；管理员启动游戏会触发 Windows UAC 提示。
   - 浏览器端优先使用 WebCodecs H.264 解码（`VideoDecoder`，Chrome / Edge 94+ / Safari 16.4+ 等）；不支持时自动回退 MSE H.264（`MediaSource.isTypeSupported('video/mp4; codecs="avc1.xxyyzz"')`）。可用 `?mse=1` 强制走 MSE 做对比；老旧或缺少 H.264 解码器的浏览器会显示错误提示而不能播放。
-  - 封面导入与编辑、单游戏画质配置在原生启动器或 `PATCH /api/games/{id}` 中完成；浏览器 Hub 支持启动 / 停止、管理员启动、添加游戏与展示已有封面，不提供封面上传或单游戏配置表单。
+  - 封面导入与单游戏配置也可在原生启动器或直接调用 `PATCH /api/games/{id}` / `POST /api/games/{id}/cover` 完成；浏览器 Hub 与两者能力对齐。
   - 需要 Windows 10 1903+ / Windows 11 的 Windows Graphics Capture 能力。
 - **数据目录**：调试构建默认 `./data`，发布构建默认在 `<exe 所在目录>/data`；可用 `--data-dir` 或 `LUMAPLAY_DATA_DIR` 覆盖。删除 `data/` 即重置全部设置与游戏库。
 

@@ -320,6 +320,46 @@ async function main() {
     const patch = await api('PATCH', `/api/games/${encodeURIComponent(created.id)}`, { body: { name: '测试游戏 · 改名', args: '--demo', auto_capture: true } });
     check('PATCH /api/games updates fields', patch.status === 200 && patch.json?.game?.name === '测试游戏 · 改名' && patch.json?.game?.args === '--demo', JSON.stringify({ name: patch.json?.game?.name, args: patch.json?.game?.args }));
 
+    // Per-game profile including ABR toggle, then reset to defaults for the launch test.
+    const profPatch = await api('PATCH', `/api/games/${encodeURIComponent(created.id)}`, { body: { profile: { fps: 60, max_width: 1280, quality: 72, auto_bitrate: false } } });
+    const pp = profPatch.json?.game?.profile;
+    check('PATCH /api/games profile stores fps/width/quality/auto_bitrate', profPatch.status === 200 && pp?.fps === 60 && pp?.max_width === 1280 && pp?.quality === 72 && pp?.auto_bitrate === false, JSON.stringify(pp));
+    const profClear = await api('PATCH', `/api/games/${encodeURIComponent(created.id)}`, { body: { profile: null } });
+    check('PATCH /api/games profile:null clears per-game profile', profClear.status === 200 && profClear.json?.game?.profile === null);
+
+    // Custom cover upload (raw image bytes) → 960×600 JPEG, then restore default.
+    {
+      const png = fs.readFileSync(path.join('web', 'icon-512.png'));
+      const up = await fetch(base + `/api/games/${encodeURIComponent(created.id)}/cover`, {
+        method: 'POST', headers: { 'x-luma-key': key, 'content-type': 'image/png' }, body: png,
+      });
+      const upJson = await up.json().catch(() => null);
+      const newCover = upJson?.game?.cover;
+      check('POST /api/games/{id}/cover uploads custom cover', up.status === 200 && upJson?.ok === true && typeof newCover === 'string' && newCover.startsWith('cover_') && newCover.endsWith('.jpg'), String(newCover));
+      if (args['data-dir'] && newCover) {
+        const p = path.join(path.resolve(args['data-dir']), 'covers', newCover);
+        const ok = fs.existsSync(p) && fs.statSync(p).size > 1000;
+        check('uploaded cover saved as JPEG in data-dir/covers', ok, `${p} (${fs.existsSync(p) ? fs.statSync(p).size : 0} bytes)`);
+      }
+      const got = await fetch(base + `/api/games/${encodeURIComponent(created.id)}/cover?key=${encodeURIComponent(key)}`);
+      const gotBuf = Buffer.from(await got.arrayBuffer());
+      check('GET cover returns uploaded JPEG', got.status === 200 && /image\/jpeg/.test(got.headers.get('content-type') || '') && gotBuf[0] === 0xff && gotBuf[1] === 0xd8, `${got.status} ${got.headers.get('content-type')} ${gotBuf.length} bytes`);
+      const badUp = await fetch(base + `/api/games/${encodeURIComponent(created.id)}/cover`, {
+        method: 'POST', headers: { 'x-luma-key': key, 'content-type': 'image/png' }, body: Buffer.from('not an image'),
+      });
+      check('POST cover rejects invalid image bytes', badUp.status === 400);
+      const wrongMethodAuth = await fetch(base + `/api/games/${encodeURIComponent(created.id)}/cover`, {
+        method: 'POST', headers: { 'content-type': 'image/png' }, body: png,
+      });
+      check('POST cover requires auth key', wrongMethodAuth.status === 401 || wrongMethodAuth.status === 403, `status=${wrongMethodAuth.status}`);
+      const delCover = await api('DELETE', `/api/games/${encodeURIComponent(created.id)}/cover`);
+      check('DELETE /api/games/{id}/cover restores default', delCover.status === 200 && delCover.json?.ok === true && !delCover.json?.game?.cover, `cover=${delCover.json?.game?.cover}`);
+      if (args['data-dir'] && newCover) {
+        const p = path.join(path.resolve(args['data-dir']), 'covers', newCover);
+        check('custom cover file removed after restore', !fs.existsSync(p), p);
+      }
+    }
+
     const badPath = await api('PATCH', `/api/games/${encodeURIComponent(created.id)}`, { body: { path: 'Z:\\definitely\\missing\\game.exe' } });
     check('PATCH keeps existing path when new path is missing', badPath.status === 200 && badPath.json?.game?.path === fixture);
 
@@ -447,6 +487,25 @@ async function main() {
       const res = await fetch(file);
       const buf = Buffer.from(await res.arrayBuffer());
       check('recording file is downloadable fMP4', res.status === 200 && /video\/mp4/.test(res.headers.get('content-type') || '') && buf.length > 1000 && buf.subarray(4, 8).toString('ascii') === 'ftyp' && buf.includes(Buffer.from('moov')) && buf.includes(Buffer.from('moof')), `${buf.length} bytes`);
+      check('recording response advertises Accept-Ranges: bytes', res.headers.get('accept-ranges') === 'bytes', String(res.headers.get('accept-ranges')));
+      // HTTP Range support for <video> seeking / progressive playback.
+      {
+        const r1 = await fetch(file, { headers: { Range: 'bytes=0-63' } });
+        const b1 = Buffer.from(await r1.arrayBuffer());
+        check('Range bytes=0-63 returns 206 with matching slice', r1.status === 206 && b1.length === 64 && b1.equals(buf.subarray(0, 64)) && r1.headers.get('content-range') === `bytes 0-63/${buf.length}` && r1.headers.get('content-length') === '64', `${r1.status} ${r1.headers.get('content-range')} len=${b1.length}`);
+        const mid = Math.floor(buf.length / 2);
+        const r2 = await fetch(file, { headers: { Range: `bytes=${mid}-` } });
+        const b2 = Buffer.from(await r2.arrayBuffer());
+        check('open-ended Range bytes=mid- returns tail', r2.status === 206 && b2.equals(buf.subarray(mid)) && r2.headers.get('content-range') === `bytes ${mid}-${buf.length - 1}/${buf.length}`, `${r2.status} ${r2.headers.get('content-range')} len=${b2.length}`);
+        const r3 = await fetch(file, { headers: { Range: 'bytes=-128' } });
+        const b3 = Buffer.from(await r3.arrayBuffer());
+        check('suffix Range bytes=-128 returns last 128 bytes', r3.status === 206 && b3.length === 128 && b3.equals(buf.subarray(buf.length - 128)) && r3.headers.get('content-range') === `bytes ${buf.length - 128}-${buf.length - 1}/${buf.length}`, `${r3.status} ${r3.headers.get('content-range')}`);
+        const r4 = await fetch(file, { headers: { Range: 'bytes=999999999-' } });
+        const r4j = await r4.json().catch(() => null);
+        check('unsatisfiable Range returns 416 with Content-Range', r4.status === 416 && r4.headers.get('content-range') === `bytes */${buf.length}` && r4.headers.get('accept-ranges') === 'bytes' && r4j?.ok === false, `${r4.status} ${r4.headers.get('content-range')}`);
+        const r5 = await fetch(file, { headers: { Range: 'bytes=20-10' } });
+        check('reversed Range returns 416', r5.status === 416, `status=${r5.status}`);
+      }
       if (args['data-dir']) {
         const p = path.join(path.resolve(args['data-dir']), 'recordings', savedName);
         check('recording file written to data-dir/recordings', fs.existsSync(p), p);

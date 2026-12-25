@@ -174,7 +174,7 @@ async function main() {
     if (p.type === 'error') jsErrors.push('console.error: ' + p.args.map((a) => a.value ?? a.description ?? '').join(' '));
   });
   on('Log.entryAdded', (p) => {
-    if (p.entry?.level === 'error') jsErrors.push('log: ' + p.entry.text);
+    if (p.entry?.level === 'error') jsErrors.push('log: ' + p.entry.text + (p.entry.url ? ' @ ' + p.entry.url : ''));
   });
 
   // Fake a standard gamepad before any page script runs.
@@ -381,6 +381,28 @@ async function main() {
   await clickSelector('#panel-help [data-close-panel]');
   await sleep(150);
 
+  // Prepare a throw-away library entry so the hub editor/cover flow can be exercised.
+  let cfgGameId = null;
+  let cfgCreated = false;
+  const cfgFixture = path.resolve(args.fixtureDir || 'target/e2e-fixtures', 'LumaPlayTestGame.exe');
+  if (fs.existsSync(cfgFixture)) {
+    const add = await fetch(`${apiBase}/api/games`, {
+      method: 'POST', headers: { 'x-luma-key': pairingKey, 'content-type': 'application/json' },
+      body: JSON.stringify({ path: cfgFixture, name: 'HubConfig E2E' }),
+    });
+    const j = await add.json().catch(() => null);
+    if (j?.game?.id) {
+      cfgGameId = j.game.id;
+      cfgCreated = j.added === true;
+      if (!cfgCreated) {
+        await fetch(`${apiBase}/api/games/${encodeURIComponent(cfgGameId)}`, {
+          method: 'PATCH', headers: { 'x-luma-key': pairingKey, 'content-type': 'application/json' },
+          body: JSON.stringify({ name: 'HubConfig E2E', args: '', profile: null }),
+        });
+      }
+    }
+  }
+
   // Host hub panel: library, targets, recording, host controls, clients, text, gamepad tune.
   await clickSelector('#btn-hub');
   await sleep(300);
@@ -413,6 +435,107 @@ async function main() {
     return out;
   })()`);
   check('hub gamepad tuning updates live metrics + localStorage', Math.abs((gp.tune?.deadzone ?? -1) - 0.2) < 1e-6 && Math.abs((gp.saved?.deadzone ?? -1) - 0.2) < 1e-6 && gp.label === '0.20', JSON.stringify(gp));
+
+  // Hub per-game editor: open → fill profile → save → verify via REST.
+  if (cfgGameId) {
+    const opened = await evaluate(`(() => {
+      const cards = [...document.querySelectorAll('#hub-games .hub-game')];
+      const card = cards.find((c) => c.textContent.includes('HubConfig E2E'));
+      if (!card) return { found: false, count: cards.length };
+      const btn = card.querySelector('[data-hub="game-edit"]');
+      if (!btn) return { found: true, button: false };
+      btn.click();
+      return { found: true, button: true };
+    })()`);
+    const editorOpen = await waitFor(async () => {
+      const v = await evaluate(`(() => {
+        const ed = document.querySelector('#hub-game-editor');
+        return { hidden: ed.hidden, name: document.querySelector('#hub-ge-name')?.value || '', title: document.querySelector('#hub-ge-title')?.textContent || '' };
+      })()`);
+      return !v.hidden && v.name === 'HubConfig E2E' ? v : null;
+    }, 4000, 'hub game editor opens').catch(() => null);
+    check('hub game editor opens with game fields', !!opened.found && opened.button && !!editorOpen && /HubConfig E2E/.test(editorOpen.title), JSON.stringify({ opened, editorOpen }));
+    await evaluate(`(() => {
+      const set = (id, value) => { const el = document.querySelector(id); el.value = value; el.dispatchEvent(new Event('input', { bubbles: true })); };
+      set('#hub-ge-args', '--hub-test');
+      set('#hub-ge-fps', '90');
+      set('#hub-ge-width', '1600');
+      set('#hub-ge-quality', '80');
+      set('#hub-ge-abr', 'on');
+    })()`);
+    await clickSelector('#hub-game-editor [data-hub="game-save"]');
+    const saved = await waitFor(async () => {
+      const res = await fetch(`${apiBase}/api/games?key=${encodeURIComponent(pairingKey)}`);
+      const j = await res.json().catch(() => null);
+      const g = j?.games?.find((x) => x.id === cfgGameId);
+      return g && g.args === '--hub-test' && g.profile?.fps === 90 && g.profile?.max_width === 1600 && g.profile?.quality === 80 && g.profile?.auto_bitrate === true ? g : null;
+    }, 5000, 'hub game profile saved').catch(() => null);
+    const editorClosed = await evaluate(`document.querySelector('#hub-game-editor').hidden === true`);
+    check('hub game editor saves per-game profile (fps/width/quality/ABR) + closes', !!saved && editorClosed, JSON.stringify(saved ? { args: saved.args, profile: saved.profile } : null));
+
+    // Cover upload through the real file input (CDP DOM.setFileInputFiles), then restore default.
+    const iconPath = path.resolve('web/icon-512.png');
+    await evaluate(`(() => {
+      const cards = [...document.querySelectorAll('#hub-games .hub-game')];
+      const card = cards.find((c) => c.textContent.includes('HubConfig E2E'));
+      card?.querySelector('[data-hub="game-edit"]')?.click();
+    })()`);
+    await waitFor(async () => await evaluate(`!document.querySelector('#hub-game-editor').hidden`), 3000, 'editor reopens');
+    const docNode = await send('DOM.getDocument', { depth: 1 });
+    const inputNode = await send('DOM.querySelector', { nodeId: docNode.root.nodeId, selector: '#hub-ge-cover' });
+    if (inputNode?.nodeId && fs.existsSync(iconPath)) {
+      await send('DOM.setFileInputFiles', { nodeId: inputNode.nodeId, files: [iconPath] });
+    }
+    const uploaded = await waitFor(async () => {
+      const res = await fetch(`${apiBase}/api/games?key=${encodeURIComponent(pairingKey)}`);
+      const j = await res.json().catch(() => null);
+      const g = j?.games?.find((x) => x.id === cfgGameId);
+      return g && typeof g.cover === 'string' && g.cover.startsWith('cover_') ? g.cover : null;
+    }, 6000, 'cover uploaded via hub file input').catch(() => null);
+    check('hub file input uploads custom cover (stored as cover_*.jpg)', !!uploaded, String(uploaded));
+    const coverShown = await waitFor(async () => {
+      const v = await evaluate(`(() => {
+        const cards = [...document.querySelectorAll('#hub-games .hub-game')];
+        const card = cards.find((c) => c.textContent.includes('HubConfig E2E'));
+        const img = card?.querySelector('img.hub-cover');
+        const tags = card ? [...card.querySelectorAll('.hub-tag')].map((t) => t.textContent) : [];
+        return { src: img?.getAttribute('src') || '', tags };
+      })()`);
+      return /v=\d+/.test(v.src) && v.tags.some((t) => /90 FPS/.test(t)) && v.tags.some((t) => /ABR/.test(t)) ? v : null;
+    }, 5000, 'hub card re-renders with new cover + profile tags').catch(() => null);
+    check('hub game card shows cache-busted cover URL + profile tags', !!coverShown, JSON.stringify(coverShown));
+    await evaluate(`document.querySelector('#hub-game-editor [data-hub="game-cover-clear"]')?.click()`);
+    const cleared = await waitFor(async () => {
+      const res = await fetch(`${apiBase}/api/games?key=${encodeURIComponent(pairingKey)}`);
+      const j = await res.json().catch(() => null);
+      const g = j?.games?.find((x) => x.id === cfgGameId);
+      return g && !g.cover;
+    }, 5000, 'cover restored to default').catch(() => false);
+    check('hub "恢复默认封面" clears custom cover', !!cleared);
+  }
+
+  // Touch tuning sliders persist to localStorage + CSS variables (desktop preview still exposes them).
+  const tt = await evaluate(`(() => {
+    const s = document.querySelector('#hub-touch-scale');
+    const o = document.querySelector('#hub-touch-opacity');
+    s.value = '0.9'; s.dispatchEvent(new Event('input', { bubbles: true }));
+    o.value = '0.6'; o.dispatchEvent(new Event('input', { bubbles: true }));
+    const root = getComputedStyle(document.documentElement);
+    const out = {
+      scaleVar: root.getPropertyValue('--touch-scale').trim(),
+      opacityVar: root.getPropertyValue('--touch-opacity').trim(),
+      scaleLabel: document.querySelector('#hub-touch-scale-val')?.textContent?.trim(),
+      opacityLabel: document.querySelector('#hub-touch-opacity-val')?.textContent?.trim(),
+      savedScale: localStorage.getItem('lumaplay.touchScale.v1'),
+      savedOpacity: localStorage.getItem('lumaplay.touchOpacity.v1'),
+      metrics: window.__lumaMetrics().touchTune,
+    };
+    s.value = '1'; s.dispatchEvent(new Event('input', { bubbles: true }));
+    o.value = '1'; o.dispatchEvent(new Event('input', { bubbles: true }));
+    return out;
+  })()`);
+  check('hub touch tuning updates CSS vars/labels/metrics + localStorage', tt.scaleVar === '0.9' && Math.abs(parseFloat(tt.opacityVar) - 0.6) < 1e-6 && tt.scaleLabel === '90%' && tt.opacityLabel === '60%' && Math.abs(parseFloat(tt.savedScale) - 0.9) < 1e-6 && Math.abs(parseFloat(tt.savedOpacity) - 0.6) < 1e-6 && Math.abs((tt.metrics?.opacity ?? -1) - 0.6) < 1e-6, JSON.stringify(tt));
+
   if (args['hub-shot']) {
     await evaluate(`(() => { try { document.getAnimations().forEach(a => a.finish()); } catch (_) {} })()`);
     await sleep(150);
@@ -420,6 +543,10 @@ async function main() {
     fs.mkdirSync(path.dirname(hs), { recursive: true });
     await captureShot(hs);
     console.log('saved screenshot:', hs);
+  }
+
+  if (cfgCreated && cfgGameId) {
+    await fetch(`${apiBase}/api/games/${encodeURIComponent(cfgGameId)}`, { method: 'DELETE', headers: { 'x-luma-key': pairingKey } }).catch(() => {});
   }
 
   check('no browser JS errors', jsErrors.length === 0, jsErrors.slice(0, 4).join(' | '));

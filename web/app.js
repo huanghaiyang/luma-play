@@ -18,6 +18,7 @@
     touchMode: 'lumaplay.touchMode.v1',
     gamepad: 'lumaplay.gamepad.v1',
     touchScale: 'lumaplay.touchScale.v1',
+    touchOpacity: 'lumaplay.touchOpacity.v1',
   };
   const PRESETS = {
     smooth: { fps: 60, max_width: 1280, quality: 72 },
@@ -315,8 +316,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     mediaLatencyMs: null,
     panels: { settings: false, help: false, hub: false },
     spectate: false,
-    hub: { recording: null, recordings: [], clients: [], targets: null, games: [], startup: null, busy: false },
+    hub: { recording: null, recordings: [], clients: [], targets: null, games: [], startup: null, busy: false, editingId: null, coverBust: {} },
     gamepadTune: { deadzone: 0.08, sensitivity: 1, invertY: false, rumble: true },
+    touchTune: { scale: 1, opacity: 1 },
     touchUi: false,
     touchMode: 'gamepad',
     mobileDockOpen: false,
@@ -459,6 +461,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       'hub-games', 'hub-game-path', 'hub-game-name', 'hub-targets', 'hub-rec-status',
       'hub-rec-list', 'hub-rec-start', 'hub-rec-stop', 'hub-rec-replay', 'hub-text',
       'hub-gp-dz', 'hub-gp-dz-val', 'hub-gp-sens', 'hub-gp-sens-val', 'hub-gp-inv', 'hub-gp-rumble',
+      'hub-game-editor', 'hub-ge-title', 'hub-ge-name', 'hub-ge-args', 'hub-ge-cwd', 'hub-ge-fps',
+      'hub-ge-width', 'hub-ge-quality', 'hub-ge-abr', 'hub-ge-autocap', 'hub-ge-admin', 'hub-ge-cover',
+      'hub-touch-scale', 'hub-touch-scale-val', 'hub-touch-opacity', 'hub-touch-opacity-val',
     ];
     ids.forEach((id) => {
       const camel = id.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -3308,17 +3313,85 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (els.hubGpRumble) els.hubGpRumble.checked = t.rumble !== false;
   }
 
+  function loadTouchTune() {
+    const read = (key, def) => {
+      const v = parseFloat(localStorage.getItem(key));
+      return Number.isFinite(v) ? v : def;
+    };
+    return {
+      scale: clamp(read(STORAGE.touchScale, 1), 0.8, 1.1),
+      opacity: clamp(read(STORAGE.touchOpacity, 1), 0.4, 1),
+    };
+  }
+  function saveTouchTune() {
+    try {
+      localStorage.setItem(STORAGE.touchScale, String(state.touchTune.scale));
+      localStorage.setItem(STORAGE.touchOpacity, String(state.touchTune.opacity));
+    } catch (_) { /* ignore */ }
+  }
+  function applyTouchTune() {
+    const s = document.documentElement.style;
+    s.setProperty('--touch-scale', String(state.touchTune.scale));
+    s.setProperty('--touch-opacity', String(state.touchTune.opacity));
+  }
+  function renderTouchTune() {
+    const t = state.touchTune;
+    if (els.hubTouchScale) { els.hubTouchScale.value = String(t.scale); els.hubTouchScaleVal.textContent = `${Math.round(t.scale * 100)}%`; }
+    if (els.hubTouchOpacity) { els.hubTouchOpacity.value = String(t.opacity); els.hubTouchOpacityVal.textContent = `${Math.round(t.opacity * 100)}%`; }
+  }
+
+  function openGameEditor(id) {
+    const g = (state.hub.games || []).find((x) => x.id === id);
+    if (!g || !els.hubGameEditor) { toast('没有找到该游戏，请刷新列表'); return; }
+    state.hub.editingId = id;
+    const p = g.profile || {};
+    if (els.hubGeTitle) els.hubGeTitle.textContent = g.name || '';
+    if (els.hubGeName) els.hubGeName.value = g.name || '';
+    if (els.hubGeArgs) els.hubGeArgs.value = g.args || '';
+    if (els.hubGeCwd) els.hubGeCwd.value = g.working_dir || '';
+    if (els.hubGeFps) els.hubGeFps.value = p.fps != null ? String(p.fps) : '';
+    if (els.hubGeWidth) {
+      const w = p.max_width != null ? String(p.max_width) : '';
+      const has = Array.from(els.hubGeWidth.options).some((o) => o.value === w);
+      if (w && !has) {
+        const opt = document.createElement('option');
+        opt.value = w; opt.textContent = `${w} px（当前自定义）`;
+        els.hubGeWidth.appendChild(opt);
+      }
+      els.hubGeWidth.value = w;
+    }
+    if (els.hubGeQuality) els.hubGeQuality.value = p.quality != null ? String(p.quality) : '';
+    if (els.hubGeAbr) els.hubGeAbr.value = p.auto_bitrate === true ? 'on' : p.auto_bitrate === false ? 'off' : '';
+    if (els.hubGeAutocap) els.hubGeAutocap.checked = g.auto_capture !== false;
+    if (els.hubGeAdmin) els.hubGeAdmin.checked = !!g.run_as_admin;
+    if (els.hubGeCover) els.hubGeCover.value = '';
+    els.hubGameEditor.hidden = false;
+    renderHubGames();
+    try { els.hubGameEditor.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (_) { /* ignore */ }
+  }
+
+  function closeGameEditor() {
+    state.hub.editingId = null;
+    if (els.hubGameEditor) els.hubGameEditor.hidden = true;
+    renderHubGames();
+  }
+
   function openHub() {
     renderHub();
     renderGamepadTune();
+    renderTouchTune();
     refreshHub().catch(() => {});
   }
 
+  let hubRefreshSeq = 0;
   async function refreshHub() {
+    const seq = ++hubRefreshSeq;
     const get = (p) => apiFetch(p).catch(() => null);
     const [clients, games, targets, rec, host] = await Promise.all([
       get('/api/clients'), get('/api/games'), get('/api/targets'), get('/api/recording'), get('/api/host/startup'),
     ]);
+    // A newer refresh (e.g. after saving the editor or changing a cover) superseded this one.
+    if (seq !== hubRefreshSeq) return;
     if (clients) state.hub.clients = clients.clients || [];
     if (games) state.hub.games = games.games || [];
     if (targets) state.hub.targets = targets;
@@ -3412,11 +3485,19 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     const running = state.running;
     els.hubGames.innerHTML = games.map((g) => {
       const isRunning = !!(running && running.game_id === g.id);
-      const cover = g.cover ? `<img class="hub-cover" src="${withKey(`/api/games/${encodeURIComponent(g.id)}/cover`)}" alt="">` : `<div class="hub-cover hub-cover-fallback">${escHtml((g.name || '?').slice(0, 1).toUpperCase())}</div>`;
-      const prof = g.profile && Object.keys(g.profile).length
-        ? `<span class="hub-tag">${g.profile.fps ? `${g.profile.fps} FPS` : ''}${g.profile.fps && g.profile.max_width ? ' · ' : ''}${g.profile.max_width ? `${g.profile.max_width}px` : ''}</span>`
-        : '';
-      return `<div class="hub-game ${isRunning ? 'is-running' : ''}">
+      const bust = state.hub.coverBust && state.hub.coverBust[g.id] ? `?v=${state.hub.coverBust[g.id]}` : '';
+      const cover = g.cover ? `<img class="hub-cover" src="${withKey(`/api/games/${encodeURIComponent(g.id)}/cover${bust}`)}" alt="">` : `<div class="hub-cover hub-cover-fallback">${escHtml((g.name || '?').slice(0, 1).toUpperCase())}</div>`;
+      const parts = [];
+      if (g.profile) {
+        if (g.profile.fps != null) parts.push(`${g.profile.fps} FPS`);
+        if (g.profile.max_width != null) parts.push(g.profile.max_width === 0 ? '原始分辨率' : `${g.profile.max_width}px`);
+        if (g.profile.quality != null) parts.push(`画质 ${g.profile.quality}`);
+        if (g.profile.auto_bitrate === false) parts.push('固定码率');
+        else if (g.profile.auto_bitrate === true) parts.push('ABR');
+      }
+      const prof = parts.length ? `<span class="hub-tag">${escHtml(parts.join(' · '))}</span>` : '';
+      const editing = state.hub.editingId === g.id;
+      return `<div class="hub-game ${isRunning ? 'is-running' : ''} ${editing ? 'is-editing' : ''}">
         ${cover}
         <div class="hub-row-main">
           <b>${escHtml(g.name)} ${isRunning ? '<span class="hub-tag live">运行中</span>' : ''} ${g.run_as_admin ? '<span class="hub-tag">管理员</span>' : ''} ${prof}</b>
@@ -3426,7 +3507,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
           ${isRunning
             ? `<button class="mini-btn danger" type="button" data-hub="game-stop">停止</button>`
             : `<button class="mini-btn primary" type="button" data-hub="game-launch" data-id="${escHtml(g.id)}">启动</button>`}
-          <button class="mini-btn" type="button" data-hub="game-admin" data-id="${escHtml(g.id)}">${g.run_as_admin ? '取消管理员' : '管理员启动'}</button>
+          <button class="mini-btn" type="button" data-hub="game-edit" data-id="${escHtml(g.id)}">${editing ? '编辑中' : '配置'}</button>
         </div>
       </div>`;
     }).join('');
@@ -3507,6 +3588,61 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         });
         toast(!g.run_as_admin ? '已设为以管理员身份启动（每次启动会弹出 UAC）' : '已取消管理员启动');
       }
+      else if (act === 'game-edit') { openGameEditor(btn.dataset.id); return; }
+      else if (act === 'game-edit-cancel') { closeGameEditor(); return; }
+      else if (act === 'game-cover-pick') {
+        if (!state.hub.editingId) return;
+        if (els.hubGeCover) els.hubGeCover.click();
+        return;
+      }
+      else if (act === 'game-cover-clear') {
+        const id = state.hub.editingId;
+        if (!id) { toast('请先点击游戏卡片上的「配置」'); return; }
+        await apiFetch(`/api/games/${encodeURIComponent(id)}/cover`, { method: 'DELETE' });
+        hubRefreshSeq++;
+        const g = (state.hub.games || []).find((x) => x.id === id);
+        if (g) g.cover = null;
+        renderHubGames();
+        toast('已恢复默认封面');
+      }
+      else if (act === 'game-save') {
+        const id = state.hub.editingId;
+        if (!id) { toast('请先点击游戏卡片上的「配置」'); return; }
+        const numOrNull = (el, min, max) => {
+          const raw = el ? String(el.value || '').trim() : '';
+          if (raw === '') return null;
+          const n = Number(raw);
+          return Number.isFinite(n) ? clampInt(n, min, max) : null;
+        };
+        const fps = numOrNull(els.hubGeFps, 15, 120);
+        const quality = numOrNull(els.hubGeQuality, 40, 95);
+        const widthRaw = els.hubGeWidth ? String(els.hubGeWidth.value || '') : '';
+        const maxWidth = widthRaw === '' ? null : Number(widthRaw);
+        const abrRaw = els.hubGeAbr ? String(els.hubGeAbr.value || '') : '';
+        const autoBitrate = abrRaw === 'on' ? true : abrRaw === 'off' ? false : null;
+        const hasProfile = fps != null || maxWidth != null || quality != null || autoBitrate != null;
+        const payload = {
+          name: (els.hubGeName && els.hubGeName.value || '').trim(),
+          args: els.hubGeArgs ? els.hubGeArgs.value || '' : '',
+          working_dir: (els.hubGeCwd && els.hubGeCwd.value || '').trim(),
+          auto_capture: els.hubGeAutocap ? !!els.hubGeAutocap.checked : true,
+          run_as_admin: els.hubGeAdmin ? !!els.hubGeAdmin.checked : false,
+          profile: hasProfile ? { fps, max_width: maxWidth, quality, auto_bitrate: autoBitrate } : null,
+        };
+        const res = await apiFetch(`/api/games/${encodeURIComponent(id)}`, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const savedName = res && res.game ? res.game.name : payload.name;
+        if (res && res.game) {
+          const i = (state.hub.games || []).findIndex((x) => x.id === id);
+          if (i >= 0) state.hub.games[i] = res.game;
+        }
+        toast(`已保存「${savedName}」的设置`, 2800);
+        state.hub.editingId = null;
+        if (els.hubGameEditor) els.hubGameEditor.hidden = true;
+        renderHubGames();
+      }
       else if (act === 'game-add') {
         const path = (els.hubGamePath && els.hubGamePath.value || '').trim();
         const name = (els.hubGameName && els.hubGameName.value || '').trim();
@@ -3554,6 +3690,41 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     tuneInput(els.hubGpSens, (el) => { state.gamepadTune.sensitivity = clamp(parseFloat(el.value) || 1, 0.4, 2.5); });
     tuneInput(els.hubGpInv, (el) => { state.gamepadTune.invertY = !!el.checked; });
     tuneInput(els.hubGpRumble, (el) => { state.gamepadTune.rumble = !!el.checked; });
+
+    if (els.hubGeCover) {
+      els.hubGeCover.addEventListener('change', async () => {
+        const file = els.hubGeCover.files && els.hubGeCover.files[0];
+        els.hubGeCover.value = '';
+        const id = state.hub.editingId;
+        if (!file || !id) return;
+        if (file.size > 10 * 1024 * 1024) { toast('图片过大（上限 10 MB）', 3200); return; }
+        try {
+          await apiFetch(`/api/games/${encodeURIComponent(id)}/cover`, {
+            method: 'POST',
+            headers: { 'Content-Type': file.type || 'application/octet-stream' },
+            body: file,
+          });
+          state.hub.coverBust[id] = Date.now();
+          hubRefreshSeq++;
+          toast('封面已更新（已裁切为 960×600）', 2800);
+          await refreshHub();
+        } catch (e) {
+          toast(e.message || '上传封面失败', 3400);
+        }
+      });
+    }
+    const onTouchTune = () => {
+      state.touchTune.scale = clamp(parseFloat(els.hubTouchScale && els.hubTouchScale.value) || 1, 0.8, 1.1);
+      state.touchTune.opacity = clamp(parseFloat(els.hubTouchOpacity && els.hubTouchOpacity.value) || 1, 0.4, 1);
+      applyTouchTune();
+      saveTouchTune();
+      renderTouchTune();
+    };
+    [els.hubTouchScale, els.hubTouchOpacity].forEach((el) => {
+      if (!el) return;
+      el.addEventListener('input', onTouchTune);
+      el.addEventListener('change', onTouchTune);
+    });
   }
 
   // ------------------------------------------------------------
@@ -4171,6 +4342,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     setSettingsForm(state.settings);
     state.gamepadTune = loadGamepadTune();
     renderGamepadTune();
+    state.touchTune = loadTouchTune();
+    applyTouchTune();
+    renderTouchTune();
 
     const earlyParams = new URLSearchParams(location.search);
     state.spectate = earlyParams.get('spectate') === '1' || earlyParams.get('spectate') === 'true';
@@ -4225,6 +4399,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         autoBitrate: state.settings.auto_bitrate !== false,
         spectate: !!state.spectate,
         gamepadTune: Object.assign({}, state.gamepadTune),
+        touchTune: Object.assign({}, state.touchTune),
         rumble: { packets: rumbleRuntime.packets, active: !!rumbleRuntime.active, left: rumbleRuntime.lastLeft, right: rumbleRuntime.lastRight },
         recording: state.hub.recording || null,
         resyncs: perf.resyncCount || 0,

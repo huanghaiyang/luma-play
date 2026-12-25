@@ -172,9 +172,7 @@ pub fn add_game(
     Ok((entry, true))
 }
 
-/// Import an image as a 16:10 cover (center cropped, 960x600 JPEG).
-pub fn import_cover(data_dir: &Path, game_id: &str, source: &Path) -> Result<String, String> {
-    let img = image::open(source).map_err(|e| format!("无法读取图片：{}", e))?;
+fn save_cover_image(data_dir: &Path, game_id: &str, img: image::DynamicImage) -> Result<String, String> {
     let (w, h) = (img.width(), img.height());
     if w < 16 || h < 16 {
         return Err("图片尺寸太小".to_string());
@@ -199,6 +197,34 @@ pub fn import_cover(data_dir: &Path, game_id: &str, source: &Path) -> Result<Str
         .map_err(|e| format!("保存封面失败：{}", e))?;
     fs::rename(&tmp, &target).map_err(|e| format!("保存封面失败：{}", e))?;
     Ok(filename)
+}
+
+/// Import an image as a 16:10 cover (center cropped, 960x600 JPEG).
+pub fn import_cover(data_dir: &Path, game_id: &str, source: &Path) -> Result<String, String> {
+    let img = image::open(source).map_err(|e| format!("无法读取图片：{}", e))?;
+    save_cover_image(data_dir, game_id, img)
+}
+
+/// Import raw uploaded image bytes (PNG / JPEG / WebP, max 10 MB) as a 16:10 cover.
+pub fn import_cover_bytes(data_dir: &Path, game_id: &str, bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("没有收到图片数据".to_string());
+    }
+    if bytes.len() > 10 * 1024 * 1024 {
+        return Err("图片过大（上限 10 MB）".to_string());
+    }
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("无法识别图片格式：{}", e))?;
+    let (w, h) = reader.into_dimensions().map_err(|e| format!("无法读取图片尺寸：{}", e))?;
+    if w < 16 || h < 16 {
+        return Err("图片尺寸太小（至少 16×16）".to_string());
+    }
+    if w as u64 * h as u64 > 80_000_000 {
+        return Err("图片分辨率过大".to_string());
+    }
+    let img = image::load_from_memory(bytes).map_err(|e| format!("无法解码图片：{}", e))?;
+    save_cover_image(data_dir, game_id, img)
 }
 
 /// Remove stored cover files for a game. Only touches files inside `<data_dir>/covers`.
@@ -263,6 +289,13 @@ pub fn apply_game_patch(game: &mut GameEntry, patch: &Value) {
                     }
                 }
             }
+            if let Some(field) = obj.get("auto_bitrate") {
+                if field.is_null() {
+                    p.auto_bitrate = None;
+                } else if let Some(b) = field.as_bool() {
+                    p.auto_bitrate = Some(b);
+                }
+            }
             let p = p.sanitize();
             game.profile = if p.is_empty() { None } else { Some(p) };
         }
@@ -291,6 +324,27 @@ mod tests {
     }
 
     #[test]
+    fn cover_bytes_upload_crops_to_960x600() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("cover-bytes-{}", Uuid::new_v4()));
+        ensure_dirs(&dir).unwrap();
+        let img = image::RgbImage::from_pixel(640, 640, image::Rgb([30, 120, 220]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let name = import_cover_bytes(&dir, "xyz", &png).unwrap();
+        assert_eq!(name, "cover_xyz.jpg");
+        let out = image::open(covers_dir(&dir).join(&name)).unwrap();
+        assert_eq!((out.width(), out.height()), (960, 600));
+        assert!(import_cover_bytes(&dir, "xyz", b"not an image").is_err());
+        assert!(import_cover_bytes(&dir, "xyz", &[]).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn game_patch_handles_profile_and_admin_flag() {
         let mut game = GameEntry {
             id: "g1".into(),
@@ -308,18 +362,20 @@ mod tests {
         };
         apply_game_patch(&mut game, &serde_json::json!({
             "run_as_admin": true,
-            "profile": {"fps": 120, "max_width": 1280, "quality": 68}
+            "profile": {"fps": 120, "max_width": 1280, "quality": 68, "auto_bitrate": false}
         }));
         assert!(game.run_as_admin);
         let p: GameProfile = game.profile.expect("profile set");
         assert_eq!(p.fps, Some(120));
         assert_eq!(p.max_width, Some(1280));
         assert_eq!(p.quality, Some(68));
-        // Null clears the profile and out-of-range values are clamped.
-        apply_game_patch(&mut game, &serde_json::json!({"profile": {"fps": 999, "quality": null}}));
+        assert_eq!(p.auto_bitrate, Some(false));
+        // Null clears individual profile fields while keeping the rest.
+        apply_game_patch(&mut game, &serde_json::json!({"profile": {"fps": 999, "quality": null, "auto_bitrate": null}}));
         let p = game.profile.expect("profile kept");
         assert_eq!(p.fps, Some(120));
         assert_eq!(p.quality, None);
+        assert_eq!(p.auto_bitrate, None);
         apply_game_patch(&mut game, &serde_json::json!({"profile": null}));
         assert!(game.profile.is_none());
     }

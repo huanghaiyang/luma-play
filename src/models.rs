@@ -47,6 +47,8 @@ pub struct GameProfile {
     pub max_width: Option<u32>,
     #[serde(default)]
     pub quality: Option<u8>,
+    #[serde(default)]
+    pub auto_bitrate: Option<bool>,
 }
 
 impl GameProfile {
@@ -58,7 +60,7 @@ impl GameProfile {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.fps.is_none() && self.max_width.is_none() && self.quality.is_none()
+        self.fps.is_none() && self.max_width.is_none() && self.quality.is_none() && self.auto_bitrate.is_none()
     }
 }
 
