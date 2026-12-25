@@ -14,6 +14,7 @@
     sensitivity: 'lumaplay.sensitivity.v1',
     lastKey: 'lumaplay.lastKey.v1',
     audioMuted: 'lumaplay.audioMuted.v1',
+    audioVolume: 'lumaplay.audioVolume.v1',
     touchMode: 'lumaplay.touchMode.v1',
   };
   const PRESETS = {
@@ -63,6 +64,14 @@
   const AUDIO_PAD_MS = 20;
   const AUDIO_MIN_TARGET_MS = 25;
   const AUDIO_MAX_TARGET_MS = 90;
+  // Fallback PCM player for insecure LAN origins / browsers without AudioWorklet.
+  // ScriptProcessor delivers larger 1024-frame quanta (~21 ms at 48 kHz), so it
+  // uses a slightly deeper jitter target while keeping the same adaptive policy.
+  const AUDIO_SCRIPT_TARGET_MS = 40;
+  const AUDIO_SCRIPT_PAD_MS = 40;
+  const AUDIO_SCRIPT_MIN_TARGET_MS = 35;
+  const AUDIO_SCRIPT_MAX_TARGET_MS = 140;
+  const AUDIO_SCRIPT_BUFFER_SIZE = 1024;
   const AUDIO_WORKLET_SRC = `
 class LumaPcmPlayer extends AudioWorkletProcessor {
   constructor() {
@@ -348,11 +357,15 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     padLastSent: 0,
     audio: {
       muted: false,
+      volume: 100,
       available: false,
+      engine: 'none',
       sampleRate: 0,
       channels: 2,
       ctx: null,
+      player: null,
       node: null,
+      gain: null,
       frames: 0,
       packets: 0,
       bytes: 0,
@@ -424,7 +437,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       'overlay-play', 'overlay-mini', 'overlay-target', 'overlay-mode', 'hud-top', 'conn-pill', 'conn-label',
       'target-chip', 'target-name', 'running-chip', 'running-name', 'stat-latency', 'stat-fps',
       'stat-bitrate', 'stat-res', 'btn-fullscreen', 'btn-disconnect', 'dock-wrap', 'btn-control',
-      'control-label', 'mouse-mode', 'gamepad-chip', 'gamepad-label', 'btn-audio', 'audio-label', 'btn-settings', 'btn-help',
+      'control-label', 'mouse-mode', 'gamepad-chip', 'gamepad-label', 'audio-ctl', 'btn-audio', 'audio-label',
+      'audio-volume', 'audio-volume-val', 'btn-settings', 'btn-help',
       'panel-settings', 'panel-help', 'help-pad-status', 'help-pad-title', 'help-pad-sub', 'help-backend',
       'help-backend-label', 'help-backend-reason', 'mapping-grid', 'mapping-note', 'reconnect-overlay',
       'reconnect-sub', 'toast', 'connect-form', 'code-input', 'connect-btn', 'connect-error',
@@ -1693,35 +1707,237 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   }
 
   // ------------------------------------------------------------
-  // Audio playback (WebAudio AudioWorklet, raw PCM from host WASAPI loopback)
+  // Audio playback (WebAudio AudioWorklet with ScriptProcessor fallback,
+  // raw PCM from host WASAPI loopback, browser-local volume via GainNode)
   // ------------------------------------------------------------
+  function audioGainValue() {
+    const a = state.audio;
+    return a.muted ? 0 : clamp(Number(a.volume) || 0, 0, 100) / 100;
+  }
+
+  function applyAudioGain() {
+    const a = state.audio;
+    if (!a.gain || !a.ctx) return;
+    const value = audioGainValue();
+    try {
+      if (typeof a.gain.gain.setTargetAtTime === 'function' && a.ctx.state === 'running') {
+        a.gain.gain.setTargetAtTime(value, a.ctx.currentTime, 0.012);
+      } else {
+        a.gain.gain.value = value;
+      }
+    } catch (_) {
+      try { a.gain.gain.value = value; } catch (_) { /* ignore */ }
+    }
+  }
+
+  function publishAudioStats(player, d) {
+    if (!d || d.type !== 'stats' || state.audio.player !== player) return;
+    const rate = (state.audio.ctx && state.audio.ctx.sampleRate) || state.audio.sampleRate || 48000;
+    state.audio.bufferMs = +((d.bufferedFrames || 0) / rate * 1000).toFixed(1);
+    state.audio.targetMs = +(((d.targetFrames || 0) / rate) * 1000).toFixed(1);
+    state.audio.started = !!d.started;
+    state.audio.underruns = d.underruns || 0;
+    state.audio.droppedFrames = d.droppedFrames || 0;
+    state.audio.playedFrames = d.playedFrames || 0;
+  }
+
+  // Fallback player: same adaptive jitter buffer as the AudioWorklet, driven from
+  // ScriptProcessorNode.onaudioprocess. Works on plain HTTP LAN origins (where
+  // AudioWorklet is hidden because it is restricted to secure contexts), older
+  // Safari / iOS and browsers without AudioWorklet.
+  function createScriptPcmPlayer(ctx, sampleRate, onStats) {
+    const perMs = sampleRate / 1000;
+    const st = {
+      chunks: [],
+      offset: 0,
+      bufferedFrames: 0,
+      targetFrames: Math.round(AUDIO_SCRIPT_TARGET_MS * perMs),
+      padFrames: Math.round(AUDIO_SCRIPT_PAD_MS * perMs),
+      minTargetFrames: Math.round(AUDIO_SCRIPT_MIN_TARGET_MS * perMs),
+      maxTargetFrames: Math.round(AUDIO_SCRIPT_MAX_TARGET_MS * perMs),
+      maxFrames: 0,
+      started: false,
+      starvedAt: 0,
+      pendingUnderrun: false,
+      underruns: 0,
+      droppedFrames: 0,
+      playedFrames: 0,
+      lastReportFrames: 0,
+      stableFrames: 0,
+    };
+    st.maxFrames = st.targetFrames + st.padFrames;
+    let proc;
+    try {
+      proc = ctx.createScriptProcessor(AUDIO_SCRIPT_BUFFER_SIZE, 1, 2);
+    } catch (_) {
+      proc = ctx.createScriptProcessor(AUDIO_SCRIPT_BUFFER_SIZE, 1, 1);
+    }
+    let silent = null;
+    if (typeof ctx.createConstantSource === 'function') {
+      try {
+        silent = ctx.createConstantSource();
+        silent.offset.value = 0;
+        silent.connect(proc);
+        silent.start();
+      } catch (_) {
+        silent = null;
+      }
+    }
+    function clearQueue() {
+      st.chunks.length = 0;
+      st.offset = 0;
+      st.bufferedFrames = 0;
+      st.started = false;
+      st.starvedAt = 0;
+      st.pendingUnderrun = false;
+      st.stableFrames = 0;
+    }
+    function push(samples) {
+      if (!samples || !samples.length) return;
+      if (st.pendingUnderrun) {
+        st.pendingUnderrun = false;
+        if (ctx.currentTime - st.starvedAt <= 0.12) {
+          st.underruns++;
+          st.targetFrames = Math.min(st.maxTargetFrames, st.targetFrames + Math.round(sampleRate * 0.015));
+          st.maxFrames = st.targetFrames + st.padFrames;
+        }
+      }
+      st.chunks.push(samples);
+      st.bufferedFrames += samples.length / 2;
+      while (st.bufferedFrames > st.maxFrames && st.chunks.length > 1) {
+        const old = st.chunks.shift();
+        const oldFrames = old.length / 2;
+        st.bufferedFrames -= oldFrames;
+        st.droppedFrames += oldFrames;
+      }
+    }
+    proc.onaudioprocess = (ev) => {
+      const out = ev.outputBuffer;
+      const frames = out.length;
+      const out0 = out.getChannelData(0);
+      const out1 = out.numberOfChannels > 1 ? out.getChannelData(1) : null;
+      if (!st.started && st.bufferedFrames >= st.targetFrames) st.started = true;
+      if (!st.started) {
+        out0.fill(0);
+        if (out1) out1.fill(0);
+      } else {
+        let written = 0;
+        while (written < frames && st.chunks.length) {
+          const cur = st.chunks[0];
+          const total = cur.length / 2;
+          const avail = total - st.offset;
+          const take = Math.min(avail, frames - written);
+          for (let i = 0; i < take; i++) {
+            const base = (st.offset + i) * 2;
+            const l = cur[base] || 0;
+            const r = cur[base + 1] || 0;
+            out0[written + i] = out1 ? l : (l + r) * 0.5;
+            if (out1) out1[written + i] = r;
+          }
+          written += take;
+          st.offset += take;
+          st.bufferedFrames = Math.max(0, st.bufferedFrames - take);
+          if (st.offset >= total) { st.chunks.shift(); st.offset = 0; }
+        }
+        if (written < frames) {
+          st.started = false;
+          st.starvedAt = ctx.currentTime;
+          st.pendingUnderrun = true;
+          st.stableFrames = 0;
+          out0.fill(0, written);
+          if (out1) out1.fill(0, written);
+        } else {
+          st.stableFrames += frames;
+          if (st.stableFrames >= sampleRate * 15) {
+            st.stableFrames = 0;
+            if (st.targetFrames > st.minTargetFrames) {
+              st.targetFrames = Math.max(st.minTargetFrames, st.targetFrames - Math.round(sampleRate * 0.005));
+              st.maxFrames = st.targetFrames + st.padFrames;
+            }
+          }
+        }
+      }
+      st.playedFrames += frames;
+      if (st.playedFrames - st.lastReportFrames >= Math.max(1024, Math.round(sampleRate * 0.1))) {
+        st.lastReportFrames = st.playedFrames;
+        try {
+          onStats({
+            type: 'stats',
+            bufferedFrames: st.bufferedFrames,
+            targetFrames: st.targetFrames,
+            started: st.started,
+            underruns: st.underruns,
+            droppedFrames: st.droppedFrames,
+            playedFrames: st.playedFrames,
+          });
+        } catch (_) { /* ignore */ }
+      }
+    };
+    return {
+      kind: 'script',
+      node: proc,
+      push,
+      clear: clearQueue,
+      destroy() {
+        try { proc.onaudioprocess = null; } catch (_) { /* ignore */ }
+        if (silent) {
+          try { silent.stop(); } catch (_) { /* ignore */ }
+          try { silent.disconnect(); } catch (_) { /* ignore */ }
+        }
+        try { proc.disconnect(); } catch (_) { /* ignore */ }
+      },
+    };
+  }
+
   function syncAudioUi() {
     if (!els.btnAudio) return;
     const a = state.audio;
     const running = !!(a.ctx && a.ctx.state === 'running');
-    const on = a.available && !a.muted;
+    const volume = clampInt(a.volume == null ? 100 : a.volume, 0, 100);
+    const audible = !a.muted && volume > 0;
+    const on = a.available && audible;
     els.btnAudio.classList.toggle('on', on && running);
-    els.btnAudio.classList.toggle('muted', !!a.muted || !a.available);
+    els.btnAudio.classList.toggle('muted', !!a.muted || volume === 0 || !a.available);
     if (els.audioLabel) {
       let text = '音频';
       if (!a.available) text = a.initFailed ? '音频不可用' : '无音频';
       else if (a.muted) text = '已静音';
+      else if (volume === 0) text = '音量为 0';
       else if (running) text = '音频开';
       else text = '点按启用音频';
       els.audioLabel.textContent = text;
     }
+    if (els.audioVolume) {
+      if (document.activeElement !== els.audioVolume && clampInt(els.audioVolume.value, 0, 100) !== volume) {
+        els.audioVolume.value = String(volume);
+      }
+      els.audioVolume.disabled = !a.available || !!a.initFailed;
+      els.audioVolume.setAttribute('aria-valuetext', `${volume}%`);
+      els.audioVolume.title = `浏览器音量 ${volume}%（只影响本设备，不改变 Windows 主机音量）`;
+    }
+    if (els.audioVolumeVal) els.audioVolumeVal.textContent = `${volume}%`;
     let title;
     if (!a.available) {
-      title = a.initFailed ? '当前浏览器不支持音频播放（AudioWorklet 不可用）' : '主机未检测到可用的音频输出设备';
+      title = a.initFailed ? '当前浏览器不支持音频播放（缺少 WebAudio 支持）' : '主机未检测到可用的音频输出设备';
     } else if (a.muted) {
-      title = '点击开启主机系统声音';
+      title = `点击开启主机系统声音 · 浏览器音量 ${volume}%（不影响电脑音量）`;
     } else if (running) {
-      title = `点击静音 · 主机系统声音 ${a.sampleRate || 48000} Hz PCM 直传`;
+      title = `点击静音 · 浏览器音量 ${volume}%（独立于电脑音量）· 主机 PCM ${a.sampleRate || 48000} Hz`;
     } else {
       title = '浏览器需要一次点击才能播放声音，点击画面或此按钮启用';
     }
     els.btnAudio.title = title;
-    if (els.btnAudioUse) els.btnAudioUse.setAttribute('href', a.muted || !a.available ? '#i-volume-off' : '#i-volume');
+    if (els.btnAudioUse) els.btnAudioUse.setAttribute('href', a.muted || volume === 0 || !a.available ? '#i-volume-off' : '#i-volume');
+  }
+
+  function setAudioVolume(value, persist = true) {
+    const a = state.audio;
+    a.volume = clampInt(value, 0, 100);
+    if (persist) {
+      try { localStorage.setItem(STORAGE.audioVolume, String(a.volume)); } catch (_) { /* ignore */ }
+    }
+    applyAudioGain();
+    syncAudioUi();
   }
 
   function resumeAudio() {
@@ -1729,7 +1945,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (a.ctx && a.ctx.state === 'suspended') {
       try {
         const p = a.ctx.resume();
-        if (p && typeof p.then === 'function') p.then(syncAudioUi).catch(() => {});
+        if (p && typeof p.then === 'function') p.then(() => { applyAudioGain(); syncAudioUi(); }).catch(() => {});
       } catch (_) { /* ignore */ }
     }
   }
@@ -1737,10 +1953,14 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   function closeAudio() {
     audioGeneration++;
     const a = state.audio;
-    const node = a.node;
+    const player = a.player;
     const ctx = a.ctx;
+    const gain = a.gain;
+    a.player = null;
     a.node = null;
     a.ctx = null;
+    a.gain = null;
+    a.engine = 'none';
     a.available = false;
     a.sampleRate = 0;
     a.initFailed = false;
@@ -1748,14 +1968,13 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     a.packets = 0;
     a.bytes = 0;
     a.bufferMs = 0;
+    a.targetMs = AUDIO_TARGET_MS;
     a.started = false;
     a.underruns = 0;
     a.droppedFrames = 0;
     a.playedFrames = 0;
-    if (node) {
-      try { node.port.postMessage({ type: 'clear' }); } catch (_) { /* ignore */ }
-      try { node.port.onmessage = null; node.disconnect(); } catch (_) { /* ignore */ }
-    }
+    if (player) { try { player.destroy(); } catch (_) { /* ignore */ } }
+    if (gain) { try { gain.disconnect(); } catch (_) { /* ignore */ } }
     if (ctx) {
       try {
         const p = ctx.close();
@@ -1770,68 +1989,104 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     const sampleRate = Number(cfg.sample_rate) || 48000;
     const channels = Number(cfg.channels) || 2;
     const a = state.audio;
-    if (a.ctx && a.node && a.sampleRate === sampleRate) {
+    if (a.ctx && a.player && a.sampleRate === sampleRate) {
       a.available = true;
       a.initFailed = false;
       syncAudioUi();
       return;
     }
     const AudioCtor = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtor || !window.AudioWorkletNode) {
+    if (!AudioCtor) {
       a.available = false;
       a.initFailed = true;
+      a.engine = 'none';
       syncAudioUi();
       return;
     }
     const gen = ++audioGeneration;
-    if (a.node) { try { a.node.disconnect(); } catch (_) { /* ignore */ } a.node = null; }
-    if (a.ctx) { try { a.ctx.close(); } catch (_) { /* ignore */ } a.ctx = null; }
+    if (a.player) { try { a.player.destroy(); } catch (_) { /* ignore */ } a.player = null; }
+    a.node = null;
+    if (a.gain) { try { a.gain.disconnect(); } catch (_) { /* ignore */ } a.gain = null; }
+    if (a.ctx) { try { const p = a.ctx.close(); if (p && p.catch) p.catch(() => {}); } catch (_) { /* ignore */ } a.ctx = null; }
     let ctx = null;
+    let gain = null;
+    let player = null;
     try {
       try {
         ctx = new AudioCtor({ sampleRate, latencyHint: 'interactive' });
       } catch (_) {
         ctx = new AudioCtor({ latencyHint: 'interactive' });
       }
-      const blob = new Blob([AUDIO_WORKLET_SRC], { type: 'application/javascript' });
-      const url = URL.createObjectURL(blob);
-      try {
-        await ctx.audioWorklet.addModule(url);
-      } finally {
-        try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
+      gain = ctx.createGain();
+      gain.gain.value = audioGainValue();
+      gain.connect(ctx.destination);
+
+      // AudioWorklet is only exposed in secure contexts (HTTPS / localhost) and not
+      // in older browsers. Try it first, then transparently fall back to ScriptProcessor.
+      const workletUsable = !!(ctx.audioWorklet && typeof ctx.audioWorklet.addModule === 'function'
+        && typeof window.AudioWorkletNode === 'function');
+      if (workletUsable) {
+        try {
+          const blob = new Blob([AUDIO_WORKLET_SRC], { type: 'application/javascript' });
+          const url = URL.createObjectURL(blob);
+          try {
+            await ctx.audioWorklet.addModule(url);
+          } finally {
+            try { URL.revokeObjectURL(url); } catch (_) { /* ignore */ }
+          }
+          if (gen !== audioGeneration || !state.connected) {
+            try { const p = ctx.close(); if (p && p.catch) p.catch(() => {}); } catch (_) { /* ignore */ }
+            try { gain.disconnect(); } catch (_) { /* ignore */ }
+            return;
+          }
+          const node = new window.AudioWorkletNode(ctx, 'luma-pcm-player', {
+            numberOfInputs: 0,
+            numberOfOutputs: 1,
+            outputChannelCount: [2],
+          });
+          node.port.postMessage({
+            type: 'config',
+            channels: 2,
+            sampleRate: ctx.sampleRate,
+            targetMs: AUDIO_TARGET_MS,
+            padMs: AUDIO_PAD_MS,
+            minTargetMs: AUDIO_MIN_TARGET_MS,
+            maxTargetMs: AUDIO_MAX_TARGET_MS,
+          });
+          node.connect(gain);
+          const wp = {
+            kind: 'worklet',
+            node,
+            push(samples) { node.port.postMessage({ type: 'pcm', samples }, [samples.buffer]); },
+            clear() { try { node.port.postMessage({ type: 'clear' }); } catch (_) { /* ignore */ } },
+            destroy() {
+              try { node.port.onmessage = null; } catch (_) { /* ignore */ }
+              try { node.port.postMessage({ type: 'clear' }); } catch (_) { /* ignore */ }
+              try { node.disconnect(); } catch (_) { /* ignore */ }
+            },
+          };
+          node.port.onmessage = (ev) => publishAudioStats(wp, ev.data);
+          player = wp;
+        } catch (workletErr) {
+          console.warn('[LumaPlay] AudioWorklet 不可用，回退到 ScriptProcessor 音频播放:',
+            workletErr && workletErr.message ? workletErr.message : workletErr);
+        }
+      }
+      if (!player) {
+        player = createScriptPcmPlayer(ctx, ctx.sampleRate || sampleRate, (d) => publishAudioStats(player, d));
+        player.node.connect(gain);
       }
       if (gen !== audioGeneration || !state.connected) {
+        try { player.destroy(); } catch (_) { /* ignore */ }
+        try { gain.disconnect(); } catch (_) { /* ignore */ }
         try { const p = ctx.close(); if (p && p.catch) p.catch(() => {}); } catch (_) { /* ignore */ }
         return;
       }
-      const node = new AudioWorkletNode(ctx, 'luma-pcm-player', {
-        numberOfInputs: 0,
-        numberOfOutputs: 1,
-        outputChannelCount: [2],
-      });
-      node.port.postMessage({
-        type: 'config',
-        channels: 2,
-        sampleRate: ctx.sampleRate,
-        targetMs: AUDIO_TARGET_MS,
-        padMs: AUDIO_PAD_MS,
-        minTargetMs: AUDIO_MIN_TARGET_MS,
-        maxTargetMs: AUDIO_MAX_TARGET_MS,
-      });
-      node.connect(ctx.destination);
-      node.port.onmessage = (ev) => {
-        const d = ev.data;
-        if (!d || d.type !== 'stats' || state.audio.node !== node) return;
-        const rate = state.audio.sampleRate || 48000;
-        state.audio.bufferMs = +((d.bufferedFrames || 0) / rate * 1000).toFixed(1);
-        state.audio.targetMs = +(((d.targetFrames || 0) / rate) * 1000).toFixed(1);
-        state.audio.started = !!d.started;
-        state.audio.underruns = d.underruns || 0;
-        state.audio.droppedFrames = d.droppedFrames || 0;
-        state.audio.playedFrames = d.playedFrames || 0;
-      };
       a.ctx = ctx;
-      a.node = node;
+      a.player = player;
+      a.node = player.node;
+      a.gain = gain;
+      a.engine = player.kind;
       a.sampleRate = sampleRate;
       a.channels = channels;
       a.available = true;
@@ -1840,6 +2095,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       a.packets = 0;
       a.bytes = 0;
       a.bufferMs = 0;
+      a.targetMs = player.kind === 'script' ? AUDIO_SCRIPT_TARGET_MS : AUDIO_TARGET_MS;
       a.started = false;
       a.underruns = 0;
       a.droppedFrames = 0;
@@ -1847,16 +2103,27 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       ctx.onstatechange = () => {
         if (state.audio.ctx !== ctx) return;
         // Suspended contexts drop incoming packets; flush the queue so resume starts clean.
-        if (ctx.state !== 'running') { try { node.port.postMessage({ type: 'clear' }); } catch (_) { /* ignore */ } }
+        if (ctx.state === 'running') {
+          applyAudioGain();
+        } else if (state.audio.player) {
+          try { state.audio.player.clear(); } catch (_) { /* ignore */ }
+        }
         syncAudioUi();
       };
       if (ctx.state === 'suspended') {
-        try { const p = ctx.resume(); if (p && typeof p.then === 'function') p.catch(() => {}); } catch (_) { /* ignore */ }
+        try { const p = ctx.resume(); if (p && typeof p.then === 'function') p.then(syncAudioUi).catch(() => {}); } catch (_) { /* ignore */ }
       }
       syncAudioUi();
     } catch (e) {
+      if (player) { try { player.destroy(); } catch (_) { /* ignore */ } }
+      if (gain) { try { gain.disconnect(); } catch (_) { /* ignore */ } }
       if (ctx) { try { const p = ctx.close(); if (p && p.catch) p.catch(() => {}); } catch (_) { /* ignore */ } }
       if (gen === audioGeneration) {
+        a.ctx = null;
+        a.player = null;
+        a.node = null;
+        a.gain = null;
+        a.engine = 'none';
         a.available = false;
         a.initFailed = true;
         syncAudioUi();
@@ -1870,7 +2137,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     a.packets++;
     a.bytes += samples.length * 2;
     a.frames += samples.length / 2;
-    if (!a.ctx || !a.node || a.muted) return;
+    if (!a.ctx || !a.player || a.muted) return;
     if (a.ctx.state !== 'running') return;
     const n = samples.length;
     const floats = new Float32Array(n);
@@ -1881,22 +2148,23 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       for (let i = 0; i < n; i++) floats[i] = dv.getInt16(i * 2, true) / 32768;
     }
     try {
-      a.node.port.postMessage({ type: 'pcm', samples: floats }, [floats.buffer]);
+      a.player.push(floats);
     } catch (_) { /* ignore */ }
   }
 
   function toggleAudioMute() {
     const a = state.audio;
-    if (!a.ctx) {
-      toast(a.initFailed ? '当前浏览器不支持低延迟音频播放。' : '主机未提供音频流（未检测到音频输出设备）。', 2200);
+    if (!a.ctx || !a.player) {
+      toast(a.initFailed ? '当前浏览器不支持音频播放（缺少 WebAudio 支持）。' : '主机未提供音频流（未检测到音频输出设备）。', 2400);
       return;
     }
     a.muted = !a.muted;
     try { localStorage.setItem(STORAGE.audioMuted, a.muted ? '1' : '0'); } catch (_) { /* ignore */ }
-    if (a.node) { try { a.node.port.postMessage({ type: 'clear' }); } catch (_) { /* ignore */ } }
+    try { a.player.clear(); } catch (_) { /* ignore */ }
+    applyAudioGain();
     if (!a.muted) resumeAudio();
     syncAudioUi();
-    toast(a.muted ? '音频已静音' : '音频已开启', 1400);
+    toast(a.muted ? '音频已静音（浏览器端）' : `音频已开启 · 浏览器音量 ${clampInt(a.volume, 0, 100)}%`, 1400);
   }
 
   // ------------------------------------------------------------
@@ -3253,6 +3521,11 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     els.touchModeButtons.forEach((b) => b.addEventListener('click', () => setTouchMode(b.dataset.touchMode)));
     els.btnControl.addEventListener('click', toggleControl);
     if (els.btnAudio) els.btnAudio.addEventListener('click', toggleAudioMute);
+    if (els.audioVolume) {
+      const onVolumeInput = () => setAudioVolume(els.audioVolume.value, true);
+      els.audioVolume.addEventListener('input', onVolumeInput);
+      els.audioVolume.addEventListener('change', onVolumeInput);
+    }
     els.overlayPlay.addEventListener('click', () => activateControl(true));
     els.overlayMini.addEventListener('click', () => activateControl(false));
     els.modeButtons.forEach((b) => b.addEventListener('click', () => setMouseMode(b.dataset.mode)));
@@ -3440,6 +3713,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     const savedMode = localStorage.getItem(STORAGE.mouseMode);
     state.mouseMode = savedMode === 'desktop' ? 'desktop' : 'locked';
     state.audio.muted = localStorage.getItem(STORAGE.audioMuted) === '1';
+    const storedVolume = localStorage.getItem(STORAGE.audioVolume);
+    state.audio.volume = storedVolume == null ? 100 : clampInt(storedVolume, 0, 100);
     state.sensitivity = loadSensitivity();
     els.setSens.value = String(state.sensitivity);
     els.valSens.textContent = `${state.sensitivity.toFixed(2)}×`;
@@ -3519,6 +3794,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
         audio: {
           available: state.audio.available,
           muted: state.audio.muted,
+          volume: clampInt(state.audio.volume, 0, 100),
+          engine: state.audio.engine || 'none',
+          gain: state.audio.gain ? state.audio.gain.gain.value : 0,
           contextState: state.audio.ctx ? state.audio.ctx.state : 'none',
           sampleRate: state.audio.sampleRate || 0,
           packets: state.audio.packets,

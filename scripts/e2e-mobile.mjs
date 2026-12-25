@@ -400,12 +400,15 @@ async function main() {
     const q = (s) => document.querySelector(s);
     const w = q('#dock-wrap'); const b = w.getBoundingClientRect(); const cs = getComputedStyle(w);
     const tm = q('#touch-mode'); const tb = tm.getBoundingClientRect();
+    const av = q('#audio-volume'); const ab = av.getBoundingClientRect();
     return {
       open: document.body.classList.contains('mobile-dock-open'),
       opacity: cs.opacity, pointer: cs.pointerEvents,
       rect: [b.x, b.y, b.width, b.height], inner: [innerWidth, innerHeight],
       touchModeDisplay: getComputedStyle(tm).display,
       touchModeRect: [tb.x, tb.y, tb.width, tb.height],
+      volumeDisplay: getComputedStyle(av).display,
+      volumeRect: [ab.x, ab.y, ab.width, ab.height],
       menuActive: q('#btn-mobile-menu').classList.contains('active'),
       expanded: q('#btn-mobile-menu').getAttribute('aria-expanded'),
     };
@@ -414,6 +417,10 @@ async function main() {
   check('mobile menu sheet opens from HUD button', dock.open && dock.opacity === '1' && dock.pointer === 'auto' && dock.menuActive && dock.expanded === 'true', JSON.stringify(dock));
   check('mobile menu fits inside the viewport', dock.rect[0] >= -1 && dock.rect[0] + dock.rect[2] <= dock.inner[0] + 1 && dock.rect[1] >= -1 && dock.rect[1] + dock.rect[3] <= dock.inner[1] + 1, `rect=${JSON.stringify(dock.rect)} inner=${JSON.stringify(dock.inner)}`);
   check('mobile menu exposes touch mode selector', dock.touchModeDisplay !== 'none' && dock.touchModeRect[2] > 0, JSON.stringify(dock.touchModeRect));
+  check('mobile menu exposes browser volume slider', dock.volumeDisplay !== 'none' && dock.volumeRect[2] > 0 && dock.volumeRect[0] >= dock.rect[0] - 1 && dock.volumeRect[0] + dock.volumeRect[2] <= dock.rect[0] + dock.rect[2] + 1, `slider=${JSON.stringify(dock.volumeRect)} dock=${JSON.stringify(dock.rect)}`);
+  const volChange = await evaluate(`(() => { const v = document.querySelector('#audio-volume'); v.value = '35'; v.dispatchEvent(new Event('input', { bubbles: true })); return { volume: window.__lumaMetrics().audio.volume, saved: localStorage.getItem('lumaplay.audioVolume.v1'), label: document.querySelector('#audio-volume-val')?.textContent?.trim() }; })()`);
+  check('mobile volume slider adjusts browser volume', volChange.volume === 35 && volChange.saved === '35' && volChange.label === '35%', JSON.stringify(volChange));
+  await evaluate(`(() => { const v = document.querySelector('#audio-volume'); v.value = '100'; v.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   await captureShot(args['dock-shot']);
 
   await clickSelector('[data-touch-mode="trackpad"]');

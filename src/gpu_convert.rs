@@ -1,4 +1,4 @@
-//! GPU-side BGRA/RGBA -> NV12 (limited range BT.601) conversion and scaling.
+//! GPU-side BGRA/RGBA -> NV12 (limited range BT.709) conversion and scaling.
 //!
 //! WGC delivers full-resolution desktop frames on the GPU. Doing the resize and
 //! color conversion with a D3D11 pixel shader and only reading back the NV12
@@ -43,14 +43,16 @@ SamplerState srcSampler : register(s0);
 
 float4 ps_y(VSOut i) : SV_Target {
     float3 c = srcTex.Sample(srcSampler, i.uv).rgb;
-    float y = (16.0 + 65.481 * c.r + 128.553 * c.g + 24.966 * c.b) / 255.0;
+    // BT.709 limited range (Y 16..235): 219 * (0.2126 R + 0.7152 G + 0.0722 B).
+    float y = (16.0 + 46.5594 * c.r + 156.6288 * c.g + 15.8118 * c.b) / 255.0;
     return float4(saturate(y), 0.0, 0.0, 1.0);
 }
 
 float4 ps_uv(VSOut i) : SV_Target {
     float3 c = srcTex.Sample(srcSampler, i.uv).rgb;
-    float u = -0.168736 * c.r - 0.331264 * c.g + 0.5 * c.b + 0.5;
-    float v = 0.5 * c.r - 0.418688 * c.g - 0.081312 * c.b + 0.5;
+    // BT.709 chroma: U = (B'-Y')/1.8556, V = (R'-Y')/1.5748, scaled to 224/255.
+    float u = -0.114572 * c.r - 0.385428 * c.g + 0.5 * c.b + 0.5;
+    float v = 0.5 * c.r - 0.454153 * c.g - 0.045847 * c.b + 0.5;
     return float4(saturate(u), saturate(v), 0.0, 1.0);
 }
 "#;

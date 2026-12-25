@@ -261,9 +261,14 @@
           <span class="pad-chip" id="gamepad-chip" title="手柄状态">
             <i></i><svg><use href="#i-gamepad"/></svg><span id="gamepad-label">未检测到手柄</span>
           </span>
-          <button id="btn-audio" class="dock-btn" type="button" title="主机系统声音回传">
-            <svg><use href="#i-volume"/></svg><span id="audio-label">音频</span>
-          </button>
+          <div class="audio-ctl" id="audio-ctl">
+            <button id="btn-audio" class="dock-btn" type="button" title="主机系统声音回传">
+              <svg><use href="#i-volume"/></svg><span id="audio-label">音频</span>
+            </button>
+            <input id="audio-volume" class="volume-slider" type="range" min="0" max="100" step="1" value="100"
+                   aria-label="浏览器音量（不影响电脑音量）" title="浏览器音量（只影响本设备，不改变 Windows 主机音量）">
+            <span id="audio-volume-val" class="volume-val">100%</span>
+          </div>
           <button id="btn-settings" class="dock-btn" type="button" title="画质与鼠标灵敏度">
             <svg><use href="#i-sliders"/></svg><span>画质</span>
           </button>

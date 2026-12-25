@@ -25,6 +25,7 @@ function parseArgs(argv) {
     const key = a.slice(2);
     const next = argv[i + 1];
     if (key === 'no-fail') { out.noFail = true; continue; }
+    if (key === 'audio-fallback') { out.audioFallback = true; continue; }
     if (next !== undefined && !next.startsWith('--')) { out[key] = next; i++; }
   }
   return out;
@@ -189,6 +190,17 @@ async function main() {
     })();`,
   });
 
+  // Optional: simulate a plain HTTP LAN origin (not a secure context) by hiding
+  // AudioWorklet from page scripts, forcing the ScriptProcessor PCM fallback.
+  if (args.audioFallback) {
+    await send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        try { Object.defineProperty(window, 'AudioWorkletNode', { value: undefined, configurable: true }); }
+        catch (_) { try { window.AudioWorkletNode = undefined; } catch (_) {} }
+      })();`,
+    });
+  }
+
   await send('Page.navigate', { url: args.url });
   const loaded = await waitFor(async () => {
     const s = await evaluate(`(() => document.querySelector('#screen-stream') && !document.querySelector('#screen-stream').hidden && document.body.classList.contains('has-frame'))()`);
@@ -220,28 +232,52 @@ async function main() {
   check('fake gamepad detected in browser UI', /手柄|Xbox|Fake/i.test(ui.gamepad || '') && !/未检测到/.test(ui.gamepad || ''), ui.gamepad);
 
   // Audio pipeline: when the host reports a WASAPI loopback endpoint, the browser must
-  // initialize the AudioWorklet player and show the audio control in the dock.
-  await sleep(350);
+  // initialize the AudioWorklet player (or the ScriptProcessor fallback) and show the
+  // audio control + independent browser volume slider in the dock.
+  await sleep(650);
   const audioUi = await evaluate(`(() => {
     const m = window.__lumaMetrics ? window.__lumaMetrics() : null;
+    const vol = document.querySelector('#audio-volume');
     return {
       audio: m ? m.audio : null,
       label: document.querySelector('#audio-label')?.textContent?.trim() || '',
       dockVisible: !!document.querySelector('#btn-audio') && document.querySelector('#btn-audio').getBoundingClientRect().width > 0,
+      sliderVisible: !!vol && vol.getBoundingClientRect().width > 0,
+      sliderValue: vol ? vol.value : null,
+      sliderLabel: document.querySelector('#audio-volume-val')?.textContent?.trim() || '',
     };
   })()`);
   console.log('audio state:', JSON.stringify(audioUi));
+  check('browser volume slider shown in dock', audioUi.sliderVisible && audioUi.sliderValue === '100' && audioUi.audio?.volume === 100, `value=${audioUi.sliderValue} label=${audioUi.sliderLabel}`);
   if (audioUi.audio && audioUi.audio.available) {
-    check('audio pipeline initialized (AudioWorklet)', audioUi.dockVisible && audioUi.audio.contextState === 'running' && audioUi.audio.sampleRate > 0 && !audioUi.audio.initFailed, `${audioUi.label} ${audioUi.audio.sampleRate}Hz ${audioUi.audio.contextState}`);
+    const expectedEngine = args.audioFallback ? 'script' : 'worklet';
+    check(`audio pipeline initialized (${expectedEngine})`, audioUi.dockVisible && audioUi.audio.engine === expectedEngine && audioUi.audio.contextState === 'running' && audioUi.audio.sampleRate > 0 && !audioUi.audio.initFailed, `${audioUi.label} engine=${audioUi.audio.engine} ${audioUi.audio.sampleRate}Hz ${audioUi.audio.contextState}`);
+    const played0 = audioUi.audio.playedFrames;
+    let played1 = played0;
+    try {
+      await waitFor(async () => {
+        played1 = await evaluate(`window.__lumaMetrics().audio.playedFrames`);
+        return played1 > played0;
+      }, 4000, 'audio playback frames');
+    } catch (_) { /* reported by the check below */ }
+    check('audio PCM playback advances', played1 > played0, `${played0} → ${played1} frames`);
+    // Browser volume slider must change only the local GainNode, not host volume.
+    await evaluate(`(() => { const el = document.querySelector('#audio-volume'); el.value = '50'; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await sleep(280);
+    const vol = await evaluate(`(() => ({ volume: window.__lumaMetrics().audio.volume, gain: window.__lumaMetrics().audio.gain, label: document.querySelector('#audio-volume-val')?.textContent?.trim() || '', saved: localStorage.getItem('lumaplay.audioVolume.v1') }))()`);
+    check('browser volume slider drives local GainNode', vol.volume === 50 && Math.abs(vol.gain - 0.5) < 0.08 && vol.label === '50%' && vol.saved === '50', JSON.stringify(vol));
     await clickSelector('#btn-audio');
-    await sleep(160);
-    const muted = await evaluate(`({ label: document.querySelector('#audio-label')?.textContent?.trim(), muted: window.__lumaMetrics().audio.muted })`);
+    await sleep(280);
+    const muted = await evaluate(`({ label: document.querySelector('#audio-label')?.textContent?.trim(), muted: window.__lumaMetrics().audio.muted, volume: window.__lumaMetrics().audio.volume, gain: window.__lumaMetrics().audio.gain })`);
     await clickSelector('#btn-audio');
-    await sleep(160);
-    const unmuted = await evaluate(`({ label: document.querySelector('#audio-label')?.textContent?.trim(), muted: window.__lumaMetrics().audio.muted })`);
-    check('audio mute button toggles', muted.muted === true && unmuted.muted === false && /静音/.test(muted.label) && !/静音/.test(unmuted.label), `${muted.label} → ${unmuted.label}`);
+    await sleep(280);
+    const unmuted = await evaluate(`({ label: document.querySelector('#audio-label')?.textContent?.trim(), muted: window.__lumaMetrics().audio.muted, volume: window.__lumaMetrics().audio.volume, gain: window.__lumaMetrics().audio.gain })`);
+    check('audio mute button toggles independently of browser volume', muted.muted === true && Math.abs(muted.gain) < 0.06 && muted.volume === 50 && unmuted.muted === false && unmuted.volume === 50 && Math.abs(unmuted.gain - 0.5) < 0.08 && /静音/.test(muted.label) && !/静音/.test(unmuted.label), `${JSON.stringify(muted)} → ${JSON.stringify(unmuted)}`);
+    // Restore default so screenshots show 100%.
+    await evaluate(`(() => { const el = document.querySelector('#audio-volume'); el.value = '100'; el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await sleep(220);
   } else {
-    check('audio control shown when host audio unavailable', audioUi.dockVisible && !audioUi.audio.initFailed && /无音频|音频不可用/.test(audioUi.label), audioUi.label);
+    check('audio control shown when host audio unavailable', audioUi.dockVisible && audioUi.sliderVisible && !audioUi.audio.initFailed && /无音频|音频不可用/.test(audioUi.label), audioUi.label);
   }
 
   await captureShot(shotPath);

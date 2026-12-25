@@ -495,6 +495,33 @@ body.is-fullscreen .stream-frame { border-radius: 0; box-shadow: none; }
 .dock-btn:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
 .dock-btn.on { background: rgba(62, 230, 168, 0.11); color: #a9f6db; }
 .dock-btn.muted { opacity: 0.62; }
+.audio-ctl { display: inline-flex; align-items: center; gap: 3px; padding-right: 4px; border-radius: 12px; }
+.audio-ctl .dock-btn { padding-right: 8px; }
+.volume-slider {
+  -webkit-appearance: none; appearance: none; width: 92px; height: 24px; margin: 0;
+  background: transparent; cursor: pointer; flex: none;
+}
+.volume-slider::-webkit-slider-runnable-track {
+  height: 5px; border-radius: 99px;
+  background: linear-gradient(90deg, rgba(124, 92, 255, 0.9), rgba(46, 230, 214, 0.85));
+  opacity: 0.85;
+}
+.volume-slider::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none; width: 14px; height: 14px; margin-top: -4.5px;
+  border-radius: 50%; background: #fff; border: 2px solid #7359ff; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+.volume-slider::-moz-range-track {
+  height: 5px; border-radius: 99px; background: linear-gradient(90deg, #7c5cff, #2ee6d6);
+}
+.volume-slider::-moz-range-thumb {
+  width: 11px; height: 11px; border-radius: 50%; background: #fff; border: 2px solid #7359ff;
+}
+.volume-slider:disabled { opacity: 0.32; cursor: default; }
+.volume-slider:focus-visible { outline: 2px solid rgba(124, 92, 255, 0.7); outline-offset: 2px; border-radius: 99px; }
+.volume-val {
+  min-width: 36px; text-align: right; font-family: var(--mono); font-size: 11px; color: #aeb6d8;
+  font-variant-numeric: tabular-nums;
+}
 .dock-btn.active { background: rgba(124, 92, 255, 0.2); border-color: rgba(124, 92, 255, 0.35); color: #efeaff; }
 .dock-btn.accent {
   background: linear-gradient(135deg, rgba(124, 92, 255, 0.95), rgba(79, 104, 246, 0.95));
@@ -751,6 +778,10 @@ body.is-touch .dock-group {
 body.is-touch .dock-group::-webkit-scrollbar { display: none; }
 body.is-touch .dock-sep { display: none; }
 body.is-touch .dock-btn { min-height: 44px; padding: 10px 12px; }
+body.is-touch .audio-ctl { flex: 0 0 auto; gap: 2px; padding-right: 0; }
+body.is-touch .volume-slider { width: 88px; height: 38px; }
+body.is-touch .volume-slider::-webkit-slider-thumb { width: 20px; height: 20px; margin-top: -7.5px; }
+body.is-touch .volume-val { display: none; }
 body.is-touch .segmented button { min-height: 36px; padding: 6px 11px; }
 body.is-touch .pad-chip { flex: 1 1 auto; min-width: 0; max-width: none; min-height: 40px; }
 

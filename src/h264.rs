@@ -20,10 +20,14 @@ use windows::Win32::Media::MediaFoundation::{
     MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MF_MT_AVG_BITRATE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_KEYFRAME_SPACING,
     MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-    MF_MT_YUV_MATRIX, MFSampleExtension_CleanPoint, MFSTARTUP_FULL,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MFNominalRange_16_235, MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT709,
+    MFSampleExtension_CleanPoint, MFSTARTUP_FULL,
     CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncH264CABACEnable,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVLowLatencyMode,
+    CODECAPI_AVEncVideoOutputColorNominalRange, CODECAPI_AVEncVideoOutputColorPrimaries,
+    CODECAPI_AVEncVideoOutputColorTransferFunction, CODECAPI_AVEncVideoOutputColorTransferMatrix,
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile, eAVEncH264VProfile_High, eAVEncH264VProfile_Main,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
 };
@@ -134,6 +138,16 @@ fn apply_codec_controls(transform: &IMFTransform, bitrate: u32, gop_frames: u32)
             let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &ui4_variant(0));
             // Slice-parallel encoding instead of the multi-frame lookahead pipeline.
             let _ = codec.SetValue(&CODECAPI_AVLowLatencyMode, &bool_variant(true));
+            // Signal BT.709 limited range so encoders that honour these controls also
+            // emit matching VUI colour metadata. Any encoder that ignores them still
+            // gets the rewritten SPS VUI and fMP4 `colr` box applied in packaging.
+            let _ = codec.SetValue(&CODECAPI_AVEncVideoOutputColorNominalRange, &ui4_variant(MFNominalRange_16_235.0 as u32));
+            let _ = codec.SetValue(&CODECAPI_AVEncVideoOutputColorPrimaries, &ui4_variant(MFVideoPrimaries_BT709.0 as u32));
+            let _ = codec.SetValue(&CODECAPI_AVEncVideoOutputColorTransferFunction, &ui4_variant(5)); // MFVideoTransFunc_709
+            let _ = codec.SetValue(
+                &CODECAPI_AVEncVideoOutputColorTransferMatrix,
+                &ui4_variant(MFVideoTransferMatrix_BT709.0 as u32),
+            );
         }
     }
 }
@@ -169,6 +183,11 @@ fn configure_transform(
             // request an on-demand IDR instead of waiting for the periodic refresh.
             out_type.SetUINT32(&MF_MT_MAX_KEYFRAME_SPACING, gop_frames).map_err(|e| e.to_string())?;
             out_type.SetUINT32(&MF_LOW_LATENCY, 1).ok();
+            // Colour description on the H.264 output type: BT.709 primaries/transfer/matrix,
+            // limited 16..235 range (same as the VUI we write into the SPS).
+            out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32).ok();
+            out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32).ok();
+            out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32).ok();
         }
         Ok(out_type)
     };
@@ -208,8 +227,10 @@ fn configure_transform(
         in_type
             .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
             .map_err(|e| e.to_string())?;
-        // ITU-R BT.601 limited range, the NV12 default for software H.264 encoders.
-        in_type.SetUINT32(&MF_MT_YUV_MATRIX, 2).ok();
+        // NV12 frames are converted to limited-range BT.709 (see gpu_convert / convert_to_nv12).
+        in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32).ok();
+        in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32).ok();
+        in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32).ok();
     }
     unsafe { transform.SetInputType(0, &in_type, 0) }.map_err(|e| format!("设置 H.264 输入类型失败: {e}"))?;
 
@@ -620,21 +641,23 @@ impl H264Encoder {
         let mut avcc = Vec::with_capacity(bytes.len() + 16);
         let mut has_idr = false;
         let mut changed_sps_pps = false;
-        for nal in &nals {
-            if nal.is_empty() {
+        for raw_nal in &nals {
+            if raw_nal.is_empty() {
                 continue;
             }
-            let nal_type = nal[0] & 0x1f;
+            let nal_type = raw_nal[0] & 0x1f;
+            let fixed_sps = if nal_type == 7 { ensure_bt709_vui_sps(raw_nal) } else { None };
+            let nal: &[u8] = fixed_sps.as_deref().unwrap_or(raw_nal.as_slice());
             match nal_type {
                 7 => {
-                    if !self.sps.iter().any(|s| s == nal) {
-                        self.sps.push(nal.clone());
+                    if !self.sps.iter().any(|s| s.as_slice() == nal) {
+                        self.sps.push(nal.to_vec());
                         changed_sps_pps = true;
                     }
                 }
                 8 => {
-                    if !self.pps.iter().any(|p| p == nal) {
-                        self.pps.push(nal.clone());
+                    if !self.pps.iter().any(|p| p.as_slice() == nal) {
+                        self.pps.push(nal.to_vec());
                         changed_sps_pps = true;
                     }
                 }
@@ -749,6 +772,11 @@ fn parse_sequence_header(buf: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     if sps.is_empty() || pps.is_empty() {
         None
     } else {
+        // Normalise SPS VUI at ingestion so out-of-band avcC and in-band SPS stay identical.
+        let sps = sps
+            .into_iter()
+            .map(|s| ensure_bt709_vui_sps(&s).unwrap_or(s))
+            .collect();
         Some((sps, pps))
     }
 }
@@ -834,7 +862,12 @@ fn unity_matrix() -> [u8; 36] {
 
 fn build_avcc(sps: &[Vec<u8>], pps: &[Vec<u8>]) -> Vec<u8> {
     let mut payload = Vec::new();
-    let first = sps.first().map(|v| v.as_slice()).unwrap_or(&[]);
+    // Always propagate the explicit BT.709 VUI even if a caller bypassed ingestion.
+    let fixed_sps: Vec<Vec<u8>> = sps
+        .iter()
+        .map(|s| ensure_bt709_vui_sps(s).unwrap_or_else(|| s.clone()))
+        .collect();
+    let first = fixed_sps.first().map(|v| v.as_slice()).unwrap_or(&[]);
     let profile = first.get(1).copied().unwrap_or(0x42);
     let compat = first.get(2).copied().unwrap_or(0xc0);
     let level = first.get(3).copied().unwrap_or(0x20);
@@ -843,8 +876,8 @@ fn build_avcc(sps: &[Vec<u8>], pps: &[Vec<u8>]) -> Vec<u8> {
     payload.push(compat);
     payload.push(level);
     payload.push(0xff); // reserved 6 bits + lengthSizeMinusOne = 3 (4-byte lengths)
-    payload.push(0xe0 | (sps.len().min(31) as u8));
-    for s in sps.iter().take(31) {
+    payload.push(0xe0 | (fixed_sps.len().min(31) as u8));
+    for s in fixed_sps.iter().take(31) {
         payload.extend_from_slice(&(s.len() as u16).to_be_bytes());
         payload.extend_from_slice(s);
     }
@@ -856,6 +889,308 @@ fn build_avcc(sps: &[Vec<u8>], pps: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 8);
     push_box(&mut out, b"avcC", &payload);
     out
+}
+
+/// ISO-BMFF `colr` box (`nclx`) describing BT.709 limited-range video.
+fn build_colr_bt709() -> Vec<u8> {
+    let mut payload = Vec::with_capacity(11);
+    payload.extend_from_slice(b"nclx"); // colour_type
+    payload.extend_from_slice(&1u16.to_be_bytes()); // colour_primaries = BT.709
+    payload.extend_from_slice(&1u16.to_be_bytes()); // transfer_characteristics = BT.709
+    payload.extend_from_slice(&1u16.to_be_bytes()); // matrix_coefficients = BT.709
+    payload.push(0); // full_range_flag = 0 (limited / 16..235) + reserved bits
+    let mut out = Vec::with_capacity(19);
+    push_box(&mut out, b"colr", &payload);
+    out
+}
+
+/// Bit reader over an RBSP (emulation-prevention bytes already removed).
+struct RbspBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> RbspBits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn bit(&mut self) -> Option<u32> {
+        let byte = *self.data.get(self.pos >> 3)?;
+        let value = (byte >> (7 - (self.pos & 7))) & 1;
+        self.pos += 1;
+        Some(value as u32)
+    }
+
+    fn bits(&mut self, count: usize) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..count {
+            value = (value << 1) | self.bit()?;
+        }
+        Some(value)
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0usize;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let info = self.bits(zeros)? as u64;
+        Some(((1u64 << zeros) - 1 + info) as u32)
+    }
+
+    fn se(&mut self) -> Option<i32> {
+        let code = self.ue()? as i64;
+        let magnitude = ((code + 1) / 2) as i32;
+        Some(if code & 1 == 1 { magnitude } else { -magnitude })
+    }
+}
+
+/// Bit buffer used to rebuild an SPS RBSP with an explicit BT.709 VUI signal.
+struct BitBuf {
+    bits: Vec<u8>,
+}
+
+impl BitBuf {
+    fn new() -> Self {
+        Self { bits: Vec::new() }
+    }
+
+    fn put_bit(&mut self, value: u32) {
+        self.bits.push((value & 1) as u8);
+    }
+
+    fn put_bits(&mut self, value: u32, count: usize) {
+        for shift in (0..count).rev() {
+            self.put_bit((value >> shift) & 1);
+        }
+    }
+
+    fn copy_range(&mut self, src: &[u8], from: usize, to: usize) {
+        for pos in from..to {
+            let byte = src[pos >> 3];
+            self.bits.push((byte >> (7 - (pos & 7))) & 1);
+        }
+    }
+
+    fn finish_rbsp(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.bits.len() / 8 + 2);
+        let mut current = 0u8;
+        let mut filled = 0usize;
+        for &bit in &self.bits {
+            current = (current << 1) | (bit & 1);
+            filled += 1;
+            if filled == 8 {
+                out.push(current);
+                current = 0;
+                filled = 0;
+            }
+        }
+        // rbsp_trailing_bits: one stop bit followed by zero alignment bits.
+        current = (current << 1) | 1;
+        filled += 1;
+        while filled < 8 {
+            current <<= 1;
+            filled += 1;
+        }
+        out.push(current);
+        out
+    }
+}
+
+fn ebsp_to_rbsp(ebsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ebsp.len());
+    let mut zeros = 0usize;
+    for &byte in ebsp {
+        if zeros == 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        out.push(byte);
+        if byte == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+fn rbsp_to_ebsp(rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rbsp.len() + rbsp.len() / 64);
+    let mut zeros = 0usize;
+    for &byte in rbsp {
+        if zeros >= 2 && byte <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        out.push(byte);
+        if byte == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+/// Number of payload bits in an RBSP before `rbsp_trailing_bits` (position of the
+/// final stop bit, which is the least-significant set bit of the last non-zero byte).
+fn rbsp_payload_bits(rbsp: &[u8]) -> Option<usize> {
+    let last = rbsp.iter().rposition(|&b| b != 0)?;
+    let lowest_set_bit = 7 - rbsp[last].trailing_zeros() as usize;
+    Some(last * 8 + lowest_set_bit)
+}
+
+fn skip_scaling_list(br: &mut RbspBits<'_>, size: usize) -> Option<()> {
+    let mut last_scale = 8i32;
+    let mut next_scale = 8i32;
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta_scale = br.se()?;
+            next_scale = (last_scale + delta_scale + 256) % 256;
+        }
+        last_scale = if next_scale == 0 { last_scale } else { next_scale };
+    }
+    Some(())
+}
+
+fn write_bt709_vui_signal(bw: &mut BitBuf) {
+    bw.put_bit(1); // video_signal_type_present_flag
+    bw.put_bits(5, 3); // video_format = 5 (unspecified)
+    bw.put_bit(0); // video_full_range_flag = 0 (limited range 16..235)
+    bw.put_bit(1); // colour_description_present_flag
+    bw.put_bits(1, 8); // colour_primaries = BT.709
+    bw.put_bits(1, 8); // transfer_characteristics = BT.709
+    bw.put_bits(1, 8); // matrix_coefficients = BT.709
+}
+
+/// Rewrite an H.264 SPS so its VUI explicitly signals BT.709 primaries, transfer,
+/// matrix and limited range. Media Foundation's inbox H.264 encoder leaves
+/// `video_signal_type_present_flag=0`, which lets some decoders (notably Safari /
+/// AVFoundation and hardware TV paths) guess full range and render washed-out video.
+pub(crate) fn ensure_bt709_vui_sps(sps: &[u8]) -> Option<Vec<u8>> {
+    if sps.len() < 4 || (sps[0] & 0x1f) != 7 {
+        return None;
+    }
+    let rbsp = ebsp_to_rbsp(&sps[1..]);
+    let payload_bits = rbsp_payload_bits(&rbsp)?;
+    let mut br = RbspBits::new(&rbsp);
+    let profile_idc = br.bits(8)?;
+    br.bits(8)?; // constraint_set flags + reserved
+    br.bits(8)?; // level_idc
+    br.ue()?; // seq_parameter_set_id
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma_format_idc = br.ue()?;
+        if chroma_format_idc == 3 {
+            br.bit()?; // separate_colour_plane_flag
+        }
+        br.ue()?; // bit_depth_luma_minus8
+        br.ue()?; // bit_depth_chroma_minus8
+        br.bit()?; // qpprime_y_zero_transform_bypass_flag
+        if br.bit()? == 1 {
+            let count = if chroma_format_idc == 3 { 12 } else { 8 };
+            for index in 0..count {
+                if br.bit()? == 1 {
+                    skip_scaling_list(&mut br, if index < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+    br.ue()?; // log2_max_frame_num_minus4
+    let poc_type = br.ue()?; // pic_order_cnt_type
+    match poc_type {
+        0 => {
+            br.ue()?; // log2_max_pic_order_cnt_lsb_minus4
+        }
+        1 => {
+            br.bit()?; // delta_pic_order_always_zero_flag
+            br.se()?; // offset_for_non_ref_pic
+            br.se()?; // offset_for_top_to_bottom_field
+            let cycle = br.ue()? as usize;
+            if cycle > 255 {
+                return None;
+            }
+            for _ in 0..cycle {
+                br.se()?;
+            }
+        }
+        _ => {}
+    }
+    br.ue()?; // max_num_ref_frames
+    br.bit()?; // gaps_in_frame_num_value_allowed_flag
+    br.ue()?; // pic_width_in_mbs_minus1
+    br.ue()?; // pic_height_in_map_units_minus1
+    let frame_mbs_only = br.bit()?;
+    if frame_mbs_only == 0 {
+        br.bit()?; // mb_adaptive_frame_field_flag
+    }
+    br.bit()?; // direct_8x8_inference_flag
+    if br.bit()? == 1 {
+        for _ in 0..4 {
+            br.ue()?; // frame_crop_left/right/top/bottom_offset
+        }
+    }
+    let vui_flag_pos = br.pos;
+    let mut bw = BitBuf::new();
+    if br.bit()? == 1 {
+        // Existing VUI: keep everything around video_signal_type, replace only that block.
+        if br.bit()? == 1 {
+            let idc = br.bits(8)?;
+            if idc == 255 {
+                br.bits(16)?; // sar_width
+                br.bits(16)?; // sar_height
+            }
+        }
+        if br.bit()? == 1 {
+            br.bit()?; // overscan_appropriate_flag
+        }
+        let flag_pos = br.pos;
+        if br.bit()? == 1 {
+            br.bits(3)?; // video_format
+            br.bit()?; // video_full_range_flag
+            if br.bit()? == 1 {
+                br.bits(24)?; // colour primaries + transfer + matrix
+            }
+        }
+        let suffix_start = br.pos;
+        if flag_pos > payload_bits || suffix_start > payload_bits {
+            return None;
+        }
+        bw.copy_range(&rbsp, 0, flag_pos);
+        write_bt709_vui_signal(&mut bw);
+        bw.copy_range(&rbsp, suffix_start, payload_bits);
+    } else {
+        // No VUI at all: flip vui_parameters_present_flag and append minimal BT.709 VUI.
+        if vui_flag_pos > payload_bits {
+            return None;
+        }
+        bw.copy_range(&rbsp, 0, vui_flag_pos);
+        bw.put_bit(1); // vui_parameters_present_flag
+        bw.put_bit(0); // aspect_ratio_info_present_flag
+        bw.put_bit(0); // overscan_info_present_flag
+        write_bt709_vui_signal(&mut bw);
+        // chroma_loc_info_present, timing_info_present, nal_hrd, vcl_hrd,
+        // pic_struct_present, bitstream_restriction — all absent.
+        for _ in 0..6 {
+            bw.put_bit(0);
+        }
+    }
+    let new_rbsp = bw.finish_rbsp();
+    let escaped = rbsp_to_ebsp(&new_rbsp);
+    let mut out = Vec::with_capacity(escaped.len() + 1);
+    out.push(sps[0]);
+    out.extend_from_slice(&escaped);
+    Some(out)
 }
 
 /// Build the fMP4 initialization segment (`ftyp` + `moov`) for a single H.264 video track.
@@ -959,6 +1294,9 @@ pub fn build_init_segment(
     avc1.extend_from_slice(&0x0018u16.to_be_bytes()); // depth
     avc1.extend_from_slice(&0xffffu16.to_be_bytes()); // pre_defined = -1
     avc1.extend_from_slice(&avcc);
+    // Explicit BT.709 limited-range colour metadata for Safari / AVFoundation and
+    // other fMP4 consumers that read the sample entry instead of the SPS VUI.
+    avc1.extend_from_slice(&build_colr_bt709());
     let mut avc1_box = Vec::new();
     push_box(&mut avc1_box, b"avc1", &avc1);
     let mut stsd = Vec::new();
@@ -1093,7 +1431,7 @@ pub fn bitrate_for(width: u32, height: u32, fps: u32, quality: u32) -> u32 {
     (raw as u32).clamp(1_500_000, 60_000_000)
 }
 
-/// Convert RGBA/BGRA-independent RGB pixels into NV12 (BT.601 limited range).
+/// Convert RGBA/BGRA-independent RGB pixels into NV12 (BT.709 limited range).
 /// `src` has `bpp` bytes per pixel (3 for RGB24 from the scaler, 4 for RGBA readback).
 pub fn convert_to_nv12(
     pool: Option<&rayon::ThreadPool>,
@@ -1114,7 +1452,8 @@ pub fn convert_to_nv12(
             for x in 0..w {
                 let p = &srow[x * bpp..x * bpp + bpp];
                 let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
-                out_row[x] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
+                // BT.709 limited range: Y = 16 + 219/255 * (0.2126 R + 0.7152 G + 0.0722 B).
+                out_row[x] = (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(0, 255) as u8;
             }
         }
     };
@@ -1135,8 +1474,9 @@ pub fn convert_to_nv12(
                     sb += p[2] as i32;
                 }
                 let (r, g, b) = (sr / 4, sg / 4, sb / 4);
-                let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
-                let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                // BT.709 chroma: U = -0.114572 R - 0.385428 G + 0.5 B; V = 0.5 R - 0.454153 G - 0.045847 B.
+                let u = (((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                let v = (((112 * r - 102 * g - 10 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
                 out_row[x * 2] = u;
                 out_row[x * 2 + 1] = v;
             }
@@ -1287,11 +1627,45 @@ mod tests {
         }
         let mut nv12 = vec![0u8; w * h * 3 / 2];
         convert_to_nv12(None, &rgba, 4, w, h, &mut nv12);
-        // BT.601 red: Y ~= 81, U ~= 90, V ~= 240
-        assert!((nv12[0] as i32 - 81).abs() <= 3, "Y={}", nv12[0]);
+        // BT.709 red: Y ~= 63, U ~= 102, V ~= 240
+        assert!((nv12[0] as i32 - 63).abs() <= 3, "Y={}", nv12[0]);
         let u = nv12[w * h] as i32;
         let v = nv12[w * h + 1] as i32;
-        assert!((u - 90).abs() <= 6, "U={u}");
+        assert!((u - 102).abs() <= 6, "U={u}");
         assert!((v - 240).abs() <= 6, "V={v}");
+    }
+
+    #[test]
+    fn sps_vui_and_init_segment_signal_bt709_limited() {
+        let (w, h) = (320u32, 180u32);
+        let mut enc = H264Encoder::new(w, h, 60, 800_000).expect("encoder init");
+        let mut frame = vec![0u8; (w * h * 3 / 2) as usize];
+        for (i, b) in frame.iter_mut().enumerate() {
+            *b = (i * 37 % 251) as u8;
+        }
+        let _ = enc.encode(&frame).expect("encode");
+        let sps = enc.sps.first().expect("sps");
+        // Encoder SPS is normalised at ingestion and the rewrite is idempotent.
+        let fixed = ensure_bt709_vui_sps(sps).expect("rewrite SPS VUI");
+        assert_eq!(fixed, *sps, "already-normalised SPS must stay unchanged");
+        assert_eq!(&fixed[..4], &sps[..4], "profile/constraints/level must be preserved");
+        // Raw Media Foundation SPS (VUI present, video_signal_type_present_flag=0)
+        // captured from the inbox H.264 encoder must gain an explicit BT.709 block.
+        let raw_mf_sps = [
+            0x67, 0x64, 0x00, 0x2a, 0xac, 0x2b, 0x40, 0x3c, 0x01, 0x13, 0xf2, 0xe0, 0x22, 0x00,
+            0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0xf0, 0x1b, 0x41, 0x10, 0x8d, 0x40,
+        ];
+        let rewritten = ensure_bt709_vui_sps(&raw_mf_sps).expect("rewrite raw MF SPS");
+        assert_ne!(rewritten.as_slice(), &raw_mf_sps, "raw SPS must gain BT.709 VUI");
+        assert!(rewritten.len() > raw_mf_sps.len(), "VUI payload should expand");
+        assert_eq!(&rewritten[..4], &raw_mf_sps[..4], "profile/constraints/level must be preserved");
+        assert_eq!(ensure_bt709_vui_sps(&rewritten).expect("idempotent"), rewritten);
+        let init = enc.init_segment().expect("init segment");
+        assert!(init.windows(4).any(|w| w == b"colr"), "missing colr box");
+        let colr = init.windows(4).position(|w| w == b"nclx").expect("nclx colour type");
+        assert_eq!(&init[colr + 4..colr + 10], &[0, 1, 0, 1, 0, 1]);
+        assert_eq!(init[colr + 10], 0, "full_range_flag must be 0 (limited)");
+        // avcC carries the rewritten SPS, so decoders that only inspect avcC see the VUI.
+        assert!(init.windows(fixed.len()).any(|w| w == fixed.as_slice()));
     }
 }
