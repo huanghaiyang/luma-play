@@ -4,6 +4,7 @@ mod capture;
 mod gpu_convert;
 mod gui;
 mod h264;
+mod hw_encode;
 mod input;
 mod keymap;
 mod library;

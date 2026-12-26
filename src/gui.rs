@@ -18,8 +18,8 @@ use serde_json::json;
 use crate::app::{AppState, ClientInfo, ClientMetrics, ClientReport, ConnectionRecord, GamePauseState};
 use crate::library;
 use crate::models::{
-    CaptureTarget, GameEntry, GamepadBackend, GamepadMode, MonitorInfo, RunningGame, Settings, WindowInfo, APP_NAME,
-    APP_VERSION,
+    CaptureTarget, EncoderPreference, GameEntry, GamepadBackend, GamepadMode, MonitorInfo, RunningGame, Settings, WindowInfo,
+    APP_NAME, APP_VERSION,
 };
 use crate::winutil;
 
@@ -2519,10 +2519,44 @@ impl LauncherApp {
                     ui.label(RichText::new("按像素码率动态换算 H.264 目标码率（1080p60 约 4–18 Mbps）；画质越高越清晰，带宽占用也越大，局域网建议 70–88。").size(11.0).color(C_MUTED_2));
                     ui.add_space(10.0);
                     ui.checkbox(
+                        &mut self.settings_draft.auto_bitrate,
+                        RichText::new("自动码率（ABR）：网络拥塞时自动降低码率，空闲后恢复").size(12.5).color(C_TEXT),
+                    );
+                    ui.add_space(10.0);
+                    settings_label_row(ui, "H.264 硬件编码器", self.settings_draft.encoder.label());
+                    egui::ComboBox::from_id_salt("set-encoder")
+                        .selected_text(self.settings_draft.encoder.label())
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for pref in [
+                                EncoderPreference::Auto,
+                                EncoderPreference::Nvenc,
+                                EncoderPreference::Amf,
+                                EncoderPreference::Mft,
+                            ] {
+                                ui.selectable_value(&mut self.settings_draft.encoder, pref, pref.label());
+                            }
+                        });
+                    ui.label(
+                        RichText::new("自动：按采集显卡优先用 NVIDIA NVENC / AMD AMF 原生 SDK 零拷贝编码（动态加载 nvEncodeAPI64.dll / amfrt64.dll，D3D11 纹理输入）；不可用或失败时自动回退 Media Foundation。切换后立即生效。")
+                            .size(11.0)
+                            .color(C_MUTED_2),
+                    );
+                    ui.add_space(10.0);
+                    ui.checkbox(
                         &mut self.settings_draft.capture_cursor,
                         RichText::new("在串流画面中显示 Windows 鼠标指针（建议开启）").size(12.5).color(C_TEXT),
                     );
                     ui.add_space(8.0);
+                    let live_snap = self.state.capture.snapshot_json();
+                    let live_backend = live_snap.get("encoder_backend").and_then(|v| v.as_str()).unwrap_or("");
+                    let live_zero = live_snap.get("zero_copy").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let live_enc = match live_backend {
+                        "nvenc" => "NVENC 零拷贝",
+                        "amf" => "AMF 零拷贝",
+                        "" => "待机",
+                        _ => "Media Foundation",
+                    };
                     Frame::NONE
                         .fill(C_INPUT)
                         .corner_radius(rounded(10))
@@ -2530,10 +2564,18 @@ impl LauncherApp {
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "当前生效：{} · {} FPS · H.264 画质 {}",
+                                    "当前生效：{} · {} FPS · H.264 画质 {} · 编码器 {} → {}",
                                     width_label(live_cfg.max_width),
                                     live_cfg.fps,
-                                    live_cfg.quality
+                                    live_cfg.quality,
+                                    live_cfg.encoder.as_str(),
+                                    if live_backend.is_empty() {
+                                        live_enc.to_string()
+                                    } else if live_zero {
+                                        format!("{live_enc}（GPU 直通，无 CPU 回读）")
+                                    } else {
+                                        live_enc.to_string()
+                                    }
                                 ))
                                 .size(11.0)
                                 .color(C_MUTED),

@@ -10,6 +10,7 @@ name = "LumaPlay"
 path = "src/main.rs"
 
 [dependencies]
+amffi = { version = "0.1", default-features = false }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
@@ -23,6 +24,7 @@ parking_lot = "0.12"
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 rayon = "1"
 rfd = "0.18"
+rusty_nvenc = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -30,6 +32,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+widestring = "1.2"
 windows-capture = "2.0.1"
 
 [target.'cfg(windows)'.dependencies]
@@ -40,6 +43,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

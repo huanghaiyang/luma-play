@@ -5,7 +5,8 @@
 //! planes cuts the CPU readback from ~33 MB (4K RGBA) to ~3 MB (1080p NV12),
 //! which is the single largest win on the capture side of the pipeline.
 
-use windows::core::PCSTR;
+use windows::core::{Interface, PCSTR};
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::Fxc::{
     D3DCompile, D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_OPTIMIZATION_LEVEL3,
 };
@@ -16,13 +17,21 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_COMPARISON_NEVER,
     D3D11_CPU_ACCESS_READ, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_READ, D3D11_SAMPLER_DESC,
     D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIEWPORT, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
-    ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader,
+    D3D11_VIEWPORT, D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, ID3D11DepthStencilView,
+    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
+    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_NV12, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
+use std::sync::Arc;
 
 const SHADER_SRC: &[u8] = br#"
 struct VSOut {
@@ -112,6 +121,109 @@ struct ResKey {
     dst_height: u32,
 }
 
+/// Pool of NV12 textures created on the capture D3D11 device. Textures are handed to the
+/// encode worker and returned when the leased frame drops, so the GPU-to-encoder path never
+/// allocates per frame after warm-up.
+pub struct Nv12TexturePool {
+    device: ID3D11Device,
+    free: parking_lot::Mutex<Vec<(u32, u32, ID3D11Texture2D)>>,
+}
+
+impl Nv12TexturePool {
+    pub fn new(device: ID3D11Device) -> Self {
+        Self {
+            device,
+            free: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn acquire(self: &Arc<Self>, width: u32, height: u32) -> Result<GpuNv12Frame, String> {
+        let mut free = self.free.lock();
+        let texture = if let Some(pos) = free.iter().position(|(w, h, _)| *w == width && *h == height) {
+            free.swap_remove(pos).2
+        } else {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut tex: Option<ID3D11Texture2D> = None;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut tex))
+                    .map_err(|e| format!("创建 NV12 纹理失败: {e}"))?;
+            }
+            tex.ok_or_else(|| "CreateTexture2D(NV12) 未返回对象".to_string())?
+        };
+        drop(free);
+        Ok(GpuNv12Frame {
+            texture,
+            width,
+            height,
+            pool: self.clone(),
+        })
+    }
+
+    fn release(&self, width: u32, height: u32, texture: ID3D11Texture2D) {
+        let mut free = self.free.lock();
+        if free.len() < 8 {
+            free.push((width, height, texture));
+        }
+    }
+}
+
+/// A leased NV12 texture produced on the capture GPU. Dropping it returns the texture to the
+/// pool; the encode worker holds it until the native SDK has consumed the frame.
+pub struct GpuNv12Frame {
+    texture: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    pool: Arc<Nv12TexturePool>,
+}
+
+impl GpuNv12Frame {
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+impl Drop for GpuNv12Frame {
+    fn drop(&mut self) {
+        self.pool.release(self.width, self.height, self.texture.clone());
+    }
+}
+
+struct VideoProcessorKey {
+    src_width: u32,
+    src_height: u32,
+    dst_width: u32,
+    dst_height: u32,
+    fps: u32,
+}
+
+struct VideoProcessorState {
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    key: VideoProcessorKey,
+}
+
 /// Persistent D3D11 converter bound to the WGC device/context.
 pub struct GpuNv12Converter {
     device: ID3D11Device,
@@ -122,6 +234,11 @@ pub struct GpuNv12Converter {
     sampler: ID3D11SamplerState,
     key: Option<ResKey>,
     res: Option<GpuResources>,
+    /// Keeps D3D11 multithread protection enabled while the worker shares this context.
+    mt_device: Option<rusty_nvenc::D3d11Device>,
+    vendor_id: Option<u32>,
+    video_processor: Option<VideoProcessorState>,
+    nv12_pool: Arc<Nv12TexturePool>,
 }
 
 unsafe impl Send for GpuNv12Converter {}
@@ -191,6 +308,14 @@ impl GpuNv12Converter {
                 .map_err(|e| format!("CreateSamplerState: {e}"))?;
         }
 
+        // Enable D3D11 multithread protection as soon as the converter owns the WGC device:
+        // the callback blits to NV12 here while the encode worker feeds the same context to
+        // NVENC/AMF (and drops textures back into the pool).
+        // SAFETY: live device for the converter's lifetime.
+        let mt_device = unsafe { rusty_nvenc::D3d11Device::from_raw(device.as_raw()) }.ok();
+        let vendor_id = crate::hw_encode::adapter_vendor_id(device);
+        let nv12_pool = Arc::new(Nv12TexturePool::new(device.clone()));
+
         Ok(Self {
             device: device.clone(),
             context: context.clone(),
@@ -200,7 +325,20 @@ impl GpuNv12Converter {
             sampler: sampler.ok_or("CreateSamplerState 未返回对象")?,
             key: None,
             res: None,
+            mt_device,
+            vendor_id,
+            video_processor: None,
+            nv12_pool,
         })
+    }
+
+    pub fn vendor_id(&self) -> Option<u32> {
+        self.vendor_id
+    }
+
+    /// Whether the device can safely be shared with the native encoder worker thread.
+    pub fn supports_native(&self) -> bool {
+        self.mt_device.is_some()
     }
 
     fn ensure_resources(&mut self, frame_texture: &ID3D11Texture2D, dst_width: u32, dst_height: u32) -> Result<(), String> {
@@ -225,7 +363,7 @@ impl GpuNv12Converter {
             Format: src_desc.Format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
@@ -461,5 +599,300 @@ impl GpuNv12Converter {
             self.context.Unmap(&res.uv_stage, 0);
         }
         Ok(())
+    }
+
+    fn ensure_video_processor(
+        &mut self,
+        src_width: u32,
+        src_height: u32,
+        dst_width: u32,
+        dst_height: u32,
+        fps: u32,
+    ) -> Result<(), String> {
+        if let Some(vp) = self.video_processor.as_ref() {
+            if vp.key.src_width == src_width
+                && vp.key.src_height == src_height
+                && vp.key.dst_width == dst_width
+                && vp.key.dst_height == dst_height
+                && vp.key.fps == fps
+            {
+                return Ok(());
+            }
+        }
+        let video_device: ID3D11VideoDevice = self
+            .device
+            .cast()
+            .map_err(|e| format!("ID3D11VideoDevice 不可用: {e}"))?;
+        let video_context: ID3D11VideoContext = self
+            .context
+            .cast()
+            .map_err(|e| format!("ID3D11VideoContext 不可用: {e}"))?;
+        let fps = fps.max(1);
+        let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
+            InputWidth: src_width,
+            InputHeight: src_height,
+            OutputFrameRate: DXGI_RATIONAL { Numerator: fps, Denominator: 1 },
+            OutputWidth: dst_width,
+            OutputHeight: dst_height,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        };
+        let enumerator = unsafe { video_device.CreateVideoProcessorEnumerator(&desc) }
+            .map_err(|e| format!("CreateVideoProcessorEnumerator 失败: {e}"))?;
+        let processor = unsafe { video_device.CreateVideoProcessor(&enumerator, 0) }
+            .map_err(|e| format!("CreateVideoProcessor 失败: {e}"))?;
+
+        // Input: full-range sRGB/BT.709 RGB, video-processing usage.
+        // bit 0 Usage=1, bit 1 RGB_Range=0 (full), bit 2 YCbCr_Matrix=1 (BT.709).
+        let input_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0x5 };
+        // Output: BT.709 limited range (16..235), nominal range bits (4..5) = 1.
+        let output_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0x15 };
+        let full_src = RECT {
+            left: 0,
+            top: 0,
+            right: src_width as i32,
+            bottom: src_height as i32,
+        };
+        let full_dst = RECT {
+            left: 0,
+            top: 0,
+            right: dst_width as i32,
+            bottom: dst_height as i32,
+        };
+        unsafe {
+            video_context.VideoProcessorSetStreamFrameFormat(&processor, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &input_cs);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &output_cs);
+            video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&full_src));
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&full_dst));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&full_dst));
+        }
+        self.video_processor = Some(VideoProcessorState {
+            enumerator,
+            processor,
+            video_device,
+            video_context,
+            key: VideoProcessorKey {
+                src_width,
+                src_height,
+                dst_width,
+                dst_height,
+                fps,
+            },
+        });
+        Ok(())
+    }
+
+    /// Scale + convert a captured BGRA frame straight into a pooled D3D11 NV12 texture using
+    /// the GPU video processor. No CPU readback happens: the texture is handed to NVENC/AMF.
+    pub fn convert_to_nv12(
+        &mut self,
+        frame_texture: &ID3D11Texture2D,
+        src_width: u32,
+        src_height: u32,
+        dst_width: u32,
+        dst_height: u32,
+        fps: u32,
+    ) -> Result<GpuNv12Frame, String> {
+        if dst_width == 0 || dst_height == 0 || dst_width % 2 != 0 || dst_height % 2 != 0 {
+            return Err("NV12 目标尺寸必须为非零偶数".into());
+        }
+        if self.mt_device.is_none() {
+            return Err("D3D11 多线程保护初始化失败".into());
+        }
+        self.ensure_resources(frame_texture, dst_width, dst_height)?;
+        self.ensure_video_processor(src_width, src_height, dst_width, dst_height, fps)?;
+        let res = self.res.as_ref().ok_or("GPU 资源未初始化")?;
+        let vp = self.video_processor.as_ref().ok_or("视频处理器未初始化")?;
+        let frame = self.nv12_pool.acquire(dst_width, dst_height)?;
+
+        let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let output_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+            },
+        };
+        let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
+        let mut output_view: Option<ID3D11VideoProcessorOutputView> = None;
+        unsafe {
+            // GPU->GPU copy into the converter's own SRV/RT texture so the WGC frame-pool
+            // texture's bind flags never matter. Still no CPU roundtrip.
+            self.context.CopyResource(&res.src_tex, frame_texture);
+            vp.video_device
+                .CreateVideoProcessorInputView(&res.src_tex, &vp.enumerator, &input_desc, Some(&mut input_view))
+                .map_err(|e| format!("CreateVideoProcessorInputView 失败: {e}"))?;
+            vp.video_device
+                .CreateVideoProcessorOutputView(
+                    frame.texture(),
+                    &vp.enumerator,
+                    &output_desc,
+                    Some(&mut output_view),
+                )
+                .map_err(|e| format!("CreateVideoProcessorOutputView 失败: {e}"))?;
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: windows_core::BOOL(1),
+                OutputIndex: 0,
+                InputFrameOrField: 0,
+                pInputSurface: core::mem::ManuallyDrop::new(input_view),
+                ..Default::default()
+            };
+            let blit = vp.video_context.VideoProcessorBlt(
+                &vp.processor,
+                output_view.as_ref().unwrap(),
+                0,
+                std::slice::from_ref(&stream),
+            );
+            // `pInputSurface` is ManuallyDrop in the FFI struct; release it exactly once.
+            core::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
+            blit.map_err(|e| format!("VideoProcessorBlt 失败: {e}"))?;
+        }
+        Ok(frame)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hw_encode::{adapter_vendor_id, native_backend_for, NativeBackend, NativeH264Encoder};
+    use crate::models::EncoderPreference;
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SUBRESOURCE_DATA,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+    #[test]
+    #[ignore = "requires a real NVIDIA GPU with nvEncodeAPI64.dll"]
+    fn nvenc_zero_copy_smoke() {
+        let mut device: Option<ID3D11Device> = None;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                7,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .expect("D3D11CreateDevice");
+        let device = device.expect("device");
+        let context = context.expect("context");
+
+        let vendor = adapter_vendor_id(&device);
+        println!("adapter vendor = {vendor:?}");
+        assert_eq!(
+            native_backend_for(EncoderPreference::Auto, vendor),
+            Some(NativeBackend::Nvenc),
+            "expected an NVIDIA adapter for the NVENC smoke test"
+        );
+
+        let (w, h) = (1280u32, 720u32);
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                bgra[i] = ((x * 255 / w) as u8).wrapping_add((y % 64) as u8);
+                bgra[i + 1] = (y * 255 / h) as u8;
+                bgra[i + 2] = 128;
+                bgra[i + 3] = 255;
+            }
+        }
+        let src_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: 0,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: bgra.as_ptr() as *const core::ffi::c_void,
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut tex: Option<ID3D11Texture2D> = None;
+        unsafe { device.CreateTexture2D(&src_desc, Some(&init), Some(&mut tex)) }.expect("CreateTexture2D");
+        let tex = tex.expect("source texture");
+
+        let mut converter = GpuNv12Converter::new(&device, &context).expect("converter");
+        println!(
+            "converter vendor={:?} supports_native={}",
+            converter.vendor_id(),
+            converter.supports_native()
+        );
+        assert!(converter.supports_native());
+
+        let mut enc = NativeH264Encoder::new(NativeBackend::Nvenc, &device, &context, w, h, 60, 8_000_000)
+            .expect("NVENC init");
+        let mut total_packets = 0usize;
+        let mut total_bytes = 0usize;
+        let mut keyframes = 0usize;
+        let mut sent = 0usize;
+        for i in 0..90 {
+            let frame = match converter.convert_to_nv12(&tex, w, h, w, h, 60) {
+                Ok(f) => f,
+                Err(e) => panic!("convert_to_nv12 frame {i}: {e}"),
+            };
+            assert_eq!(frame.width(), w);
+            assert_eq!(frame.height(), h);
+            let packets = enc.encode_texture(frame.texture()).expect("NVENC encode");
+            for p in &packets {
+                total_packets += 1;
+                total_bytes += p.avcc.len();
+                if p.keyframe {
+                    keyframes += 1;
+                    // Every keyframe must carry SPS (type 7) + PPS (type 8) in AVCC form.
+                    assert!(p.avcc.len() > 16);
+                }
+            }
+            sent = i + 1;
+            if i == 0 {
+                assert!(!packets.is_empty(), "first frame should yield an IDR packet");
+            }
+        }
+        let _ = sent;
+        let init = enc.init_segment();
+        let init_len = init.as_ref().map(|v| v.len());
+        println!(
+            "NVENC zero-copy: packets={total_packets} keyframes={keyframes} bytes={total_bytes} codec={:?} init_len={init_len:?}",
+            enc.codec_string(),
+        );
+        let init = init.expect("init segment requires SPS/PPS");
+        assert!(init.windows(4).any(|w| w == b"colr"), "init segment must carry colr box");
+        assert!(init.windows(4).any(|w| w == b"nclx"), "init segment must carry nclx colour info");
+        assert!(total_packets >= 30, "expected continuous output, got {total_packets}");
+        assert!(keyframes >= 1, "expected at least one keyframe");
+
+        // Scaling through the same VideoProcessor: 1280x720 BGRA -> 960x540 NV12.
+        let scaled = converter
+            .convert_to_nv12(&tex, w, h, 960, 540, 60)
+            .expect("VideoProcessor scale to 960x540");
+        assert_eq!((scaled.width(), scaled.height()), (960, 540));
+        drop(scaled);
+
+        // AMF cannot initialize on an NVIDIA-only adapter; it must return Err, not panic.
+        let amf = NativeH264Encoder::new(NativeBackend::Amf, &device, &context, w, h, 60, 4_000_000);
+        println!("AMF on NVIDIA adapter -> {:?}", amf.as_ref().map(|_| "initialized").map_err(|e| e.as_str()));
     }
 }

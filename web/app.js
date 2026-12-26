@@ -246,6 +246,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     if (!Number.isFinite(w) || w <= 0) return 0;
     return clamp(Math.round(w), 640, 3840);
   }
+  function sanitizeEncoder(v) {
+    const s = String(v || '').toLowerCase();
+    return ['auto', 'nvenc', 'amf', 'mft'].includes(s) ? s : 'auto';
+  }
   function sanitizeServerConfig(cfg) {
     cfg = cfg || {};
     return {
@@ -253,6 +257,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       max_width: sanitizeWidth(cfg.max_width ?? 1920),
       quality: clampInt(cfg.quality ?? 85, 40, 95),
       auto_bitrate: cfg.auto_bitrate !== false,
+      encoder: sanitizeEncoder(cfg.encoder),
     };
   }
   function detectTouchUi() {
@@ -268,7 +273,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     return uaMobile && (navigator.maxTouchPoints || 0) > 0;
   }
   function loadSettings() {
-    const def = { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true };
+    const def = { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true, encoder: 'auto' };
     try {
       const raw = JSON.parse(localStorage.getItem(STORAGE.settings) || 'null');
       if (raw && typeof raw === 'object') {
@@ -278,6 +283,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
           max_width: Number(raw.max_width) === 0 ? 0 : (parsedWidth || def.max_width),
           quality: clampInt(raw.quality ?? def.quality, 40, 95),
           auto_bitrate: raw.auto_bitrate !== false,
+          encoder: sanitizeEncoder(raw.encoder),
         };
       }
     } catch (_) { /* ignore */ }
@@ -352,10 +358,10 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     target: null,
     capture: {
       state: 'idle', message: '', target_label: '', width: 0, height: 0,
-      source_width: 0, source_height: 0, encode_ms: 0, frame_seq: 0, fps_limit: 60, encoder: '', convert: '',
-      bitrate_kbps: 0, adaptive_scale: 1, congestion_events: 0, auto_bitrate: true,
+      source_width: 0, source_height: 0, encode_ms: 0, frame_seq: 0, fps_limit: 60, encoder: '', encoder_backend: '', convert: '',
+      bitrate_kbps: 0, adaptive_scale: 1, congestion_events: 0, auto_bitrate: true, zero_copy: false,
     },
-    config: { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true },
+    config: { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true, encoder: 'auto' },
     gamepadInfo: { backend: 'off', label: '', reason: '', vigem_available: false, max_slots: GAMEPAD_MAX_SLOTS },
     gamepadSlots: [],
     gamepadSlotPref: 'auto',
@@ -369,7 +375,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     streamReady: false,
     fullscreen: false,
     mediaError: '',
-    settings: { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true },
+    settings: { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true, encoder: 'auto' },
     latencyMs: null,
     clockOffsetMs: null,
     mediaLatencyMs: null,
@@ -533,7 +539,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       'set-quality', 'set-sens', 'set-note', 'btn-mobile-menu', 'touch-mode', 'mobile-controls',
       'vg-layer', 'tp-layer', 'tp-surface', 'tp-hint', 'tp-btn-left', 'tp-btn-right',
       'tp-btn-keyboard', 'tp-btn-esc', 'mobile-key-input', 'vg-stick-left', 'vg-stick-right',
-      'vg-face', 'vg-dpad', 'set-auto-bitrate', 'btn-hub', 'panel-hub', 'spectate-badge',
+      'vg-face', 'vg-dpad', 'set-auto-bitrate', 'set-encoder', 'val-encoder', 'btn-hub', 'panel-hub', 'spectate-badge',
       'hub-host-state', 'hub-startup-btn', 'hub-pair-result', 'hub-clients', 'hub-client-count',
       'hub-client-summary', 'hub-client-history',
       'hub-games', 'hub-game-path', 'hub-game-name', 'hub-targets', 'hub-rec-status',
@@ -980,7 +986,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
 
     showStreamScreen();
     // Apply this browser's saved stream preferences to the host.
-    sendJson({ type: 'config', fps: state.settings.fps, max_width: state.settings.max_width, quality: state.settings.quality, auto_bitrate: state.settings.auto_bitrate !== false });
+    sendJson({ type: 'config', fps: state.settings.fps, max_width: state.settings.max_width, quality: state.settings.quality, auto_bitrate: state.settings.auto_bitrate !== false, encoder: state.settings.encoder || 'auto' });
     sendPing();
     refreshUi();
     if (isReconnect) toast('已重新连接到 Windows 主机');
@@ -1290,8 +1296,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     state.config = c;
     // If the user is not currently changing settings locally, follow the host's active config.
     if (!configSendTimer) {
-      if (c.fps !== state.settings.fps || c.max_width !== state.settings.max_width || c.quality !== state.settings.quality || c.auto_bitrate !== state.settings.auto_bitrate) {
-        state.settings = { fps: c.fps, max_width: c.max_width, quality: c.quality, auto_bitrate: c.auto_bitrate };
+      if (c.fps !== state.settings.fps || c.max_width !== state.settings.max_width || c.quality !== state.settings.quality || c.auto_bitrate !== state.settings.auto_bitrate || c.encoder !== state.settings.encoder) {
+        state.settings = { fps: c.fps, max_width: c.max_width, quality: c.quality, auto_bitrate: c.auto_bitrate, encoder: c.encoder };
         saveSettings();
         setSettingsForm(state.settings);
       }
@@ -4784,6 +4790,8 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     els.setFps.value = String(clampInt(s.fps, 15, 120));
     els.setQuality.value = String(clampInt(s.quality, 40, 95));
     if (els.setAutoBitrate) els.setAutoBitrate.checked = s.auto_bitrate !== false;
+    if (els.setEncoder) els.setEncoder.value = sanitizeEncoder(s.encoder);
+    if (els.valEncoder) els.valEncoder.textContent = ({ auto: '自动', nvenc: 'NVENC', amf: 'AMF', mft: 'MFT' })[sanitizeEncoder(s.encoder)];
     updateSettingsLabels();
   }
 
@@ -4793,17 +4801,24 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       max_width: sanitizeWidth(els.setWidth.value),
       quality: clampInt(els.setQuality.value, 40, 95),
       auto_bitrate: els.setAutoBitrate ? !!els.setAutoBitrate.checked : true,
+      encoder: els.setEncoder ? sanitizeEncoder(els.setEncoder.value) : 'auto',
     };
+  }
+
+  function configPayload() {
+    const s = state.settings;
+    return { type: 'config', fps: s.fps, max_width: s.max_width, quality: s.quality, auto_bitrate: s.auto_bitrate !== false, encoder: sanitizeEncoder(s.encoder) };
   }
 
   function scheduleConfigSend() {
     state.settings = readSettingsForm();
     saveSettings();
     updateSettingsLabels();
+    if (els.valEncoder) els.valEncoder.textContent = ({ auto: '自动', nvenc: 'NVENC', amf: 'AMF', mft: 'MFT' })[state.settings.encoder];
     clearTimeout(configSendTimer);
     configSendTimer = setTimeout(() => {
       configSendTimer = 0;
-      sendJson({ type: 'config', fps: state.settings.fps, max_width: state.settings.max_width, quality: state.settings.quality, auto_bitrate: state.settings.auto_bitrate !== false });
+      sendJson(configPayload());
     }, 180);
     updateStatsUi();
   }
@@ -4811,12 +4826,13 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
   function applyPreset(name) {
     const p = PRESETS[name];
     if (!p) return;
-    state.settings = { fps: p.fps, max_width: p.max_width, quality: p.quality, auto_bitrate: true };
+    const keepEncoder = state.settings.encoder || 'auto';
+    state.settings = { fps: p.fps, max_width: p.max_width, quality: p.quality, auto_bitrate: true, encoder: keepEncoder };
     saveSettings();
     setSettingsForm(state.settings);
     clearTimeout(configSendTimer);
     configSendTimer = 0;
-    sendJson({ type: 'config', fps: p.fps, max_width: p.max_width, quality: p.quality, auto_bitrate: true });
+    sendJson(configPayload());
     updateStatsUi();
   }
 
@@ -5085,7 +5101,9 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
       const adaptiveScale = Number(c.adaptive_scale);
       const congestionEvents = Number(c.congestion_events) || 0;
       const kbps = Number(c.bitrate_kbps) || 0;
-      const conv = c.convert === 'gpu' ? ' · GPU 缩放/NV12' : '';
+      const conv = c.convert === 'gpu-zero-copy'
+        ? ` · GPU 零拷贝 ${String(c.encoder_backend || '').toUpperCase()}`
+        : c.convert === 'gpu' ? ' · GPU 缩放/NV12' : (c.encoder_backend ? ` · ${String(c.encoder_backend).toUpperCase()}` : '');
       const dec = state.streamReady && media && media.mode === 'webcodecs' ? ' · WebCodecs 直解' : '';
       const adaptiveNote = Number.isFinite(adaptiveScale) && adaptiveScale > 0 && adaptiveScale < 0.995
         ? ` · 自适应拥塞降码率 ${Math.round(adaptiveScale * 100)}%`
@@ -5442,6 +5460,7 @@ registerProcessor('luma-pcm-player', LumaPcmPlayer);
     });
     els.presetButtons.forEach((b) => b.addEventListener('click', () => applyPreset(b.dataset.preset)));
     if (els.setAutoBitrate) els.setAutoBitrate.addEventListener('change', scheduleConfigSend);
+    if (els.setEncoder) els.setEncoder.addEventListener('change', scheduleConfigSend);
     els.setSens.addEventListener('input', () => {
       state.sensitivity = clamp(parseFloat(els.setSens.value) || 1, 0.3, 3);
       els.valSens.textContent = `${state.sensitivity.toFixed(2)}×`;

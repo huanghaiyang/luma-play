@@ -382,6 +382,17 @@
         <span><b>自动码率（ABR）</b><small>网络拥塞或解码队列堆积时自动降低码率，链路空闲 5 秒后逐步恢复。关闭后固定按当前画质输出。</small></span>
       </label>
 
+      <div class="field">
+        <div class="field-head"><label for="set-encoder">H.264 硬件编码器</label><span id="val-encoder">自动</span></div>
+        <select id="set-encoder">
+          <option value="auto">自动（优先 NVENC / AMF 零拷贝）</option>
+          <option value="nvenc">NVIDIA NVENC（原生 SDK 零拷贝）</option>
+          <option value="amf">AMD AMF（原生 SDK 零拷贝）</option>
+          <option value="mft">Media Foundation（兼容回退）</option>
+        </select>
+        <p class="field-hint">自动：按主机采集显卡动态加载 nvEncodeAPI64.dll / amfrt64.dll，D3D11 纹理直通编码；不可用或失败时自动回退 Media Foundation。</p>
+      </div>
+
       <div class="field-note" id="set-note">调整会立即应用到正在运行的串流。主机编码耗时：—</div>
 
       <div class="field-divider"></div>

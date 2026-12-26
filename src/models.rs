@@ -89,6 +89,50 @@ impl GamepadMode {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EncoderPreference {
+    /// Try the native hardware SDK matching the capture GPU (NVENC / AMF), fall back to MFT on failure.
+    #[default]
+    Auto,
+    /// Force NVIDIA NVENC via nvEncodeAPI64.dll (D3D11 texture input, zero-copy).
+    Nvenc,
+    /// Force AMD AMF via amfrt64.dll (D3D11 surface input).
+    Amf,
+    /// Media Foundation H.264 encoder (compatibility / software path).
+    Mft,
+}
+
+impl EncoderPreference {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动（优先 NVENC / AMF）",
+            Self::Nvenc => "NVIDIA NVENC（原生 SDK）",
+            Self::Amf => "AMD AMF（原生 SDK）",
+            Self::Mft => "Media Foundation（兼容）",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Nvenc => "nvenc",
+            Self::Amf => "amf",
+            Self::Mft => "mft",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Some(Self::Auto),
+            "nvenc" | "nvidia" => Some(Self::Nvenc),
+            "amf" | "amd" => Some(Self::Amf),
+            "mft" | "mf" | "software" | "compat" => Some(Self::Mft),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub port: u16,
@@ -105,6 +149,9 @@ pub struct Settings {
     pub gamepad_mode: GamepadMode,
     #[serde(default = "default_true")]
     pub auto_bitrate: bool,
+    /// H.264 encoder preference: native NVENC/AMF zero-copy path when available, MFT fallback.
+    #[serde(default)]
+    pub encoder: EncoderPreference,
 }
 
 impl Default for Settings {
@@ -120,6 +167,7 @@ impl Default for Settings {
             pause_on_disconnect: true,
             gamepad_mode: GamepadMode::Auto,
             auto_bitrate: true,
+            encoder: EncoderPreference::Auto,
         }
     }
 }
@@ -151,6 +199,9 @@ pub struct EncoderConfig {
     /// Host-side adaptive bitrate (ABR). When disabled the configured CBR target is held.
     #[serde(default = "default_true")]
     pub auto_bitrate: bool,
+    /// Native hardware encoder selection (NVENC/AMF zero-copy path vs MFT).
+    #[serde(default)]
+    pub encoder: EncoderPreference,
 }
 
 impl Default for EncoderConfig {
@@ -160,6 +211,7 @@ impl Default for EncoderConfig {
             max_width: 1920,
             quality: 85,
             auto_bitrate: true,
+            encoder: EncoderPreference::Auto,
         }
     }
 }
@@ -171,6 +223,7 @@ impl EncoderConfig {
             max_width: s.stream_width,
             quality: s.jpeg_quality,
             auto_bitrate: s.auto_bitrate,
+            encoder: s.encoder,
         }
     }
 
@@ -274,5 +327,28 @@ mod tests {
         let json = serde_json::to_string(&s).expect("serialize settings");
         let parsed: Settings = serde_json::from_str(&json).expect("deserialize settings");
         assert!(!parsed.pause_on_disconnect);
+    }
+
+    #[test]
+    fn legacy_settings_default_encoder_to_auto() {
+        let mut v = serde_json::to_value(Settings::default()).expect("serialize settings");
+        v.as_object_mut().unwrap().remove("encoder");
+        let parsed: Settings = serde_json::from_value(v).expect("deserialize old settings");
+        assert_eq!(parsed.encoder, EncoderPreference::Auto);
+    }
+
+    #[test]
+    fn encoder_preference_round_trips_and_parses() {
+        let mut cfg = EncoderConfig::default();
+        for pref in [EncoderPreference::Auto, EncoderPreference::Nvenc, EncoderPreference::Amf, EncoderPreference::Mft] {
+            cfg.encoder = pref;
+            let json = serde_json::to_value(cfg).expect("serialize config");
+            assert_eq!(json["encoder"], serde_json::json!(pref.as_str()));
+            let parsed: EncoderConfig = serde_json::from_value(json).expect("deserialize config");
+            assert_eq!(parsed.encoder, pref);
+            assert_eq!(EncoderPreference::from_str(pref.as_str()), Some(pref));
+        }
+        assert_eq!(EncoderPreference::from_str(" SOFTWARE "), Some(EncoderPreference::Mft));
+        assert_eq!(EncoderPreference::from_str("vulkan"), None);
     }
 }

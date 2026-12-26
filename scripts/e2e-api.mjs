@@ -682,13 +682,22 @@ async function main() {
   // ---- 120 FPS + ABR toggle & targets / host status ----
   {
     const baseline = (await api('GET', '/api/status')).json;
-    const liveBase = baseline?.config || { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true };
+    const liveBase = baseline?.config || { fps: 60, max_width: 1920, quality: 85, auto_bitrate: true, encoder: 'auto' };
     const set = await api('POST', '/api/config', { body: { fps: 120, max_width: 1920, quality: 70, auto_bitrate: false } });
     const st = (await api('GET', '/api/status')).json;
     check('config accepts 120 FPS + ABR off', set.status === 200 && set.json?.config?.fps === 120 && set.json?.config?.auto_bitrate === false && st?.capture?.fps_limit === 120 && st?.capture?.auto_bitrate === false, JSON.stringify(st?.capture && { fps_limit: st.capture.fps_limit, auto_bitrate: st.capture.auto_bitrate }));
     const clamped = await api('POST', '/api/config', { body: { fps: 240 } });
     check('config clamps fps to 120', clamped.json?.config?.fps === 120, JSON.stringify(clamped.json?.config));
-    await api('POST', '/api/config', { body: { fps: liveBase.fps, max_width: liveBase.max_width, quality: liveBase.quality, auto_bitrate: liveBase.auto_bitrate } });
+    const encSet = await api('POST', '/api/config', { body: { encoder: 'mft' } });
+    const encSt = (await api('GET', '/api/status')).json;
+    check(
+      'config accepts encoder preference (mft)',
+      encSet.status === 200 && encSet.json?.config?.encoder === 'mft' && encSt?.capture?.encoder_preference === 'mft' && typeof encSt?.capture?.encoder_backend === 'string' && typeof encSt?.capture?.zero_copy === 'boolean',
+      JSON.stringify(encSt?.capture && { pref: encSt.capture.encoder_preference, backend: encSt.capture.encoder_backend, zero_copy: encSt.capture.zero_copy }),
+    );
+    const encBad = await api('POST', '/api/config', { body: { encoder: 'vulkan' } });
+    check('config keeps encoder on unknown value', encBad.json?.config?.encoder === 'mft', JSON.stringify(encBad.json?.config));
+    await api('POST', '/api/config', { body: { fps: liveBase.fps, max_width: liveBase.max_width, quality: liveBase.quality, auto_bitrate: liveBase.auto_bitrate, encoder: liveBase.encoder || 'auto' } });
 
     const targets = await api('GET', '/api/targets');
     const tj = targets.json;

@@ -1030,6 +1030,9 @@ fn config_from_value(current: &EncoderConfig, v: &Value) -> EncoderConfig {
     if let Some(x) = v.get("auto_bitrate").and_then(Value::as_bool) {
         cfg.auto_bitrate = x;
     }
+    if let Some(x) = v.get("encoder").and_then(Value::as_str).and_then(crate::models::EncoderPreference::from_str) {
+        cfg.encoder = x;
+    }
     cfg.sanitize()
 }
 
@@ -2004,7 +2007,25 @@ pub fn spawn_backend(state: Arc<AppState>, requested_port: u16, ready_tx: std::s
 }
 #[cfg(test)]
 mod tests {
-    use super::parse_byte_range;
+    use super::{config_from_value, parse_byte_range};
+    use crate::models::{EncoderConfig, EncoderPreference};
+
+    #[test]
+    fn config_patch_accepts_encoder_preference_and_ignores_unknown() {
+        let base = EncoderConfig::default();
+        assert_eq!(base.encoder, EncoderPreference::Auto);
+        let next = config_from_value(&base, &serde_json::json!({"encoder": "nvenc"}));
+        assert_eq!(next.encoder, EncoderPreference::Nvenc);
+        let amf = config_from_value(&next, &serde_json::json!({"encoder": "AMF"}));
+        assert_eq!(amf.encoder, EncoderPreference::Amf);
+        let compat = config_from_value(&amf, &serde_json::json!({"encoder": "software"}));
+        assert_eq!(compat.encoder, EncoderPreference::Mft);
+        let unknown = config_from_value(&compat, &serde_json::json!({"encoder": "vulkan"}));
+        assert_eq!(unknown.encoder, EncoderPreference::Mft);
+        let unchanged = config_from_value(&unknown, &serde_json::json!({"fps": 120}));
+        assert_eq!(unchanged.fps, 120);
+        assert_eq!(unchanged.encoder, EncoderPreference::Mft);
+    }
 
     #[test]
     fn byte_range_parsing_handles_open_suffix_and_invalid_ranges() {

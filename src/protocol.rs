@@ -12,6 +12,7 @@ pub fn config_json(cfg: &EncoderConfig) -> Value {
         "max_width": cfg.max_width,
         "quality": cfg.quality,
         "auto_bitrate": cfg.auto_bitrate,
+        "encoder": cfg.encoder.as_str(),
     })
 }
 

@@ -16,12 +16,14 @@ use rayon::prelude::*;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
-use crate::gpu_convert::GpuNv12Converter;
-use crate::h264::{self, H264Encoder};
-use crate::models::{CaptureTarget, EncoderConfig};
+use crate::gpu_convert::{GpuNv12Converter, GpuNv12Frame};
+use crate::h264::{self, EncodedPacket, H264Encoder};
+use crate::hw_encode::{native_backend_for, NativeBackend, NativeH264Encoder};
+use crate::models::{CaptureTarget, EncoderConfig, EncoderPreference};
 use crate::winutil::{self, TargetGeometry};
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
@@ -93,7 +95,10 @@ pub struct CaptureSnapshot {
     pub frame_seq: u64,
     pub bitrate_kbps: u32,
     pub encoder: String,
-    /// "gpu" when the D3D11 shader performs scaling + NV12 conversion, "cpu" otherwise.
+    /// "nvenc" | "amf" | "mft" — which backend produced the latest frame.
+    pub encoder_backend: String,
+    /// "gpu-zero-copy" when the encoder consumed the D3D11 NV12 texture directly,
+    /// "gpu" when the D3D11 shader converts and reads back NV12 for MFT, "cpu" otherwise.
     pub convert_path: String,
     /// Live adaptive bitrate multiplier (1.0 = configured target, drops under congestion).
     pub adaptive_scale: f32,
@@ -116,6 +121,7 @@ impl Default for CaptureSnapshot {
             frame_seq: 0,
             bitrate_kbps: 0,
             encoder: String::new(),
+            encoder_backend: String::new(),
             convert_path: String::new(),
             adaptive_scale: 1.0,
             congestion_events: 0,
@@ -139,6 +145,9 @@ impl CaptureSnapshot {
             "codec": "h264",
             "bitrate_kbps": self.bitrate_kbps,
             "encoder": self.encoder,
+            "encoder_backend": self.encoder_backend,
+            "encoder_preference": cfg.encoder.as_str(),
+            "zero_copy": self.convert_path == "gpu-zero-copy",
             "convert": self.convert_path,
             "fps_limit": cfg.fps,
             "max_width": cfg.max_width,
@@ -496,6 +505,7 @@ struct EncoderKey {
     dw: u32,
     dh: u32,
     fps: u32,
+    backend: Option<NativeBackend>,
 }
 
 struct EncodedChunk {
@@ -505,6 +515,75 @@ struct EncodedChunk {
     height: u16,
     bitrate: u32,
     encoder_name: String,
+    backend: &'static str,
+    zero_copy: bool,
+    /// Non-empty when the native encoder failed and this frame was skipped while switching to MFT.
+    fallback_reason: Option<String>,
+}
+
+/// Either the Media Foundation inbox encoder (CPU NV12 input) or a native GPU SDK encoder
+/// that consumes the D3D11 NV12 texture directly.
+enum ActiveH264Encoder {
+    Mft(H264Encoder),
+    Native(NativeH264Encoder),
+}
+
+impl ActiveH264Encoder {
+    fn encoder_name(&self) -> &str {
+        match self {
+            Self::Mft(e) => e.encoder_name(),
+            Self::Native(e) => e.encoder_name(),
+        }
+    }
+
+    fn backend_str(&self) -> &'static str {
+        match self {
+            Self::Mft(_) => "mft",
+            Self::Native(e) => e.backend().as_str(),
+        }
+    }
+
+    fn bitrate(&self) -> u32 {
+        match self {
+            Self::Mft(e) => e.bitrate(),
+            Self::Native(e) => e.bitrate(),
+        }
+    }
+
+    fn set_bitrate(&mut self, bitrate: u32) -> bool {
+        match self {
+            Self::Mft(e) => e.set_bitrate(bitrate),
+            Self::Native(e) => e.set_bitrate(bitrate),
+        }
+    }
+
+    fn force_keyframe(&mut self) {
+        match self {
+            Self::Mft(e) => e.force_keyframe(),
+            Self::Native(e) => e.force_keyframe(),
+        }
+    }
+
+    fn frame_dur_ticks(&self) -> u64 {
+        match self {
+            Self::Mft(e) => e.frame_dur_ticks(),
+            Self::Native(e) => e.frame_dur_ticks(),
+        }
+    }
+
+    fn init_segment_owned(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Mft(e) => e.init_segment().map(|s| s.to_vec()),
+            Self::Native(e) => e.init_segment(),
+        }
+    }
+
+    fn codec_string(&self) -> Option<String> {
+        match self {
+            Self::Mft(e) => e.codec_string(),
+            Self::Native(e) => e.codec_string(),
+        }
+    }
 }
 
 /// Scaling + NV12 conversion + H.264 encoding. Owned exclusively by the encode worker thread.
@@ -514,7 +593,7 @@ struct VideoFrameEncoder {
     resized: Vec<u8>,
     plan: Option<ResizePlan>,
     nv12: Vec<u8>,
-    h264: Option<H264Encoder>,
+    encoder: Option<ActiveH264Encoder>,
     key: Option<EncoderKey>,
     stream_id: u32,
     next_seq: u32,
@@ -545,7 +624,7 @@ impl VideoFrameEncoder {
             resized: Vec::new(),
             plan: None,
             nv12: Vec::new(),
-            h264: None,
+            encoder: None,
             key: None,
             stream_id: 0,
             next_seq: 1,
@@ -556,12 +635,12 @@ impl VideoFrameEncoder {
     }
 
     fn reset(&mut self) {
-        self.h264 = None;
+        self.encoder = None;
         self.key = None;
         self.init_published = false;
     }
 
-    fn ensure_encoder(
+    fn ensure_mft_encoder(
         &mut self,
         dw: u32,
         dh: u32,
@@ -570,8 +649,13 @@ impl VideoFrameEncoder {
         next_stream_id: &AtomicU32,
         force_reset: bool,
     ) -> Result<(), String> {
-        let key = EncoderKey { dw, dh, fps };
-        if force_reset || self.key != Some(key) || self.h264.is_none() {
+        let key = EncoderKey {
+            dw,
+            dh,
+            fps,
+            backend: None,
+        };
+        if force_reset || self.key != Some(key) || !matches!(self.encoder, Some(ActiveH264Encoder::Mft(_))) {
             self.reset();
             let sid = next_stream_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
             let enc = H264Encoder::new(dw, dh, fps, bitrate)?;
@@ -582,67 +666,54 @@ impl VideoFrameEncoder {
                 bitrate / 1000,
                 enc.encoder_name(),
             );
-            self.h264 = Some(enc);
+            self.encoder = Some(ActiveH264Encoder::Mft(enc));
             self.key = Some(key);
             self.stream_id = sid;
             self.next_seq = 1;
             self.next_decode_ticks = 0;
             self.init_published = false;
-        } else if let Some(enc) = self.h264.as_mut() {
-            // Adaptive bitrate / quality changes adjust CBR in place so the stream does
-            // not need a new init segment or decoder reset.
+        } else if let Some(enc) = self.encoder.as_mut() {
             if enc.bitrate() != bitrate && !enc.set_bitrate(bitrate) {
-                tracing::warn!("H.264 MFT rejected live bitrate update to {} kbps", bitrate / 1000);
+                tracing::warn!("H.264 编码器拒绝在线码率更新到 {} kbps", bitrate / 1000);
             }
         }
         Ok(())
     }
 
-    /// Feed a prepared, tightly packed NV12 frame to the encoder and wrap the access
-    /// units into self-contained fMP4 fragments.
-    fn encode_prepared(
+    /// Build the fMP4 init segment and wrap encoded access units into fragments (shared by
+    /// the MFT and native GPU encoder paths).
+    fn finalize_packets(
         &mut self,
-        nv12: &[u8],
+        packets: Vec<EncodedPacket>,
         dw: u32,
         dh: u32,
         fps: u32,
         bitrate: u32,
-    ) -> Result<EncodedChunk, String> {
-        if self.force_keyframe_pending {
-            self.force_keyframe_pending = false;
-            if let Some(enc) = self.h264.as_mut() {
-                enc.force_keyframe();
-            }
-        }
-        let res = self.h264.as_mut().expect("encoder exists").encode(nv12);
-        let packets = match res {
-            Ok(p) => p,
-            Err(e) => {
-                self.reset();
-                return Err(e);
-            }
-        };
-        let enc = self.h264.as_ref().expect("encoder exists");
+        backend: &'static str,
+        zero_copy: bool,
+    ) -> EncodedChunk {
+        let enc = self.encoder.as_ref().expect("encoder exists");
         let encoder_name = enc.encoder_name().to_string();
         let mut init_out = None;
         if !self.init_published {
-            if let Some(init) = enc.init_segment() {
+            if let Some(init) = enc.init_segment_owned() {
                 init_out = Some(StreamInit {
                     stream_id: self.stream_id,
                     width: dw as u16,
                     height: dh as u16,
                     fps,
                     bitrate,
-                    init: init.to_vec(),
+                    init,
                 });
                 if let Some(codec) = enc.codec_string() {
                     tracing::info!(
-                        "H.264 stream {} ready: codec={} {}x{}@{fps} target={} kbps",
+                        "H.264 stream {} ready: codec={} {}x{}@{fps} target={} kbps encoder=\"{}\" zero_copy={zero_copy}",
                         self.stream_id,
                         codec,
                         dw,
                         dh,
-                        bitrate / 1000
+                        bitrate / 1000,
+                        encoder_name
                     );
                 }
                 self.init_published = true;
@@ -665,14 +736,46 @@ impl VideoFrameEncoder {
                 payload,
             });
         }
-        Ok(EncodedChunk {
+        EncodedChunk {
             init: init_out,
             frames,
             width: dw as u16,
             height: dh as u16,
             bitrate,
             encoder_name,
-        })
+            backend,
+            zero_copy,
+            fallback_reason: None,
+        }
+    }
+
+    /// Feed a prepared, tightly packed NV12 frame to the MFT encoder.
+    fn encode_prepared(
+        &mut self,
+        nv12: &[u8],
+        dw: u32,
+        dh: u32,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<EncodedChunk, String> {
+        if self.force_keyframe_pending {
+            self.force_keyframe_pending = false;
+            if let Some(enc) = self.encoder.as_mut() {
+                enc.force_keyframe();
+            }
+        }
+        let res = match self.encoder.as_mut().expect("encoder exists") {
+            ActiveH264Encoder::Mft(enc) => enc.encode(nv12),
+            ActiveH264Encoder::Native(_) => return Err("内部错误：原生编码器收到 CPU NV12 帧".to_string()),
+        };
+        let packets = match res {
+            Ok(p) => p,
+            Err(e) => {
+                self.reset();
+                return Err(e);
+            }
+        };
+        Ok(self.finalize_packets(packets, dw, dh, fps, bitrate, "mft", false))
     }
 
     /// CPU fallback path: resize RGBA -> RGB and convert to NV12 before encoding.
@@ -693,7 +796,7 @@ impl VideoFrameEncoder {
         let fps = cfg.fps.clamp(15, 120);
         let base_bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
         let bitrate = ((base_bitrate as f64 * bitrate_scale as f64).round() as u32).max(300_000);
-        self.ensure_encoder(dw, dh, fps, bitrate, next_stream_id, force_reset)?;
+        self.ensure_mft_encoder(dw, dh, fps, bitrate, next_stream_id, force_reset)?;
 
         let scaled = dw != sw || dh != sh;
         let (pixels, bpp) = if scaled {
@@ -729,8 +832,8 @@ impl VideoFrameEncoder {
         result
     }
 
-    /// GPU path: the capture callback already produced a scaled NV12 frame with the
-    /// D3D11 pixel shader, so the worker only performs the H.264 encode itself.
+    /// GPU readback path: the capture callback already produced a scaled NV12 frame with the
+    /// D3D11 pixel shader, so the worker only performs the MFT H.264 encode itself.
     fn encode_nv12(
         &mut self,
         nv12: &[u8],
@@ -748,8 +851,119 @@ impl VideoFrameEncoder {
         let fps = cfg.fps.clamp(15, 120);
         let base_bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
         let bitrate = ((base_bitrate as f64 * bitrate_scale as f64).round() as u32).max(300_000);
-        self.ensure_encoder(dw, dh, fps, bitrate, next_stream_id, force_reset)?;
+        self.ensure_mft_encoder(dw, dh, fps, bitrate, next_stream_id, force_reset)?;
         self.encode_prepared(&nv12[..expected], dw, dh, fps, bitrate)
+    }
+
+    /// Zero-copy path: encode a pooled D3D11 NV12 texture with NVENC or AMF. On SDK init or
+    /// encode failure the native path is marked unavailable, this frame is skipped, and the
+    /// callback switches the next frame to GPU readback + MFT (no error storm).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_gpu_texture(
+        &mut self,
+        frame: &GpuNv12Frame,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        vendor_id: Option<u32>,
+        cfg: &EncoderConfig,
+        bitrate_scale: f32,
+        next_stream_id: &AtomicU32,
+        force_reset: bool,
+        native_unavailable: &AtomicBool,
+    ) -> Result<EncodedChunk, String> {
+        let dw = frame.width();
+        let dh = frame.height();
+        if dw == 0 || dh == 0 || dw > u16::MAX as u32 || dh > u16::MAX as u32 {
+            return Err(format!("GPU 画面尺寸无效：{dw}×{dh}"));
+        }
+        let fps = cfg.fps.clamp(15, 120);
+        let base_bitrate = h264::bitrate_for(dw, dh, fps, cfg.quality as u32);
+        let bitrate = ((base_bitrate as f64 * bitrate_scale as f64).round() as u32).max(300_000);
+        let Some(backend) = native_backend_for(cfg.encoder, vendor_id) else {
+            native_unavailable.store(true, Ordering::Relaxed);
+            return Ok(self.skip_fallback_chunk(dw, dh, bitrate, "当前编码偏好未启用原生硬件编码，回退 Media Foundation"));
+        };
+        let key = EncoderKey {
+            dw,
+            dh,
+            fps,
+            backend: Some(backend),
+        };
+        if force_reset || self.key != Some(key) || !matches!(self.encoder, Some(ActiveH264Encoder::Native(_))) {
+            self.reset();
+            let sid = next_stream_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
+            match NativeH264Encoder::new(backend, device, context, dw, dh, fps, bitrate) {
+                Ok(enc) => {
+                    tracing::info!(
+                        "H.264 native encoder ready: stream={sid} {}x{}@{fps} {} kbps encoder=\"{}\" zero_copy=true",
+                        dw,
+                        dh,
+                        bitrate / 1000,
+                        enc.encoder_name()
+                    );
+                    self.encoder = Some(ActiveH264Encoder::Native(enc));
+                    self.key = Some(key);
+                    self.stream_id = sid;
+                    self.next_seq = 1;
+                    self.next_decode_ticks = 0;
+                    self.init_published = false;
+                }
+                Err(e) => {
+                    tracing::warn!("{} 初始化失败，回退 Media Foundation: {e}", backend.display_name());
+                    native_unavailable.store(true, Ordering::Relaxed);
+                    self.reset();
+                    return Ok(self.skip_fallback_chunk(
+                        dw,
+                        dh,
+                        bitrate,
+                        &format!("{} 初始化失败，已回退 Media Foundation：{e}", backend.display_name()),
+                    ));
+                }
+            }
+        } else if let Some(enc) = self.encoder.as_mut() {
+            if enc.bitrate() != bitrate && !enc.set_bitrate(bitrate) {
+                tracing::warn!("H.264 原生编码器拒绝在线码率更新到 {} kbps", bitrate / 1000);
+            }
+        }
+        if self.force_keyframe_pending {
+            self.force_keyframe_pending = false;
+            if let Some(enc) = self.encoder.as_mut() {
+                enc.force_keyframe();
+            }
+        }
+        let res = match self.encoder.as_mut().expect("encoder exists") {
+            ActiveH264Encoder::Native(enc) => enc.encode_texture(frame.texture()),
+            ActiveH264Encoder::Mft(_) => return Err("内部错误：MFT 编码器收到 GPU 纹理".to_string()),
+        };
+        let packets = match res {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("{} 编码失败，回退 Media Foundation: {e}", backend.display_name());
+                native_unavailable.store(true, Ordering::Relaxed);
+                self.reset();
+                return Ok(self.skip_fallback_chunk(
+                    dw,
+                    dh,
+                    bitrate,
+                    &format!("{} 编码失败，已回退 Media Foundation：{e}", backend.display_name()),
+                ));
+            }
+        };
+        Ok(self.finalize_packets(packets, dw, dh, fps, bitrate, backend.as_str(), true))
+    }
+
+    fn skip_fallback_chunk(&self, dw: u32, dh: u32, bitrate: u32, reason: &str) -> EncodedChunk {
+        EncodedChunk {
+            init: None,
+            frames: Vec::new(),
+            width: dw as u16,
+            height: dh as u16,
+            bitrate,
+            encoder_name: reason.to_string(),
+            backend: "mft",
+            zero_copy: false,
+            fallback_reason: Some(reason.to_string()),
+        }
     }
 }
 
@@ -758,6 +972,13 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// D3D11 handles required to create the native encoder on its own thread.
+struct NativeDeviceCtx {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    vendor_id: Option<u32>,
 }
 
 /// Raw pixels handed from the WGC callback thread to the dedicated encode worker.
@@ -769,6 +990,10 @@ struct PendingFrame {
     /// When set, `data` already holds tightly packed NV12 at these target dimensions
     /// (produced by the GPU converter); otherwise it is RGBA at `width`×`height`.
     nv12_dims: Option<(u32, u32)>,
+    /// When set, the frame is a pooled D3D11 NV12 texture for the zero-copy NVENC/AMF path;
+    /// `data` is empty in that case.
+    gpu: Option<GpuNv12Frame>,
+    native_ctx: Option<NativeDeviceCtx>,
 }
 
 struct WorkerState {
@@ -781,25 +1006,32 @@ struct WorkerState {
 struct WorkerShared {
     state: Mutex<WorkerState>,
     ready: Condvar,
+    /// Set by the worker when native NVENC/AMF initialization or encoding fails; the capture
+    /// callback then returns to the GPU-readback + MFT path for this session.
+    native_unavailable: AtomicBool,
 }
 
 /// Owns the encoder and runs on its own thread so the Windows Graphics Capture callback
-/// returns immediately after copying the frame. Keeping encode work off the WGC callback
+/// returns immediately after handing off the frame. Keeping encode work off the WGC callback
 /// thread prevents missed compositor frames (which otherwise caps a 60 Hz source at ~30 fps).
 struct EncodeWorker {
     shared: Arc<CaptureShared>,
+    worker_shared: Arc<WorkerShared>,
     encoder: VideoFrameEncoder,
     last_encode: Option<Instant>,
     last_error_report: Option<Instant>,
+    last_pref: Option<EncoderPreference>,
 }
 
 impl EncodeWorker {
-    fn new(shared: Arc<CaptureShared>) -> Self {
+    fn new(shared: Arc<CaptureShared>, worker_shared: Arc<WorkerShared>) -> Self {
         Self {
             shared,
+            worker_shared,
             encoder: VideoFrameEncoder::new(),
             last_encode: None,
             last_error_report: None,
+            last_pref: None,
         }
     }
 
@@ -825,9 +1057,15 @@ impl EncodeWorker {
             data,
             readback_ms,
             nv12_dims,
+            gpu,
+            native_ctx,
         } = job;
         let active = self.shared.active_clients.load(Ordering::Relaxed) > 0;
         let cfg = self.shared.config_snapshot();
+        if self.last_pref != Some(cfg.encoder) {
+            self.last_pref = Some(cfg.encoder);
+            self.worker_shared.native_unavailable.store(false, Ordering::Relaxed);
+        }
 
         // Throttle live encoding to the configured FPS limit. A few ms of jitter tolerance
         // keeps a 60 Hz compositor source from alternating drops (which would cut throughput
@@ -847,7 +1085,7 @@ impl EncodeWorker {
             // Nobody is watching: stop encoding (and release the Media Foundation transform).
             // A client connecting later triggers a fresh encoder with a new init segment
             // and an immediate IDR keyframe.
-            if self.encoder.h264.is_some() {
+            if self.encoder.encoder.is_some() {
                 self.encoder.reset();
             }
             self.encoder.force_keyframe_pending = false;
@@ -884,17 +1122,60 @@ impl EncodeWorker {
         }
         let (bitrate_scale, congestion_events) = self.shared.adaptive_tick();
         let started = Instant::now();
-        let result = match nv12_dims {
-            Some((nw, nh)) => self
-                .encoder
-                .encode_nv12(&data, nw, nh, &cfg, bitrate_scale, &self.shared.next_stream_id, restart),
-            None => self
-                .encoder
-                .encode(&data, fw, fh, &cfg, bitrate_scale, &self.shared.next_stream_id, restart),
+        let result = if let (Some(gpu_frame), Some(ctx)) = (gpu, native_ctx) {
+            self.encoder.encode_gpu_texture(
+                &gpu_frame,
+                &ctx.device,
+                &ctx.context,
+                ctx.vendor_id,
+                &cfg,
+                bitrate_scale,
+                &self.shared.next_stream_id,
+                restart,
+                &self.worker_shared.native_unavailable,
+            )
+        } else if let Some((nw, nh)) = nv12_dims {
+            self.encoder.encode_nv12(
+                &data,
+                nw,
+                nh,
+                &cfg,
+                bitrate_scale,
+                &self.shared.next_stream_id,
+                restart,
+            )
+        } else {
+            self.encoder.encode(
+                &data,
+                fw,
+                fh,
+                &cfg,
+                bitrate_scale,
+                &self.shared.next_stream_id,
+                restart,
+            )
         };
         match result {
             Ok(chunk) => {
+                if let Some(reason) = chunk.fallback_reason {
+                    // Native encoder failed: report the fallback once and skip this frame. The
+                    // callback has already been told to return to GPU readback + MFT; the next
+                    // frame creates a fresh MFT encoder and publishes a new init segment.
+                    tracing::warn!("{reason}");
+                    let mut snap = self.shared.snapshot.write();
+                    snap.message = reason;
+                    drop(snap);
+                    self.shared.broadcast_capture();
+                    return Some(data);
+                }
                 let encode_ms = started.elapsed().as_secs_f32() * 1000.0;
+                let convert_path = if chunk.zero_copy {
+                    "gpu-zero-copy"
+                } else if nv12_dims.is_some() {
+                    "gpu"
+                } else {
+                    "cpu"
+                };
                 let state_changed;
                 {
                     let mut snap = self.shared.snapshot.write();
@@ -902,7 +1183,11 @@ impl EncodeWorker {
                         || snap.source_width != fw
                         || snap.source_height != fh
                         || snap.width != chunk.width as u32
-                        || snap.height != chunk.height as u32;
+                        || snap.height != chunk.height as u32
+                        || snap.encoder_backend != chunk.backend
+                        || snap.convert_path != convert_path
+                        || snap.bitrate_kbps != chunk.bitrate / 1000
+                        || snap.adaptive_scale != bitrate_scale;
                     snap.state = "running".to_string();
                     snap.message = "正在捕获画面".to_string();
                     snap.source_width = fw;
@@ -911,7 +1196,8 @@ impl EncodeWorker {
                     snap.height = chunk.height as u32;
                     snap.bitrate_kbps = chunk.bitrate / 1000;
                     snap.encoder = chunk.encoder_name;
-                    snap.convert_path = if nv12_dims.is_some() { "gpu".to_string() } else { "cpu".to_string() };
+                    snap.encoder_backend = chunk.backend.to_string();
+                    snap.convert_path = convert_path.to_string();
                     snap.adaptive_scale = bitrate_scale;
                     snap.congestion_events = congestion_events;
                     snap.encode_ms = if snap.encode_ms <= 0.0 {
@@ -962,6 +1248,9 @@ pub struct CaptureSession {
     staging: Option<ReadbackStaging>,
     gpu: Option<GpuNv12Converter>,
     gpu_disabled: bool,
+    /// Set when the D3D11 VideoProcessor zero-copy NV12 output fails for this session; the
+    /// callback then uses the GPU scale + readback path for MFT instead.
+    zero_copy_disabled: bool,
     prioritized: bool,
     last_error_report: Option<Instant>,
 }
@@ -1005,6 +1294,8 @@ impl CaptureSession {
                 data: Vec::new(),
                 readback_ms: 0.0,
                 nv12_dims: None,
+                gpu: None,
+                native_ctx: None,
             };
             let mut st = self.worker_shared.state.lock();
             if let Some(old) = st.pending.replace(job) {
@@ -1022,7 +1313,11 @@ impl CaptureSession {
         if self.gpu.is_none() && !self.gpu_disabled && dw > 0 && dh > 0 {
             match GpuNv12Converter::new(frame.device(), frame.device_context()) {
                 Ok(converter) => {
-                    tracing::info!("GPU NV12 缩放转换器已启用（D3D11 pixel shader）");
+                    tracing::info!(
+                        "GPU NV12 缩放转换器已启用（D3D11 pixel shader）；video processor 零拷贝={} vendor=0x{:04x}",
+                        converter.supports_native(),
+                        converter.vendor_id().unwrap_or(0)
+                    );
                     self.gpu = Some(converter);
                 }
                 Err(e) => {
@@ -1032,6 +1327,47 @@ impl CaptureSession {
             }
         }
         if let Some(converter) = self.gpu.as_mut() {
+            // Preferred path: BGRA -> NV12 via D3D11 VideoProcessorBlit into a pooled NV12
+            // texture, then zero-copy into NVENC/AMF. Falls back to the pixel-shader + CPU
+            // readback path for MFT (or when native init failed earlier in this session).
+            let native_ready = converter.supports_native()
+                && native_backend_for(cfg.encoder, converter.vendor_id()).is_some()
+                && !self.zero_copy_disabled
+                && !self.worker_shared.native_unavailable.load(Ordering::Relaxed);
+            if native_ready {
+                let fps = cfg.fps.clamp(15, 120);
+                match converter.convert_to_nv12(frame.as_raw_texture(), fw, fh, dw, dh, fps) {
+                    Ok(gpu_frame) => {
+                        let readback_ms = readback_started.elapsed().as_secs_f32() * 1000.0;
+                        let job = PendingFrame {
+                            width: fw,
+                            height: fh,
+                            data: Vec::new(),
+                            readback_ms,
+                            nv12_dims: None,
+                            gpu: Some(gpu_frame),
+                            native_ctx: Some(NativeDeviceCtx {
+                                device: frame.device().clone(),
+                                context: frame.device_context().clone(),
+                                vendor_id: converter.vendor_id(),
+                            }),
+                        };
+                        let mut st = self.worker_shared.state.lock();
+                        if let Some(old) = st.pending.replace(job) {
+                            if !old.data.is_empty() && st.spare.len() < 3 {
+                                st.spare.push(old.data);
+                            }
+                        }
+                        drop(st);
+                        self.worker_shared.ready.notify_one();
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        self.zero_copy_disabled = true;
+                        tracing::warn!("GPU 零拷贝 NV12 转换失败，回退 GPU 回读 + MFT: {e}");
+                    }
+                }
+            }
             let mut nv12 = self.worker_shared.state.lock().spare.pop().unwrap_or_default();
             match converter.convert(frame.as_raw_texture(), dw, dh, &mut nv12) {
                 Ok(()) => {
@@ -1042,6 +1378,8 @@ impl CaptureSession {
                         data: nv12,
                         readback_ms,
                         nv12_dims: Some((dw, dh)),
+                        gpu: None,
+                        native_ctx: None,
                     };
                     let mut st = self.worker_shared.state.lock();
                     if let Some(old) = st.pending.replace(job) {
@@ -1137,6 +1475,8 @@ impl CaptureSession {
             data,
             readback_ms,
             nv12_dims: None,
+            gpu: None,
+            native_ctx: None,
         };
         {
             let mut st = self.worker_shared.state.lock();
@@ -1179,6 +1519,7 @@ impl GraphicsCaptureApiHandler for CaptureSession {
                 stop: false,
             }),
             ready: Condvar::new(),
+            native_unavailable: AtomicBool::new(false),
         });
         let worker_arc = worker_shared.clone();
         let worker_data = shared.clone();
@@ -1188,7 +1529,7 @@ impl GraphicsCaptureApiHandler for CaptureSession {
                 unsafe {
                     let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
                 }
-                let mut worker = EncodeWorker::new(worker_data);
+                let mut worker = EncodeWorker::new(worker_data, worker_arc.clone());
                 loop {
                     let job = {
                         let mut st = worker_arc.state.lock();
@@ -1220,6 +1561,7 @@ impl GraphicsCaptureApiHandler for CaptureSession {
             staging: None,
             gpu: None,
             gpu_disabled: false,
+            zero_copy_disabled: false,
             prioritized: false,
             last_error_report: None,
         })
@@ -1631,6 +1973,7 @@ mod tests {
             max_width: 640,
             quality: 70,
             auto_bitrate: true,
+            encoder: EncoderPreference::Mft,
         };
         let next_id = AtomicU32::new(0);
         let mut enc = VideoFrameEncoder::new();
